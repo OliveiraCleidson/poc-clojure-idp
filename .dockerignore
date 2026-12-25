@@ -1,0 +1,8 @@
+.git
+.local
+.cpcache
+target
+reviews
+docs/reviews
+docs/revisao-*.md
+docs/regressao-clojure*.sha256

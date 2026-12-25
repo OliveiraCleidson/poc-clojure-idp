@@ -1,0 +1,494 @@
+(ns poc-idp.protection-test
+  "V006: token fora do log do PostgreSQL, fronteira idp_api preexistente e INSERT por coluna.
+  Bancos descartáveis no contêiner da integração. Nenhuma asserção imprime token, marcador ou log."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [next.jdbc :as jdbc]
+            [poc-idp.auth :as auth]
+            [poc-idp.db :as db]
+            [poc-idp.delegation-test :as d]
+            [poc-idp.migrations :as migrations]
+            [poc-idp.realms :as realms]
+            [poc-idp.server :as server])
+  (:import [java.io ByteArrayInputStream]
+           [java.sql SQLException]
+           [java.util UUID]))
+
+;; O runner preenche com a leitura do log do contêiner descartável.
+(def server-log (atom nil))
+
+;; Capturada na carga, antes de o runner redefinir db/datasource.
+(def ^:private pool db/datasource)
+
+(def ^:private main-database "poc_idp_local_test")
+
+(defn- url-of
+  ([database] (str/replace (System/getProperty "IDP_ADMIN_DATABASE_URL") (str "/" main-database) (str "/" database)))
+  ([database parameter]
+   (let [url (url-of database)]
+     (str url (if (str/includes? url "?") "&" "?") parameter))))
+
+(defn- credentials [role url]
+  {:url url
+   :user (System/getProperty (str "IDP_" role "_DATABASE_USER"))
+   :password (System/getProperty (str "IDP_" role "_DATABASE_PASSWORD"))})
+
+(defn- fixture [path database login]
+  (-> (slurp path)
+      (str/replace main-database database)
+      (str/replace "ALTER SCHEMA public OWNER TO idp_migrator;" "")
+      (str/replace "idp_runtime" login)))
+
+(defn- sql! [root & statements]
+  (doseq [statement statements]
+    (jdbc/execute! root [statement])))
+
+(defn- with-database [database f]
+  (with-open [root (d/superuser)]
+    (sql! root (str "CREATE DATABASE " database)))
+  (try
+    (with-open [root (d/superuser (url-of database))]
+      (sql! root
+            "REVOKE ALL ON SCHEMA public FROM PUBLIC"
+            "GRANT USAGE, CREATE ON SCHEMA public TO idp_migrator"
+            "GRANT USAGE ON SCHEMA public TO idp_operator")
+      (f root))
+    (finally
+      (with-open [root (d/superuser)]
+        (sql! root (str "DROP DATABASE " database " WITH (FORCE)"))))))
+
+(defn- bootstrap!
+  "Conexão nova a cada aplicação: a recusa deixa a transação abortada."
+  [database login]
+  (with-open [root (d/superuser (url-of database))]
+    (sql! root (str "SET idp.runtime_login = '" login "'") (slurp "test/fixtures/api-bootstrap.sql"))))
+
+(defn- migrate! [database]
+  (with-open [migrator (d/connect "MIGRATION" (url-of database))]
+    (:applied (migrations/migrate! migrator))))
+
+(defn- install! [root database login]
+  (bootstrap! database login)
+  (migrate! database)
+  (sql! root (str "GRANT USAGE ON SCHEMA public TO " login) (fixture "test/fixtures/grants.sql" database login)))
+
+(defn- people!
+  "Realm sintético com um administrador já autenticado e duas contas comuns."
+  [database runtime-credentials]
+  (with-open [admin-ds (pool :admin (credentials "ADMIN" (url-of database)))
+              runtime-ds (pool :runtime runtime-credentials)]
+    (let [realm (:id (realms/create! admin-ds (str "Proteção " (UUID/randomUUID))))
+          [chief ana bruno] (mapv #(d/account! admin-ds realm %) ["chefe" "ana" "bruno"])]
+      (auth/operator-write! admin-ds realm (:id chief) "grant_admin")
+      {:realm realm :chief chief :ana ana :bruno bruno :token (d/login runtime-ds chief)})))
+
+(defn- account-row [root {:keys [realm id]}]
+  (d/query root "SELECT active, auth_epoch, suspension_protection, (SELECT count(*) FROM user_admin_events e WHERE e.user_id = u.id) AS events FROM realm_users u WHERE realm_id = ? AND id = ?" realm id))
+
+(defn- log-segment
+  "Trecho do log do banco produzido por f, delimitado por sentinelas que passam pelo mesmo coletor."
+  [root f]
+  (let [[begin end] (repeatedly 2 #(str "sentinela-" (UUID/randomUUID)))
+        mark! #(sql! root (str "DO $$ BEGIN RAISE LOG '" % "'; END $$"))]
+    (mark! begin)
+    (f)
+    (mark! end)
+    (loop [attempt 0]
+      (let [log (@server-log)]
+        (cond
+          (str/includes? log end) (subs log (str/index-of log begin) (str/index-of log end))
+          (< attempt 200) (do (Thread/sleep 50) (recur (inc attempt)))
+          :else (throw (ex-info "Sentinela ausente no log do banco descartável" {})))))))
+
+(defn- logged?
+  "Procura o valor em texto e em bytes decimais, a forma que debug_print_plan usa. A impressão formatada
+  quebra a linha no meio de um número: a comparação dos bytes ignora todo espaço."
+  [segment secret]
+  (or (str/includes? segment secret)
+      (str/includes? (str/replace segment #"\s+" "") (str/join (map int secret)))))
+
+(defn- delegate! [ds {:keys [realm token]} target action]
+  (auth/delegated-write! ds realm token (str (:id target)) action (UUID/randomUUID)))
+
+(defn- refusal-reason [f]
+  (try (f) nil
+       (catch clojure.lang.ExceptionInfo exception
+         (let [{:keys [code reason]} (ex-data exception)]
+           (when (= :unsafe-database-logging code) reason)))))
+
+(defn- send-raw!
+  "Controle: chama a função sem o preflight, com um marcador que não é credencial."
+  [ds {:keys [realm ana]} marker action]
+  (try (jdbc/execute! ds ["SELECT * FROM idp_api.account_write(?::uuid, ?::uuid, ?::text, ?::text, ?::uuid)"
+                          realm (:id ana) action marker (UUID/randomUUID)])
+       (catch SQLException _ nil)))
+
+(def ^:private connection-settings
+  "SELECT pg_backend_pid() AS pid, current_setting('log_parameter_max_length') AS normal, current_setting('log_parameter_max_length_on_error') AS on_error")
+
+(defn- assert-protected-connections
+  "Duas conexões físicas do pool, simultâneas, e uma nova fora dele."
+  [runtime-credentials]
+  (with-open [runtime-ds (pool :runtime runtime-credentials)
+              first-pooled (jdbc/get-connection runtime-ds)
+              second-pooled (jdbc/get-connection runtime-ds)
+              direct (jdbc/get-connection {:jdbcUrl (:url runtime-credentials)}
+                                          (:user runtime-credentials) (:password runtime-credentials))]
+    (let [observed (mapv #(first (d/query % connection-settings)) [first-pooled second-pooled direct])]
+      (is (= 3 (count (set (map :pid observed)))) "PIDs distintos")
+      (is (= #{["0" "0"]} (set (map (juxt :normal :on_error) observed))))
+      (is (every? nil? (map db/parameter-exposure [first-pooled second-pooled direct]))))))
+
+(deftest effective-pool-and-new-physical-connections-have-both-limits-at-zero
+  (assert-protected-connections (credentials "RUNTIME" (url-of main-database))))
+
+(deftest database-log-shows-success-and-late-failure-without-the-token
+  (let [database "poc_idp_log_test"]
+    (with-database database
+      (fn [root]
+        (install! root database "idp_runtime")
+        ;; Observabilidade ampliada só neste banco, para conexões novas, com dados artificiais.
+        (sql! root (str "ALTER DATABASE " database " SET log_statement = 'all'"))
+        (let [runtime (credentials "RUNTIME" (url-of database))
+              {:keys [ana bruno token] :as people} (people! database runtime)]
+          (with-open [runtime-ds (pool :runtime runtime)
+                      logged-root (d/superuser (url-of database))]
+            (testing "sucesso: o comando consta do log e o valor não"
+              (let [outcome (atom nil)
+                    segment (log-segment logged-root #(reset! outcome (:outcome (delegate! runtime-ds people ana "suspend"))))]
+                (is (= "state_changed" @outcome))
+                (is (str/includes? segment "idp_api.account_write($1") "protocolo estendido observado")
+                (is (false? (logged? segment token)))))
+            (testing "falha tardia na auditoria: comando e erro constam do log e o valor não"
+              (sql! logged-root "ALTER TABLE user_admin_events ADD CONSTRAINT fixture_no_audit CHECK (false) NOT VALID")
+              (let [app (server/handler runtime-ds d/origin false)
+                    before (account-row root bruno)
+                    response (atom nil)
+                    app-log (atom nil)
+                    segment (log-segment logged-root
+                                         #(reset! app-log (with-out-str (reset! response (d/api-post app (:realm people) token (:id bruno) "suspend")))))]
+                (is (= 503 (:status @response)))
+                (is (= "text/plain; charset=utf-8" (get-in @response [:headers "content-type"])))
+                (is (= before (account-row root bruno)))
+                (is (str/includes? segment "idp_api.account_write($1"))
+                (is (str/includes? segment "ERROR:"))
+                (is (str/includes? segment "fixture_no_audit"))
+                (is (false? (logged? segment token)))
+                (is (str/includes? @app-log "database_failure"))
+                (is (false? (str/includes? @app-log token))))
+              (sql! logged-root "ALTER TABLE user_admin_events DROP CONSTRAINT fixture_no_audit"))
+            (testing "configuração específica do banco não supera a do login no banco"
+              (sql! logged-root
+                    (str "ALTER DATABASE " database " SET log_parameter_max_length = -1")
+                    (str "ALTER DATABASE " database " SET log_parameter_max_length_on_error = -1"))
+              (assert-protected-connections runtime))))))))
+
+(deftest unsafe-logging-refuses-before-the-token-is-sent
+  (let [database "poc_idp_unsafe_log_test"]
+    (with-database database
+      (fn [root]
+        (install! root database "idp_runtime")
+        (sql! root (str "ALTER DATABASE " database " SET log_statement = 'all'"))
+        (let [runtime (credentials "RUNTIME" (url-of database))
+              {:keys [ana token] :as people} (people! database runtime)
+              role (str "ALTER ROLE idp_runtime IN DATABASE " database " ")
+              protect (str role "SET log_parameter_max_length = 0")
+              protect-errors (str role "SET log_parameter_max_length_on_error = 0")]
+          (with-open [logged-root (d/superuser (url-of database))]
+            (doseq [{:keys [label reason url break restore action]
+                     :or {url (url-of database) action "suspend"}}
+                    [{:label "modo simples pela URL" :reason :simple-query-mode
+                      :url (url-of database "preferQueryMode=simple")}
+                     {:label "limite de comando" :reason :parameter-logging
+                      :break [(str role "SET log_parameter_max_length = -1")] :restore [protect]}
+                     {:label "limite de erro" :reason :parameter-logging-on-error :action "invalido"
+                      :break [(str role "SET log_parameter_max_length_on_error = -1")] :restore [protect-errors]}
+                     {:label "limite de erro pela URL" :reason :parameter-logging-on-error :action "invalido"
+                      :url (url-of database "options=-c%20log_parameter_max_length_on_error%3D-1")}
+                     {:label "debug_print_plan pela URL" :reason :plan-logging
+                      :url (url-of database "options=-c%20debug_print_plan%3Don")}
+                     {:label "auto_explain" :reason :auto-explain
+                      :break [(str role "SET session_preload_libraries = 'auto_explain'")
+                              (str role "SET auto_explain.log_min_duration = 0")]
+                      :restore [(str role "RESET session_preload_libraries")
+                                (str role "RESET auto_explain.log_min_duration")]}]]
+              (testing label
+                (apply sql! logged-root break)
+                (try
+                  (with-open [runtime-ds (pool :runtime (assoc runtime :url url))]
+                    (let [before (account-row root ana)
+                          observed (atom nil)
+                          marker (str "marcador-" (UUID/randomUUID))
+                          refused (log-segment logged-root #(reset! observed (refusal-reason (fn [] (delegate! runtime-ds people ana "suspend")))))
+                          control (log-segment logged-root #(send-raw! runtime-ds people marker action))]
+                      (is (= reason @observed))
+                      (is (= before (account-row root ana)))
+                      (is (false? (logged? refused token)))
+                      (is (false? (str/includes? refused "idp_api.account_write(")) "a função não foi chamada")
+                      (is (true? (logged? control marker)) "o coletor enxerga o vazamento desta configuração")))
+                  (finally (apply sql! logged-root restore)))))
+            (testing "resposta e log da aplicação na recusa"
+              (with-open [runtime-ds (pool :runtime (assoc runtime :url (url-of database "preferQueryMode=simple")))]
+                (let [app (server/handler runtime-ds d/origin false)
+                      response (atom nil)
+                      app-log (with-out-str (reset! response (d/api-post app (:realm people) token (:id ana) "suspend")))]
+                  (is (= 503 (:status @response)))
+                  (is (= "text/plain; charset=utf-8" (get-in @response [:headers "content-type"])))
+                  (is (= "no-store" (get-in @response [:headers "cache-control"])))
+                  (is (str/includes? app-log "delegated_write_refused"))
+                  (is (str/includes? app-log "simple-query-mode"))
+                  (is (false? (str/includes? app-log token))))))
+            (testing "restaurada a proteção, a escrita volta"
+              (with-open [runtime-ds (pool :runtime runtime)]
+                (is (= "state_changed" (:outcome (delegate! runtime-ds people ana "suspend"))))))))))))
+
+(deftest alternative-runtime-login-is-protected-only-after-bootstrap
+  (let [database "poc_idp_alt_login_test"
+        login "idp_web_alt"
+        password "synthetic-web-alt-only"]
+    (with-open [root (d/superuser)]
+      (sql! root (str "CREATE ROLE " login " LOGIN PASSWORD '" password "'")))
+    (try
+      (with-database database
+        (fn [root]
+          (install! root database login)
+          (sql! root (str "ALTER DATABASE " database " SET log_statement = 'all'"))
+          (let [runtime {:url (url-of database) :user login :password password}
+                {:keys [ana bruno token] :as people} (people! database runtime)]
+            (assert-protected-connections runtime)
+            (with-open [logged-root (d/superuser (url-of database))]
+              (with-open [runtime-ds (pool :runtime runtime)]
+                (let [segment (log-segment logged-root #(delegate! runtime-ds people ana "suspend"))]
+                  (is (str/includes? segment "idp_api.account_write($1"))
+                  (is (false? (logged? segment token)))))
+              (testing "reaplicar bootstrap e migração aceita o login configurado"
+                (bootstrap! database login)
+                (is (migrate! database)))
+              (testing "sem a configuração do login, a do banco não basta e a escrita é recusada"
+                (sql! logged-root
+                      (str "ALTER ROLE " login " IN DATABASE " database " RESET ALL")
+                      (str "ALTER DATABASE " database " SET log_parameter_max_length = -1"))
+                (with-open [runtime-ds (pool :runtime runtime)]
+                  (let [before (account-row root bruno)]
+                    (is (= :parameter-logging (refusal-reason #(delegate! runtime-ds people bruno "suspend"))))
+                    (is (= before (account-row root bruno))))))))))
+      (finally
+        (with-open [root (d/superuser)]
+          (sql! root (str "DROP ROLE " login)))))))
+
+(def ^:private boundary-state
+  "Catálogo que bootstrap, V006 e grants alteram, com os vínculos e permissões de terceiros, para provar
+  que uma recusa não mudou nada."
+  (str "SELECT 'schema' AS kind, nspname || ':' || nspowner::regrole::text || ':' || coalesce(nspacl::text, '') AS item FROM pg_namespace WHERE nspname IN ('public', 'idp_api') "
+       "UNION ALL SELECT 'member', roleid::regrole::text || '>' || member::regrole::text || ':' || inherit_option || set_option || admin_option FROM pg_auth_members "
+       "UNION ALL SELECT 'database', coalesce(datacl::text, '') FROM pg_database WHERE datname = current_database() "
+       "UNION ALL SELECT 'setting', setrole::text || ':' || array_to_string(setconfig, ',') FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+       "UNION ALL SELECT 'function', proname || ':' || proowner::regrole::text || ':' || coalesce(proacl::text, '') FROM pg_proc WHERE pronamespace = to_regnamespace('idp_api') "
+       "UNION ALL SELECT 'table', relname || ':' || relowner::regrole::text || ':' || coalesce(relacl::text, '') FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' "
+       "UNION ALL SELECT 'column', attrelid::regclass::text || '.' || attname || ':' || attacl::text FROM pg_attribute WHERE attacl IS NOT NULL "
+       "ORDER BY 1, 2"))
+
+(defn- failure [f]
+  (try (f) nil
+       (catch SQLException exception
+         [(.getSQLState exception) (.getMessage exception)])))
+
+(defn- with-synthetic-dba
+  "Superusuário sintético próprio: o PostgreSQL não deixa revogar o ADMIN do superusuário inicial."
+  [f]
+  (let [dba "idp_dba_sintetico"]
+    (with-open [root (d/superuser)]
+      (sql! root (str "CREATE ROLE " dba " SUPERUSER NOLOGIN")))
+    (try (f dba)
+         (finally
+           (with-open [root (d/superuser)]
+             (sql! root (str "DROP ROLE " dba)))))))
+
+(deftest incompatible-preexisting-state-is-refused-without-partial-grants
+  (let [database "poc_idp_boundary_test"]
+    (with-synthetic-dba
+      (fn [dba]
+        (with-database database
+          (fn [root]
+            (testing "schema preexistente de outro dono, antes do primeiro bootstrap"
+              (sql! root "CREATE SCHEMA idp_api AUTHORIZATION idp_migrator")
+              (let [before (d/query root boundary-state)]
+                (dotimes [_ 2]
+                  (let [[state message] (failure #(bootstrap! database "idp_runtime"))]
+                    (is (= "42501" state))
+                    (is (str/includes? (str message) "schema idp_api com outro dono"))
+                    (is (= before (d/query root boundary-state))))))
+              (sql! root "DROP SCHEMA idp_api"))
+            (testing "erro no último passo desfaz as concessões anteriores"
+              (let [before (d/query root boundary-state)]
+                (is (= "42704" (first (failure #(bootstrap! database "idp_login_ausente")))))
+                (is (= before (d/query root boundary-state)))))
+            (testing "instalação e reaplicação válidas"
+              (install! root database "idp_runtime")
+              (let [installed (d/query root boundary-state)]
+                (bootstrap! database "idp_runtime")
+                (is (migrate! database))
+                (bootstrap! database "idp_runtime")
+                (is (= installed (d/query root boundary-state)))))
+            (let [signature "idp_api.account_write(uuid, uuid, text, text, uuid)"]
+              (doseq [[label finding break restore]
+                      [["atributo administrativo" "atributo administrativo"
+                        "ALTER ROLE idp_api_owner CREATEROLE" "ALTER ROLE idp_api_owner NOCREATEROLE"]
+                       ["vínculo herdado" "dono herda pg_read_all_data"
+                        "GRANT pg_read_all_data TO idp_api_owner" "REVOKE pg_read_all_data FROM idp_api_owner"]
+                       ["membro inesperado" "membro indevido do dono: idp_admin_like"
+                        "GRANT idp_api_owner TO idp_admin_like" "REVOKE idp_api_owner FROM idp_admin_like"]
+                       ["migrador passa a herdar" "membro indevido do dono: idp_migrator"
+                        "GRANT idp_api_owner TO idp_migrator WITH INHERIT TRUE" "GRANT idp_api_owner TO idp_migrator WITH INHERIT FALSE"]
+                       ["posse inesperada" "posse inesperada"
+                        "CREATE SCHEMA fixture_owned AUTHORIZATION idp_api_owner" "DROP SCHEMA fixture_owned"]
+                       ["concessão fora do IdP" "concessão inesperada ao dono"
+                        "CREATE SCHEMA fixture_grant; GRANT USAGE ON SCHEMA fixture_grant TO idp_api_owner" "DROP SCHEMA fixture_grant"]
+                       ["coluna excessiva" "privilégio excessivo: realm_users.password_hash:SELECT"
+                        "GRANT SELECT (password_hash) ON realm_users TO idp_api_owner" "REVOKE SELECT (password_hash) ON realm_users FROM idp_api_owner"]
+                       ["tabela excessiva via PUBLIC" "privilégio excessivo: realm_users:TRUNCATE"
+                        "GRANT TRUNCATE ON realm_users TO PUBLIC" "REVOKE TRUNCATE ON realm_users FROM PUBLIC"]
+                       ["ACL nominal na função" "ACL inesperada em account_write: idp_admin_like"
+                        (str "GRANT EXECUTE ON FUNCTION " signature " TO idp_admin_like") (str "REVOKE EXECUTE ON FUNCTION " signature " FROM idp_admin_like")]
+                       ["PUBLIC na função" "ACL inesperada em account_write: PUBLIC"
+                        (str "GRANT EXECUTE ON FUNCTION " signature " TO PUBLIC") (str "REVOKE EXECUTE ON FUNCTION " signature " FROM PUBLIC")]
+                       ["CREATE no schema da API" "ACL inesperada no schema idp_api: idp_admin_like:CREATE"
+                        "GRANT CREATE ON SCHEMA idp_api TO idp_admin_like" "REVOKE CREATE ON SCHEMA idp_api FROM idp_admin_like"]
+                       ["outro objeto no schema" "objeto inesperado em idp_api"
+                        "CREATE FUNCTION idp_api.fixture_extra() RETURNS int LANGUAGE sql AS 'SELECT 1'" "DROP FUNCTION idp_api.fixture_extra()"]
+                       ["função com outro dono" "função account_write com outro dono"
+                        (str "ALTER FUNCTION " signature " OWNER TO idp_migrator") (str "ALTER FUNCTION " signature " OWNER TO idp_api_owner")]
+                       ["terceiro só com ADMIN" "membro indevido do dono: idp_admin_like"
+                        "GRANT idp_api_owner TO idp_admin_like WITH ADMIN TRUE, INHERIT FALSE, SET FALSE" "REVOKE idp_api_owner FROM idp_admin_like"]
+                       ["superusuário com ADMIN" (str "membro indevido do dono: " dba)
+                        (str "GRANT idp_api_owner TO " dba " WITH ADMIN TRUE, INHERIT FALSE, SET FALSE") (str "REVOKE idp_api_owner FROM " dba)]
+                       ["migrador com ADMIN" "membro indevido do dono: idp_migrator"
+                        "GRANT idp_api_owner TO idp_migrator WITH ADMIN TRUE" "REVOKE ADMIN OPTION FOR idp_api_owner FROM idp_migrator"]
+                       ["operador chega ao dono pelo migrador" "papel do serviço alcança o dono: idp_cli_operator"
+                        "GRANT idp_migrator TO idp_cli_operator WITH INHERIT FALSE, SET TRUE" "REVOKE idp_migrator FROM idp_cli_operator"]
+                       ["runtime chega ao dono por dois vínculos" "papel do serviço alcança o dono: idp_runtime"
+                        "GRANT idp_migrator TO idp_admin_like WITH INHERIT FALSE, SET TRUE; GRANT idp_admin_like TO idp_runtime WITH INHERIT FALSE, SET TRUE"
+                        "REVOKE idp_admin_like FROM idp_runtime; REVOKE idp_migrator FROM idp_admin_like"]]]
+                (testing label
+                  (with-open [breaking (d/superuser (url-of database))]
+                    (sql! breaking break))
+                  (try
+                    (let [before (d/query root boundary-state)]
+                      (doseq [apply! [#(bootstrap! database "idp_runtime") #(migrate! database)]]
+                        (let [[state message] (failure apply!)]
+                          (is (= "42501" state))
+                          (is (str/includes? (str message) finding))
+                          (is (= before (d/query root boundary-state))))))
+                    (finally (sql! root restore))))))
+            (testing "desfeitas as alterações sintéticas, volta a aplicar"
+              (bootstrap! database "idp_runtime")
+              (is (migrate! database)))
+            (testing "superusuário com vínculo sem ADMIN é manutenção confiável"
+              (sql! root (str "GRANT idp_api_owner TO " dba " WITH INHERIT FALSE, SET TRUE"))
+              (try
+                (bootstrap! database "idp_runtime")
+                (is (migrate! database))
+                (finally (sql! root (str "REVOKE idp_api_owner FROM " dba)))))))))))
+
+(deftest bootstrap-and-migration-check-the-same-boundary
+  (let [block #(re-find #"(?s)-- >>> fronteira idp_api.*-- <<< fronteira idp_api" (slurp %))]
+    (is (some? (block "test/fixtures/api-bootstrap.sql")))
+    (is (= (block "test/fixtures/api-bootstrap.sql")
+           (block "resources/migrations/V006__realm_administrators.sql")))))
+
+(def ^:private admin-insert-columns
+  "SELECT attname::text AS name FROM pg_attribute WHERE attrelid = 'public.realm_users'::regclass AND attnum > 0 AND NOT attisdropped AND has_column_privilege('idp_admin', attrelid, attnum, 'INSERT') ORDER BY 1")
+
+(defn- assert-provisioning-by-column [root database]
+  (is (= ["email" "id" "password_hash" "realm_id"] (mapv :name (d/query root admin-insert-columns))))
+  (with-open [admin-ds (pool :admin (credentials "ADMIN" (url-of database)))]
+    (let [realm (:id (realms/create! admin-ds (str "Colunas " (UUID/randomUUID))))]
+      (is (some? (:id (d/account! admin-ds realm "provisionada"))))
+      (doseq [[column value] [["active" "TRUE"] ["auth_epoch" "0"] ["suspension_protection" "NULL"]]]
+        (is (= "42501" (d/sql-state #(jdbc/execute! admin-ds [(str "INSERT INTO realm_users (id, realm_id, email, password_hash, " column ") VALUES (?, ?, ?, 'synthetic-hash', " value ")")
+                                                              (UUID/randomUUID) realm (str (UUID/randomUUID) "@example.test")])))
+            column)))))
+
+(defn- apply-grants! [connection database]
+  (sql! connection (fixture "test/fixtures/grants.sql" database "idp_runtime")))
+
+(deftest admin-insert-is-restricted-to-provisioning-columns
+  (let [database "poc_idp_columns_test"]
+    (with-database database
+      (fn [root]
+        (install! root database "idp_runtime")
+        (testing "instalação e reaplicação válidas"
+          (assert-provisioning-by-column root database)
+          (apply-grants! root database)
+          (assert-provisioning-by-column root database))
+        (testing "o grant amplo nominal anterior é retirado na reaplicação"
+          (sql! root "GRANT INSERT ON realm_users TO idp_admin" "GRANT INSERT (active) ON realm_users TO idp_admin")
+          (is (= 8 (count (d/query root admin-insert-columns))))
+          (dotimes [_ 2]
+            (apply-grants! root database))
+          (assert-provisioning-by-column root database))))))
+
+(def ^:private excessive-insert
+  [["herdado do operador" "active"
+    ["GRANT INSERT (active) ON realm_users TO idp_operator"]
+    ["REVOKE INSERT (active) ON realm_users FROM idp_operator"]]
+   ["via PUBLIC" "created_at, active, auth_epoch, suspension_protection"
+    ["GRANT INSERT ON realm_users TO PUBLIC"]
+    ["REVOKE INSERT ON realm_users FROM PUBLIC"]]
+   ["assumível sem herança" "suspension_protection"
+    ["GRANT INSERT (suspension_protection) ON realm_users TO idp_admin_like"
+     "GRANT idp_admin_like TO idp_admin WITH INHERIT FALSE, SET TRUE"]
+    ["REVOKE idp_admin_like FROM idp_admin"
+     "REVOKE INSERT (suspension_protection) ON realm_users FROM idp_admin_like"]]])
+
+(deftest excessive-effective-insert-refuses-the-whole-matrix
+  (let [database "poc_idp_excess_test"]
+    (with-database database
+      (fn [root]
+        (bootstrap! database "idp_runtime")
+        (migrate! database)
+        ;; Preparo anterior com o grant amplo nominal: a recusa também não pode retirá-lo pela metade.
+        (sql! root "GRANT INSERT ON realm_users TO idp_admin")
+        (doseq [[label columns break restore] excessive-insert]
+          (testing label
+            (apply sql! root break)
+            (try
+              (let [before (d/query root boundary-state)
+                    [state message] (failure #(apply-grants! root database))]
+                (is (= "42501" state))
+                (is (str/includes? (str message) (str "diverge nas colunas: " columns)))
+                (is (= before (d/query root boundary-state)) "autocommit: nada aplicado")
+                (testing "dentro de transação externa, o trabalho anterior também não é confirmado"
+                  (with-open [outer (d/superuser (url-of database))]
+                    (.setAutoCommit outer false)
+                    (sql! outer "CREATE TABLE public.fixture_outer (x int)")
+                    (is (= "42501" (first (failure #(apply-grants! outer database)))))
+                    (.rollback outer))
+                  (is (= before (d/query root boundary-state)))))
+              (finally (apply sql! root restore)))))
+        (testing "matriz válida dentro de transação externa não confirma nada"
+          (let [before (d/query root boundary-state)]
+            (with-open [outer (d/superuser (url-of database))]
+              (.setAutoCommit outer false)
+              (sql! outer "CREATE TABLE public.fixture_outer (x int)")
+              (apply-grants! outer database)
+              (.rollback outer))
+            (is (= before (d/query root boundary-state)))))
+        (testing "corrigido só o que era incompatível, o preparo vale e provisiona"
+          (apply-grants! root database)
+          (assert-provisioning-by-column root database)
+          (apply-grants! root database)
+          (assert-provisioning-by-column root database))))))
+
+(deftest administrative-413-and-503-stay-plain-text
+  (with-open [runtime-ds (db/datasource :runtime)]
+    (let [app (server/handler runtime-ds d/origin false)
+          response (atom nil)]
+      (with-out-str
+        (reset! response (app {:request-method :post
+                               :uri (str "/realms/" (UUID/randomUUID) "/admin/users/" (UUID/randomUUID) "/suspend")
+                               :headers {}
+                               :body (ByteArrayInputStream. (byte-array 8193))})))
+      (is (= 413 (:status @response)))
+      (is (= "text/plain; charset=utf-8" (get-in @response [:headers "content-type"])))
+      (is (= "no-store" (get-in @response [:headers "cache-control"]))))))

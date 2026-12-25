@@ -1,0 +1,414 @@
+(ns poc-idp.unit-test
+  (:require [clojure.data.json :as json]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [next.jdbc :as jdbc]
+            [poc-idp.auth :as auth]
+            [poc-idp.cli :as cli]
+            [poc-idp.db :as db]
+            [poc-idp.realms :as realms]
+            [poc-idp.server :as server]
+            [poc-idp.test-support :as test-support]
+            [poc-idp.user-contract :as user-contract]))
+
+(deftest email-normalization-and-validation
+  (testing "trims and lowercases valid addresses"
+    (is (= "person.name+tag@example.test" (auth/normalize-email " Person.Name+Tag@Example.Test ")))
+    (is (auth/valid-email? "a@b.example")))
+  (testing "rejects malformed, overlong and non-string values"
+    (doseq [email [nil 4 "" "no-at.example" "a..b@example.test" "a@localhost" "a@-bad.example"]]
+      (is (false? (auth/valid-email? email))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"E-mail inválido"
+                          (auth/normalize-email (str (apply str (repeat 65 "a")) "@example.test"))))))
+
+(deftest email-normalization-is-independent-of-default-locale
+  (let [previous-locale (java.util.Locale/getDefault)]
+    (try
+      (java.util.Locale/setDefault (java.util.Locale. "tr" "TR"))
+      (is (= "i@example.test" (auth/normalize-email "I@Example.Test")))
+      (finally (java.util.Locale/setDefault previous-locale)))))
+
+(deftest realm-input-validation
+  (is (= "Equipe A" (realms/validate-name "Equipe A")))
+  (doseq [name [nil "" " \t\n"]]
+    (is (= :invalid-name
+           (try (realms/validate-name name) nil
+                (catch clojure.lang.ExceptionInfo exception (:code (ex-data exception)))))))
+  (is (= :invalid-uuid
+         (try (realms/parse-id "not-a-uuid") nil
+              (catch clojure.lang.ExceptionInfo exception (:code (ex-data exception)))))))
+
+(deftest public-origin-must-be-a-bare-http-origin
+  (let [valid-origin (ns-resolve 'poc-idp.server 'valid-origin?)
+        origin-settings (ns-resolve 'poc-idp.server 'origin-settings)
+        same-origin? (ns-resolve 'poc-idp.server 'same-origin?)]
+    (is (valid-origin "https://idp.example.test"))
+    (is (valid-origin "http://127.0.0.1:8080"))
+    (is (= {:origin "HTTPS://IdP.example.test" :secure? true}
+           (origin-settings "HTTPS://IdP.example.test")))
+    (is (= {:origin "https://idp.example.test:443" :secure? true}
+           (origin-settings "https://idp.example.test:443")))
+    (is (false? (:secure? (origin-settings "HTTP://idp.example.test:80"))))
+    (is (same-origin? "HTTPS://IdP.example.test" "https://idp.example.test:443"))
+    (is (same-origin? "https://idp.example.test:443" "HTTPS://IDP.EXAMPLE.TEST"))
+    (is (false? (same-origin? "https://idp.example.test" "https://other.example.test")))
+    (doseq [origin [nil "https://" "https://?query" "https://user@idp.example.test"
+                    "http://idp.example.test/path" "http://idp.example.test?query"
+                    "http://idp.example.test:70000"]]
+      (is (false? (valid-origin origin)) (pr-str origin)))))
+
+(deftest normalized-https-configuration-secures-session-and-csrf-cookies
+  (let [previous-locale (java.util.Locale/getDefault)]
+    (try
+      (java.util.Locale/setDefault (java.util.Locale. "tr" "TR"))
+      (let [origin-settings (ns-resolve 'poc-idp.server 'origin-settings)
+            settings (origin-settings "HTTPS://IdP.example.test")
+            realm-id (java.util.UUID/randomUUID)
+            app (server/handler nil (:origin settings) (:secure? settings))
+            responses (atom nil)
+            captured (with-out-str
+                       (with-redefs [jdbc/execute-one! (fn [& _]
+                                                         {:id realm-id :display_name "Realm" :active true})
+                                     auth/authenticate! (fn [& _]
+                                                          {:id (java.util.UUID/randomUUID) :session_epoch 1})
+                                     auth/issue-session! (fn [& _] "synthetic-session-token")]
+                         (let [path (str "/realms/" realm-id)
+                               login (app {:request-method :get :uri (str path "/login") :headers {}})
+                               csrf-cookie (first (str/split (get-in login [:headers "set-cookie"]) #";"))
+                               csrf (second (re-find #"=([^;]+)" csrf-cookie))
+                               post (app {:request-method :post
+                                          :uri (str path "/login")
+                                          :headers {"origin" "https://idp.example.test:443"
+                                                    "cookie" csrf-cookie
+                                                    "content-type" "application/x-www-form-urlencoded"}
+                                          :body (java.io.ByteArrayInputStream.
+                                                 (.getBytes (str "csrf=" csrf "&email=a%40example.test&password=x") "UTF-8"))})
+                               rejected (app {:request-method :post
+                                              :uri (str path "/login")
+                                              :headers {"origin" "https://other.example.test"
+                                                        "cookie" csrf-cookie
+                                                        "content-type" "application/x-www-form-urlencoded"}
+                                              :body (java.io.ByteArrayInputStream.
+                                                     (.getBytes (str "csrf=" csrf "&email=a%40example.test&password=x") "UTF-8"))})]
+                           (reset! responses {:login login :post post :rejected rejected}))))]
+        (is (.contains (get-in @responses [:login :headers "set-cookie"]) "; Secure"))
+        (is (= 303 (get-in @responses [:post :status])))
+        (is (.contains (get-in @responses [:post :headers "set-cookie"]) "; Secure"))
+        (is (= 403 (get-in @responses [:rejected :status])))
+        (is (string? captured)))
+      (finally (java.util.Locale/setDefault previous-locale)))))
+
+(deftest disposable-database-preflight
+  (let [url "jdbc:postgresql://127.0.0.1:55432/poc_idp_local_test"
+        base {"POC_IDP_TEST_DISPOSABLE" "1"
+              "POC_IDP_TEST_DATABASE_URL" url
+              "IDP_MIGRATION_DATABASE_URL" url
+              "IDP_ADMIN_DATABASE_URL" url
+              "IDP_RUNTIME_DATABASE_URL" url
+              "IDP_MIGRATION_DATABASE_USER" "migrator"
+              "IDP_ADMIN_DATABASE_USER" "admin"
+              "IDP_RUNTIME_DATABASE_USER" "runtime"
+              "IDP_MIGRATION_DATABASE_PASSWORD" "synthetic-migration-only"
+              "IDP_ADMIN_DATABASE_PASSWORD" "synthetic-admin-only"
+              "IDP_RUNTIME_DATABASE_PASSWORD" "synthetic-runtime-only"}]
+    (is (nil? (test-support/config-error base)))
+    (is (= :missing-disposable-marker (test-support/config-error (dissoc base "POC_IDP_TEST_DISPOSABLE"))))
+    (is (= :unsafe-test-database-url
+           (test-support/config-error (assoc base "POC_IDP_TEST_DATABASE_URL"
+                                             "jdbc:postgresql://127.0.0.1:55432/existing"))))
+    (is (= :conflicting-role-database-url
+           (test-support/config-error (assoc base "IDP_RUNTIME_DATABASE_URL"
+                                             "jdbc:postgresql://127.0.0.1:55432/other_test"))))
+    (is (= :roles-must-use-distinct-users
+           (test-support/config-error (assoc base "IDP_RUNTIME_DATABASE_USER" "admin"))))))
+
+(deftest database-error-classification
+  (is (= :database-credentials (db/failure-kind (java.sql.SQLException. "rejected" "28P01"))))
+  (is (= :database-credentials (db/failure-kind (java.sql.SQLException. "PKIX path rejected" "28P01"))))
+  (is (= :database-tls (db/failure-kind (java.sql.SQLException. "PKIX path building failed" "08006"))))
+  (is (= :database-tls
+         (db/failure-kind (java.sql.SQLException.
+                           "The hostname db.example could not be verified by hostnameverifier org.postgresql.ssl.PGjdbcHostnameVerifier" "08006"))))
+  (is (= :database-tls
+         (db/failure-kind (ex-info "query wrapper"
+                                   {}
+                                   (java.sql.SQLException. "SSL failed" "08006"
+                                                           (javax.net.ssl.SSLHandshakeException.
+                                                            "No subject alternative DNS name matching db.example"))))))
+  (is (= :database-access-policy (db/failure-kind (java.sql.SQLException. "no pg_hba.conf entry; no encryption" "28000"))))
+  (is (= :database-access-policy (db/failure-kind (java.sql.SQLException. "no pg_hba.conf entry for SSL host" "28000"))))
+  (is (= :database-permission (db/failure-kind (java.sql.SQLException. "certificate text does not change SQL state" "42501"))))
+  (is (= :database-unavailable
+         (db/failure-kind (java.sql.SQLException. "Connection to localhost:1 refused. Check that hostname and port are correct." "08001"))))
+  (is (= :database-unavailable (db/failure-kind (java.sql.SQLException. "lock timeout" "55P03"))))
+  (is (= :database-schema (db/failure-kind (java.sql.SQLException. "relation missing" "42P01"))))
+  (is (= :database (db/failure-kind (java.sql.SQLException. "unexpected" "XX000")))))
+
+(deftest cli-preserves-published-database-error-codes
+  (let [error-info (ns-resolve 'poc-idp.cli 'error-info)]
+    (is (= "database_tls_error"
+           (:code (error-info (java.sql.SQLException. "certificate verification failed" "08006")))))
+    (is (= "database_access_policy_error"
+           (:code (error-info (java.sql.SQLException. "no pg_hba.conf entry; no encryption" "28000")))))
+    (is (= "database_unavailable"
+           (:code (error-info (java.sql.SQLException. "Connection refused" "08001")))))))
+
+(deftest wrapped-database-error-keeps-category-in-http-response-and-log
+  (let [response (atom nil)
+        captured (with-out-str
+                   (with-redefs [jdbc/execute-one! (fn [& _]
+                                                     (throw (ex-info "wrapped driver error" {}
+                                                                     (java.sql.SQLException.
+                                                                      "Connection to localhost:1 refused. Check that hostname and port are correct."
+                                                                      "08001"))))]
+                     (reset! response ((server/handler nil "http://127.0.0.1:8080" false)
+                                       {:request-method :get
+                                        :uri (str "/realms/" (java.util.UUID/randomUUID) "/login")
+                                        :headers {}}))))]
+    (is (= 503 (:status @response)))
+    (is (string? (get-in @response [:headers "x-correlation-id"])))
+    (is (.contains captured "database-unavailable"))))
+
+(deftest overloaded-authentication-returns-correlated-503
+  (let [realm-id (java.util.UUID/randomUUID)
+        app (server/handler nil "http://127.0.0.1:8080" false)
+        response (atom nil)
+        captured (with-out-str
+                   (with-redefs [jdbc/execute-one! (fn [& _] {:id realm-id :display_name "Realm" :active true})
+                                 auth/authenticate! (fn [& _]
+                                                      (throw (ex-info "busy" {:code :authentication-overloaded})))]
+                     (let [login (app {:request-method :get
+                                       :uri (str "/realms/" realm-id "/login")
+                                       :headers {}})
+                           csrf-cookie (first (str/split (get-in login [:headers "set-cookie"]) #";"))
+                           csrf (second (re-find #"=([^;]+)" csrf-cookie))]
+                       (reset! response
+                               (app {:request-method :post
+                                     :uri (str "/realms/" realm-id "/login")
+                                     :headers {"origin" "http://127.0.0.1:8080"
+                                               "cookie" csrf-cookie
+                                               "content-type" "application/x-www-form-urlencoded"}
+                                     :body (java.io.ByteArrayInputStream.
+                                            (.getBytes (str "csrf=" csrf "&email=a%40example.test&password=x") "UTF-8"))})))))]
+    (is (= 503 (:status @response)))
+    (is (string? (get-in @response [:headers "x-correlation-id"])))
+    (is (.contains captured "http_request"))))
+
+(deftest oversized-form-is-rejected-before-parser-with-correlation
+  (let [app (server/handler nil "http://127.0.0.1:8080" false)
+        response (atom nil)
+        captured (with-out-str
+                   (reset! response (app {:request-method :post
+                                          :uri "/realms/00000000-0000-0000-0000-000000000000/login"
+                                          :headers {"origin" "http://127.0.0.1:8080"
+                                                    "content-type" "application/x-www-form-urlencoded"}
+                                          :body (java.io.ByteArrayInputStream. (.getBytes (apply str (repeat 8193 "x")) "UTF-8"))})))]
+    (is (= 413 (:status @response)))
+    (is (string? (get-in @response [:headers "x-correlation-id"])))
+    (is (.contains captured "http_request"))))
+
+(deftest cli-json-conversion
+  (let [id (java.util.UUID/randomUUID)
+        now (java.time.Instant/parse "2026-12-24T00:00:00Z")]
+    (is (= {"id" (str id) "nested" ["2026-12-24T00:00:00Z"]}
+           (cli/json-value {:id id :nested [now]})))))
+
+(deftest user-cli-example-contract-uses-the-published-json-writer
+  (let [realm-id (java.util.UUID/fromString "11111111-1111-4111-8111-111111111111")
+        user-id (java.util.UUID/fromString "22222222-2222-4222-8222-222222222222")
+        event-id (java.util.UUID/fromString "33333333-3333-4333-8333-333333333333")
+        correlation (java.util.UUID/fromString "44444444-4444-4444-8444-444444444444")
+        emitted-by-cli (ns-resolve 'poc-idp.cli 'emit!)
+        reference-line (slurp "test/fixtures/user-cli-contract.json")
+        reference (json/read-str reference-line)
+        user {:id user-id
+              :realm_id realm-id
+              :email "ana@example.test"
+              :active false
+              :created_at (java.time.Instant/parse "2026-12-25T03:00:00Z")}
+        publish (fn [data]
+                  (with-out-str
+                    (emitted-by-cli "info" "command_complete" {"ok" true "data" (cli/json-value data)})))
+        line (publish {:realm_id realm-id
+                       :user user
+                       :changed true
+                       :sessions_revoked 1
+                       :event_id event-id
+                       :correlation correlation})
+        response (json/read-str line)
+        decision (user-contract/read-suspend line)
+        error-info (ns-resolve 'poc-idp.cli 'error-info)
+        usage-error (error-info (ex-info "invalid synthetic uuid" {:code :invalid-uuid}))
+        error-response (json/read-str
+                        (with-out-str
+                          (emitted-by-cli "error" "command_failed"
+                                          {"ok" false
+                                           "error" (select-keys usage-error [:code :message])})))]
+    (is (= (get reference "data") (get response "data")))
+    (is (= {:ok true
+            :decision :suspended-now
+            :realm "11111111-1111-4111-8111-111111111111"
+            :user "22222222-2222-4222-8222-222222222222"
+            :active false
+            :changed true
+            :sessions-revoked 1
+            :event "33333333-3333-4333-8333-333333333333"
+            :correlation "44444444-4444-4444-8444-444444444444"}
+           decision
+           (user-contract/read-suspend reference-line)))
+    (is (= decision (user-contract/read-suspend
+                     (json/write-str (assoc-in response ["data" "extension"] {"nested" {"optional" true}})))))
+    (is (= "invalid_uuid" (:code usage-error)))
+    (is (= 3 (:exit usage-error)))
+    (is (= "invalid_uuid" (get-in error-response ["error" "code"])))
+    (is (false? (get error-response "ok")))
+    (is (= ["data.changed" "Campo de contrato ausente ou inválido: data.changed"]
+           (user-contract/contract-failure user-contract/read-suspend (update response "data" dissoc "changed"))))
+    (is (= ["data.event_id" "Campo de contrato ausente ou inválido: data.event_id"]
+           (user-contract/contract-failure user-contract/read-suspend (assoc-in response ["data" "event_id"] 42))))
+    (is (= ["ok" "Campo de contrato ausente ou inválido: ok"]
+           (user-contract/contract-failure user-contract/read-suspend error-response)))
+    (let [repeat-decision (user-contract/read-suspend
+                           (json/write-str (assoc-in response ["data" "changed"] false)))]
+      (is (= :already-suspended (:decision repeat-decision)))
+      (is (false? (:changed repeat-decision))))
+    (is (= {:ok true
+            :decision :nothing-to-do
+            :realm "11111111-1111-4111-8111-111111111111"
+            :user "22222222-2222-4222-8222-222222222222"
+            :active false}
+           (user-contract/read-get (publish user))))))
+
+(deftest only-account-mutations-reuse-the-recorded-correlation-in-the-envelope
+  (let [recorded (java.util.UUID/fromString "44444444-4444-4444-8444-444444444444")
+        realm-id "11111111-1111-4111-8111-111111111111"
+        target "22222222-2222-4222-8222-222222222222"
+        run (fn [operation]
+              (json/read-str
+               (with-out-str
+                 (with-redefs [cli/execute (fn [_] {:correlation recorded})]
+                   (cli/-main "user" operation realm-id target)))))]
+    (doseq [operation ["suspend" "reactivate" "grant-admin" "revoke-admin"]]
+      (is (= (str recorded) (get (run operation) "correlation")) operation))
+    (let [first-query (run "event")
+          second-query (run "event")]
+      (is (= (str recorded)
+             (get-in first-query ["data" "correlation"])
+             (get-in second-query ["data" "correlation"]))
+          "data preserva a correlação histórica")
+      (is (= 3 (count (set [(str recorded) (get first-query "correlation") (get second-query "correlation")])))
+          "cada consulta tem a própria correlação no envelope"))))
+
+(deftest cli-rejects-usage-before-opening-a-database
+  (doseq [[args expected] [[["realm" "unknown"] :usage]
+                           [["realm" "get" "not-a-uuid"] :invalid-uuid]
+                           [["realm" "create"] :usage]
+                           [["user" "provision" "not-a-uuid" "a@example.test"] :invalid-uuid]
+                           [["user" "wrong" "00000000-0000-0000-0000-000000000000" "a@example.test"] :usage]]]
+    (let [error (try
+                  (with-redefs [db/datasource (fn [& _] (throw (ex-info "datasource reached" {:code :database})))
+                                db/close! (fn [& _] nil)]
+                    (cli/execute args))
+                  nil
+                  (catch clojure.lang.ExceptionInfo exception exception))]
+      (is (= expected (:code (ex-data error))) (pr-str args)))))
+
+(deftest user-operations-validate-realm-and-stable-target-before-database
+  (let [validate (ns-resolve 'poc-idp.cli 'validate-command!)
+        realm-id (str (java.util.UUID/randomUUID))
+        user-id (str (java.util.UUID/randomUUID))]
+    (doseq [args [["user" "list" realm-id]
+                  ["user" "get" realm-id user-id]
+                  ["user" "get" realm-id "ana@example.test"]
+                  ["user" "suspend" realm-id user-id]
+                  ["user" "reactivate" realm-id user-id]
+                  ["user" "grant-admin" realm-id user-id]
+                  ["user" "revoke-admin" realm-id user-id]
+                  ["user" "events" realm-id]
+                  ["user" "event" realm-id user-id]]]
+      (is (try (validate args) true
+               (catch clojure.lang.ExceptionInfo _ false)) (pr-str args)))
+    (doseq [args [["user" "suspend" realm-id "ana@example.test"]
+                  ["user" "reactivate" realm-id "ana@example.test"]
+                  ["user" "grant-admin" realm-id "ana@example.test"]
+                  ["user" "revoke-admin" realm-id "ana@example.test"]
+                  ["user" "get" realm-id "not-a-uuid"]
+                  ["user" "list" "not-a-uuid"]
+                  ["user" "suspend" "not-a-uuid" user-id]]]
+      (is (= :invalid-uuid
+             (try (validate args) nil
+                  (catch clojure.lang.ExceptionInfo exception (:code (ex-data exception)))))
+          (pr-str args)))))
+
+(deftest stale-account-authentication-does-not-issue-a-cookie
+  (let [realm-id (java.util.UUID/randomUUID)
+        login-post (ns-resolve 'poc-idp.server 'login-post)
+        response (with-redefs [auth/authenticate! (fn [& _] {:id (java.util.UUID/randomUUID)
+                                                             :session_epoch 0
+                                                             :auth_epoch 0})
+                               auth/issue-session! (fn [& _]
+                                                     (throw (ex-info "stale auth" {:code :account-unavailable})))]
+                   (login-post nil {:id realm-id} "Realm" "" "idp_session" false
+                               {"email" "ana@example.test" "password" "synthetic"}))]
+    (is (= 403 (:status response)))
+    (is (nil? (get-in response [:headers "set-cookie"])))))
+
+(deftest password-hash-queue-is-bounded
+  (let [slots @(ns-resolve 'poc-idp.auth 'hash-slots)
+        password (.toCharArray "Synthetic-overload-pass!")
+        started (System/nanoTime)]
+    (.acquire slots)
+    (.acquire slots)
+    (try
+      (let [failure (try (auth/hash-password password)
+                         nil
+                         (catch clojure.lang.ExceptionInfo exception exception))]
+        (is (= :authentication-overloaded (:code (ex-data failure))))
+        (is (every? #(= \u0000 %) password))
+        (is (< (/ (- (System/nanoTime) started) 1000000) 1500)))
+      (finally
+        (.release slots)
+        (.release slots)))))
+
+(deftest explicit-test-datasource-refuses-jvm-properties-without-connecting
+  (let [names ["IDP_RUNTIME_DATABASE_URL" "IDP_RUNTIME_DATABASE_USER" "IDP_RUNTIME_DATABASE_PASSWORD"]
+        previous (into {} (map (fn [name] [name (System/getProperty name)]) names))]
+    (try
+      (System/setProperty "IDP_RUNTIME_DATABASE_URL" "jdbc:postgresql://127.0.0.1:1/untrusted_test")
+      (System/setProperty "IDP_RUNTIME_DATABASE_USER" "synthetic-user")
+      (System/setProperty "IDP_RUNTIME_DATABASE_PASSWORD" "synthetic-password")
+      (let [failure (try (db/datasource :runtime {})
+                         nil
+                         (catch clojure.lang.ExceptionInfo exception exception))]
+        (is (= :configuration (:code (ex-data failure)))))
+      (finally
+        (doseq [name names]
+          (if-let [value (get previous name)]
+            (System/setProperty name value)
+            (System/clearProperty name)))))))
+
+(deftest blocked-login-does-not-run-dummy-argon2
+  (let [verify-var (ns-resolve 'poc-idp.auth 'verify-password)]
+    (with-redefs-fn {#'auth/allow-attempt? (fn [& _] false)
+                     verify-var (fn [& _] (throw (ex-info "Argon2 should not run" {})))}
+      (fn []
+        (is (nil? (auth/authenticate! nil (java.util.UUID/randomUUID)
+                                      "blocked@example.test" (.toCharArray "Synthetic-blocked-pass!"))))))))
+
+(deftest delegated-page-parameters-are-scalar-and-capped
+  (let [page-params (ns-resolve 'poc-idp.server 'page-params)]
+    (is (= {:search "" :limit 20 :offset 0} (page-params nil)))
+    (is (= {:search "ana" :limit 100 :offset 7} (page-params {"q" " ANA " "limit" "100000" "offset" "7"})))
+    (doseq [invalid [{"limit" "0"} {"limit" "-1"} {"limit" "1.5"} {"offset" "-1"} {"offset" "1234567890"}
+                     {"limit" ["1" "2"]} {"q" ["a" "b"]} {"q" (apply str (repeat 255 "a"))}]]
+      (is (nil? (page-params invalid)) (pr-str invalid)))))
+
+(deftest delegated-operations-refuse-a-missing-token-before-the-database
+  ;; Token nulo seria lido pela função SQL como caminho do operador.
+  (doseq [token [nil "" "curto"]
+          attempt [#(auth/delegated-write! nil (java.util.UUID/randomUUID) token "x" "suspend" (java.util.UUID/randomUUID))
+                   #(auth/delegated-get nil (java.util.UUID/randomUUID) token "x")
+                   #(auth/delegated-list nil (java.util.UUID/randomUUID) token {:search "" :limit 1 :offset 0})]]
+    (is (= :session-invalid
+           (try (attempt) nil
+                (catch clojure.lang.ExceptionInfo exception (:code (ex-data exception))))))))

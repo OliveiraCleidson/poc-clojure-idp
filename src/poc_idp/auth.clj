@@ -1,0 +1,294 @@
+(ns poc-idp.auth
+  (:require [clojure.string :as str]
+            [poc-idp.db :as db]
+            [next.jdbc :as jdbc]
+            [next.jdbc.result-set :as rs])
+  (:import [de.mkammerer.argon2 Argon2Factory Argon2Factory$Argon2Types]
+           [java.security MessageDigest SecureRandom]
+           [java.util Base64 Locale UUID]
+           [java.util.concurrent Semaphore TimeUnit]))
+
+(def ^:private random (SecureRandom.))
+(def ^:private hash-slots (Semaphore. 2))
+(def ^:private argon-iterations 3)
+(def ^:private argon-memory-kib 65536)
+
+(defn- realms-id [value]
+  (if (instance? UUID value)
+    value
+    (try (UUID/fromString value)
+         (catch Exception _ (throw (ex-info "UUID inválido" {:code :invalid-uuid}))))))
+
+(defn- argon [] (Argon2Factory/create Argon2Factory$Argon2Types/ARGON2id))
+
+(defn lock-realm! [tx realm-id]
+  (jdbc/execute-one! tx ["SELECT pg_advisory_xact_lock(hashtextextended(?, 0))" (str realm-id)]))
+
+(def ^:private email-pattern
+  #"(?i)[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
+
+(defn normalize-email [value]
+  (let [email (when (string? value) (.toLowerCase ^String (str/trim value) Locale/ROOT))
+        local-part (first (str/split (or email "") #"@" 2))]
+    (if (and email (<= (count email) 254) (<= (count local-part) 64)
+             (re-matches email-pattern email))
+      email
+      (throw (ex-info "E-mail inválido" {:code :invalid-email})))))
+
+(defn valid-email? [value]
+  (try (normalize-email value) true
+       (catch clojure.lang.ExceptionInfo _ false)))
+
+(defn hash-password [^chars password]
+  (when (or (nil? password) (zero? (alength password)))
+    (throw (ex-info "Senha vazia" {:code :invalid-password})))
+  (when-not (.tryAcquire hash-slots 250 TimeUnit/MILLISECONDS)
+    (java.util.Arrays/fill password \u0000)
+    (throw (ex-info "Serviço de autenticação ocupado" {:code :authentication-overloaded})))
+  (try
+    (let [hasher (argon)]
+      (try (.hash hasher argon-iterations argon-memory-kib 1 password)
+           (finally (.wipeArray hasher password))))
+    (finally (.release hash-slots))))
+
+(defn- verify-password [encoded ^chars password]
+  (when-not (.tryAcquire hash-slots 250 TimeUnit/MILLISECONDS)
+    (java.util.Arrays/fill password \u0000)
+    (throw (ex-info "Serviço de autenticação ocupado" {:code :authentication-overloaded})))
+  (try
+    (let [hasher (argon)]
+      (try
+        (if encoded (.verify hasher encoded password)
+            (do (.hash hasher argon-iterations argon-memory-kib 1 password) false))
+        (finally (.wipeArray hasher password))))
+    (finally (.release hash-slots))))
+
+(defn provision! [ds realm-id email password]
+  (let [realm-id (realms-id realm-id)
+        email (normalize-email email)
+        password-hash (hash-password password)
+        user-id (UUID/randomUUID)]
+    (jdbc/with-transaction [tx ds]
+      (lock-realm! tx realm-id)
+      (when-not (jdbc/execute-one! tx ["SELECT id FROM realms WHERE id = ? AND active = TRUE" realm-id])
+        (throw (ex-info "Realm indisponível" {:code :not-found})))
+      (or (jdbc/execute-one! tx
+                             ["INSERT INTO realm_users (id, realm_id, email, password_hash) VALUES (?, ?, ?, ?) ON CONFLICT (realm_id, email) DO NOTHING RETURNING id"
+                              user-id realm-id email password-hash]
+                             {:builder-fn rs/as-unqualified-lower-maps})
+          (jdbc/execute-one! tx ["SELECT id FROM realm_users WHERE realm_id = ? AND email = ?" realm-id email]
+                             {:builder-fn rs/as-unqualified-lower-maps})))))
+
+(defn allow-attempt? [ds realm-id email]
+  (let [row (jdbc/execute-one! ds
+                               ["INSERT INTO login_attempts (realm_id, email, attempts, window_started_at) VALUES (?, ?, 1, now()) ON CONFLICT (realm_id, email) DO UPDATE SET attempts = CASE WHEN login_attempts.window_started_at < now() - interval '15 minutes' THEN 1 ELSE login_attempts.attempts + 1 END, window_started_at = CASE WHEN login_attempts.window_started_at < now() - interval '15 minutes' THEN now() ELSE login_attempts.window_started_at END RETURNING attempts"
+                                realm-id email]
+                               {:builder-fn rs/as-unqualified-lower-maps})]
+    (<= (:attempts row) 5)))
+
+(defn authenticate! [ds realm-id email password]
+  (let [realm-id (realms-id realm-id)]
+    (try
+      (if-not (valid-email? email)
+        (do (verify-password nil password) nil)
+        (let [email (normalize-email email)]
+          (if-not (allow-attempt? ds realm-id email)
+            nil
+            (let [user (jdbc/execute-one! ds
+                                          ["SELECT u.id, u.password_hash, u.auth_epoch, r.session_epoch FROM realm_users u JOIN realms r ON r.id = u.realm_id WHERE u.realm_id = ? AND u.email = ? AND u.active = TRUE AND r.active = TRUE"
+                                           realm-id email]
+                                          {:builder-fn rs/as-unqualified-lower-maps})
+                  password-valid? (verify-password (:password_hash user) password)]
+              (when (and user password-valid?) user)))))
+      (finally (when password (java.util.Arrays/fill ^chars password \u0000))))))
+
+(defn- digest [^String token]
+  (.digest (MessageDigest/getInstance "SHA-256") (.getBytes token "UTF-8")))
+
+(defn issue-session! [ds realm-id user-id expected-epoch expected-auth-epoch]
+  (let [realm-id (realms-id realm-id)
+        token-bytes (byte-array 32)
+        _ (.nextBytes random token-bytes)
+        token (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) token-bytes)
+        hash (digest token)]
+    (jdbc/with-transaction [tx ds]
+      (lock-realm! tx realm-id)
+      (when-not (jdbc/execute-one! tx ["SELECT id FROM realms WHERE id = ? AND active = TRUE AND session_epoch = ?" realm-id expected-epoch])
+        (throw (ex-info "Realm indisponível" {:code :realm-unavailable})))
+      (when-not (jdbc/execute-one! tx
+                                   ["INSERT INTO realm_sessions (token_hash, realm_id, user_id, idle_expires_at, absolute_expires_at) SELECT ?, ?, u.id, statement_timestamp() + interval '30 minutes', statement_timestamp() + interval '8 hours' FROM realm_users u WHERE u.realm_id = ? AND u.id = ? AND u.active = TRUE AND u.auth_epoch = ? RETURNING token_hash"
+                                    hash realm-id realm-id user-id expected-auth-epoch])
+        (throw (ex-info "Conta indisponível" {:code :account-unavailable}))))
+    token))
+
+(defn- session-token? [token]
+  (boolean (and token (re-matches #"[A-Za-z0-9_-]{40,50}" token))))
+
+(defn- touch-session
+  "Confirma a sessão vigente e renova o prazo ocioso. Chamar somente depois da trava do realm."
+  [tx realm-id token]
+  (jdbc/execute-one! tx
+                     ["UPDATE realm_sessions AS s SET last_seen_at = statement_timestamp(), idle_expires_at = LEAST(statement_timestamp() + interval '30 minutes', s.absolute_expires_at) FROM realm_users AS u, realms AS r WHERE s.realm_id = ? AND s.token_hash = ? AND u.id = s.user_id AND u.realm_id = s.realm_id AND u.active = TRUE AND r.id = s.realm_id AND r.active = TRUE AND s.idle_expires_at > statement_timestamp() AND s.absolute_expires_at > statement_timestamp() RETURNING u.id, u.email"
+                      realm-id (digest token)]
+                     {:builder-fn rs/as-unqualified-lower-maps}))
+
+(defn session-user [ds realm-id token]
+  (let [realm-id (realms-id realm-id)]
+    (when (session-token? token)
+      (jdbc/with-transaction [tx ds]
+        (lock-realm! tx realm-id)
+        (touch-session tx realm-id token)))))
+
+(defn revoke-session! [ds realm-id token]
+  (let [realm-id (realms-id realm-id)]
+    (when token
+      (jdbc/with-transaction [tx ds]
+        (lock-realm! tx realm-id)
+        (jdbc/execute! tx ["DELETE FROM realm_sessions WHERE realm_id = ? AND token_hash = ?" realm-id (digest token)])))))
+
+(defn revoke-realm-sessions! [tx realm-id]
+  (jdbc/execute! tx ["DELETE FROM realm_sessions WHERE realm_id = ?" realm-id]))
+
+(defn- realm-active! [tx realm-id]
+  (when-not (jdbc/execute-one! tx ["SELECT id FROM realms WHERE id = ? AND active = TRUE" realm-id])
+    (throw (ex-info "Realm indisponível" {:code :realm-unavailable}))))
+
+(defn- user-by-id [tx realm-id user-id]
+  (jdbc/execute-one! tx ["SELECT id, realm_id, email, active, created_at FROM realm_users WHERE realm_id = ? AND id = ?"
+                         realm-id user-id]
+                     {:builder-fn rs/as-unqualified-lower-maps}))
+
+(defn list-users [ds realm-id]
+  (let [realm-id (realms-id realm-id)]
+    (jdbc/with-transaction [tx ds]
+      (realm-active! tx realm-id)
+      (jdbc/execute! tx ["SELECT id, realm_id, email, active, created_at FROM realm_users WHERE realm_id = ? ORDER BY created_at, id" realm-id]
+                     {:builder-fn rs/as-unqualified-lower-maps}))))
+
+(defn get-user [ds realm-id target]
+  (let [realm-id (realms-id realm-id)
+        user-id (try (UUID/fromString target) (catch Exception _ nil))]
+    (jdbc/with-transaction [tx ds]
+      (realm-active! tx realm-id)
+      (or (jdbc/execute-one! tx
+                             (if user-id
+                               ["SELECT id, realm_id, email, active, created_at FROM realm_users WHERE realm_id = ? AND id = ?"
+                                realm-id user-id]
+                               ["SELECT id, realm_id, email, active, created_at FROM realm_users WHERE realm_id = ? AND email = ?"
+                                realm-id (normalize-email target)])
+                             {:builder-fn rs/as-unqualified-lower-maps})
+          (throw (ex-info "Conta não encontrada" {:code :not-found}))))))
+
+(defn- write-account!
+  "Escreve conta ou mandato pela função única, que trava o realm e decide depois da espera.
+  Token nulo é o caminho do operador, conferido pelo login SQL; a recusa volta como :code."
+  [tx realm-id user-id action token correlation]
+  (let [row (jdbc/execute-one! tx
+                               ["SELECT write_status, write_outcome, write_changed, write_sessions_revoked, write_event_id FROM idp_api.account_write(?::uuid, ?::uuid, ?::text, ?::text, ?::uuid)"
+                                realm-id user-id action token correlation]
+                               {:builder-fn rs/as-unqualified-lower-maps})
+        status (:write_status row)]
+    (when-not (= "ok" status)
+      (throw (ex-info "Escrita de conta recusada" {:code (keyword (str/replace status "_" "-"))})))
+    {:realm_id realm-id
+     :user (user-by-id tx realm-id user-id)
+     :changed (:write_changed row)
+     :outcome (:write_outcome row)
+     :sessions_revoked (:write_sessions_revoked row)
+     :event_id (:write_event_id row)
+     :correlation correlation}))
+
+(defn operator-write!
+  "action: suspend, reactivate, grant_admin ou revoke_admin, com o login SQL do operador."
+  [ds realm-id user-id action]
+  (let [realm-id (realms-id realm-id)
+        user-id (realms-id user-id)]
+    (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+      (write-account! tx realm-id user-id action nil (UUID/randomUUID)))))
+
+(defn set-user-active! [ds realm-id user-id active]
+  (operator-write! ds realm-id user-id (if active "reactivate" "suspend")))
+
+;; --- administrador delegado --------------------------------------------------
+
+(defn- require-session! [token]
+  (when-not (session-token? token)
+    (throw (ex-info "Sessão inválida" {:code :session-invalid}))))
+
+(defn- as-administrator
+  "Executa a leitura na transação que trava o realm e confirma sessão e mandato vigentes."
+  [ds realm-id token read-fn]
+  (require-session! token)
+  (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+    (lock-realm! tx realm-id)
+    (let [session (touch-session tx realm-id token)]
+      (when-not session
+        (throw (ex-info "Sessão inválida" {:code :session-invalid})))
+      (when-not (jdbc/execute-one! tx ["SELECT user_id FROM realm_administrators WHERE realm_id = ? AND user_id = ?"
+                                       realm-id (:id session)])
+        (throw (ex-info "Conta sem mandato de administração" {:code :not-administrator})))
+      (read-fn tx))))
+
+;; Alcance do delegado: contas comuns do realm. Vale para consulta, página e total.
+(def ^:private managed-accounts
+  "SELECT u.id, u.email, u.active, u.created_at FROM realm_users u WHERE u.realm_id = ? AND NOT EXISTS (SELECT 1 FROM realm_administrators a WHERE a.realm_id = u.realm_id AND a.user_id = u.id)")
+
+(defn delegated-get [ds realm-id token target]
+  (as-administrator
+   ds realm-id token
+   (fn [tx]
+     (or (jdbc/execute-one! tx [(str managed-accounts " AND u.id = ?") realm-id (parse-uuid target)]
+                            {:builder-fn rs/as-unqualified-lower-maps})
+         (throw (ex-info "Conta não encontrada" {:code :not-found}))))))
+
+(defn delegated-list [ds realm-id token {:keys [search limit offset]}]
+  (as-administrator
+   ds realm-id token
+   (fn [tx]
+     ;; Um só comando: total e página vêm do mesmo instantâneo, inclusive quando a página é vazia.
+     (let [rows (jdbc/execute! tx
+                               [(str "WITH matched AS (" managed-accounts " AND strpos(u.email, ?) > 0) "
+                                     "SELECT m.total, p.id, p.email, p.active, p.created_at FROM (SELECT count(*) AS total FROM matched) m "
+                                     "LEFT JOIN LATERAL (SELECT * FROM matched ORDER BY created_at, id LIMIT ? OFFSET ?) p ON TRUE "
+                                     "ORDER BY p.created_at, p.id")
+                                realm-id search limit offset]
+                               {:builder-fn rs/as-unqualified-lower-maps})]
+       {:users (into [] (comp (filter :id) (map #(dissoc % :total))) rows)
+        :total (:total (first rows))
+        :limit limit
+        :offset offset}))))
+
+(defn- require-silent-parameters!
+  "O token segue como parâmetro até a função: recusa antes do envio se a conexão puder registrá-lo."
+  [tx]
+  (when-let [reason (db/parameter-exposure tx)]
+    (throw (ex-info "Escrita delegada recusada: o log do banco pode registrar parâmetros"
+                    {:code :unsafe-database-logging :reason reason}))))
+
+(defn delegated-write!
+  "Suspende ou reativa em nome do titular da sessão. A função revalida sessão, mandato e alvo."
+  [ds realm-id token target action correlation]
+  ;; Token nulo seria lido pela função como operador: recusa antes de chamar.
+  (require-session! token)
+  (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+    (require-silent-parameters! tx)
+    (let [result (write-account! tx realm-id (parse-uuid target) action token correlation)]
+      (touch-session tx realm-id token)
+      result)))
+
+;; --- auditoria ----------------------------------------------------------------
+
+(def ^:private event-columns
+  "id, realm_id, user_id, actor_user_id, actor_role, connection_role, action, result, changed, outcome, sessions_revoked, correlation, occurred_at")
+
+(defn list-user-events [ds realm-id]
+  (jdbc/execute! ds [(str "SELECT " event-columns " FROM user_admin_events WHERE realm_id = ? ORDER BY occurred_at DESC, id")
+                     (realms-id realm-id)]
+                 {:builder-fn rs/as-unqualified-lower-maps}))
+
+(defn get-user-event [ds realm-id event-id]
+  (or (jdbc/execute-one! ds
+                         [(str "SELECT " event-columns " FROM user_admin_events WHERE realm_id = ? AND id = ?")
+                          (realms-id realm-id) (realms-id event-id)]
+                         {:builder-fn rs/as-unqualified-lower-maps})
+      (throw (ex-info "Evento não encontrado" {:code :not-found}))))

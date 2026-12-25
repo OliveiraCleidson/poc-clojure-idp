@@ -1,0 +1,117 @@
+(ns poc-idp.test-runner
+  (:require [clojure.string :as str]
+            [clojure.test :as test]
+            [poc-idp.db :as db]
+            [poc-idp.delegation-test]
+            [poc-idp.integration-test]
+            [poc-idp.migrations :as migrations]
+            [poc-idp.protection-test :as protection-test])
+  (:import [java.sql DriverManager]
+           [org.testcontainers.postgresql PostgreSQLContainer]))
+
+(def ^:private environment-datasource db/datasource)
+
+(defn- test-datasource [purpose]
+  (let [prefix (str "IDP_" (str/upper-case (name purpose)) "_DATABASE")]
+    (environment-datasource purpose
+                            {:url (System/getProperty (str prefix "_URL"))
+                             :user (System/getProperty (str prefix "_USER"))
+                             :password (System/getProperty (str prefix "_PASSWORD"))})))
+
+(defn- execute-sql! [url user password statements]
+  (with-open [connection (DriverManager/getConnection url user password)]
+    (doseq [statement statements]
+      (with-open [sql (.createStatement connection)]
+        (.execute sql statement)))))
+
+(defn- configure-container! [container]
+  (let [url (.getJdbcUrl container)
+        user (.getUsername container)
+        password (.getPassword container)
+        roles {:migration ["idp_migrator" "synthetic-migration-only"]
+               :admin ["idp_admin" "synthetic-admin-only"]
+               :operator ["idp_cli_operator" "synthetic-cli-operator-only"]
+               :runtime ["idp_runtime" "synthetic-runtime-only"]}]
+    (doseq [[role [username role-password]] roles]
+      (System/setProperty (str "IDP_" (str/upper-case (name role)) "_DATABASE_URL") url)
+      (System/setProperty (str "IDP_" (str/upper-case (name role)) "_DATABASE_USER") username)
+      (System/setProperty (str "IDP_" (str/upper-case (name role)) "_DATABASE_PASSWORD") role-password))
+    (execute-sql! url user password
+                  ["CREATE ROLE idp_migrator LOGIN PASSWORD 'synthetic-migration-only'"
+                   "CREATE ROLE idp_admin LOGIN PASSWORD 'synthetic-admin-only'"
+                   "CREATE ROLE idp_operator NOLOGIN"
+                   "GRANT idp_operator TO idp_admin"
+                   "CREATE ROLE idp_cli_operator LOGIN PASSWORD 'synthetic-cli-operator-only'"
+                   "GRANT idp_operator TO idp_cli_operator"
+                   "CREATE ROLE idp_admin_like LOGIN PASSWORD 'synthetic-admin-like-only'"
+                   "CREATE ROLE idp_runtime LOGIN PASSWORD 'synthetic-runtime-only'"
+                   "ALTER ROLE idp_migrator SET lock_timeout = '7s'"
+                   "ALTER ROLE idp_migrator SET statement_timeout = '9s'"
+                   "ALTER ROLE idp_admin SET lock_timeout = '11s'"
+                   "ALTER ROLE idp_admin SET statement_timeout = '13s'"
+                   "ALTER SCHEMA public OWNER TO idp_migrator"
+                   "GRANT CREATE ON SCHEMA public TO PUBLIC"
+                   "CREATE SCHEMA shadow"
+                   "CREATE TABLE shadow.realms (id UUID PRIMARY KEY)"
+                   "GRANT CONNECT ON DATABASE poc_idp_local_test TO idp_admin, idp_runtime"])
+    (execute-sql! url user password [(slurp "test/fixtures/api-bootstrap.sql")])
+    (let [migration-ds (test-datasource :migration)]
+      (try (migrations/migrate! migration-ds)
+           (finally (db/close! migration-ds))))
+    (execute-sql! url user password ["GRANT DELETE ON realms TO idp_admin"])
+    (execute-sql! url user password [(slurp "test/fixtures/grants.sql")])
+    (execute-sql! url user password ["GRANT SELECT ON realms, realm_users TO idp_admin_like"
+                                     "GRANT UPDATE (active, auth_epoch) ON realm_users TO idp_admin_like"
+                                     "GRANT SELECT (realm_id, user_id) ON realm_sessions TO idp_admin_like"
+                                     "GRANT DELETE ON realm_sessions TO idp_admin_like"
+                                     "GRANT SELECT, INSERT ON user_admin_events TO idp_admin_like"])
+    (execute-sql! url user password ["CREATE DATABASE poc_idp_v003_test"
+                                     "CREATE DATABASE poc_idp_timeout_test"])
+    (let [v003-url (str/replace url "/poc_idp_local_test" "/poc_idp_v003_test")
+          timeout-url (str/replace url "/poc_idp_local_test" "/poc_idp_timeout_test")]
+      (execute-sql! v003-url user password ["ALTER SCHEMA public OWNER TO idp_migrator"
+                                            "CREATE SCHEMA shadow"
+                                            "CREATE TABLE shadow.realms (id UUID PRIMARY KEY)"
+                                            "GRANT USAGE ON SCHEMA shadow TO idp_admin, idp_runtime"])
+      (execute-sql! timeout-url user password ["ALTER SCHEMA public OWNER TO idp_migrator"
+                                               "CREATE SCHEMA shadow"
+                                               "GRANT USAGE ON SCHEMA shadow TO idp_admin, idp_runtime"])
+      (doseq [database-url [v003-url timeout-url]]
+        (execute-sql! database-url user password [(slurp "test/fixtures/api-bootstrap.sql")]))
+      (System/setProperty "POC_IDP_V003_URL" v003-url)
+      (System/setProperty "POC_IDP_TIMEOUT_URL" timeout-url))
+    (System/setProperty "POC_IDP_SUPERUSER" user)
+    (System/setProperty "POC_IDP_SUPERUSER_PASSWORD" password)))
+
+(defn- run-upgrade-tests-reversed []
+  (let [test-ns (the-ns 'poc-idp.integration-test)
+        vars (mapv #(ns-resolve test-ns %)
+                   ['runtime-timeouts-are-isolated-and-migrations-wait-past-runtime-limit
+                    'populated-v003-upgrade-to-v004-is-atomic-and-retryable])]
+    (binding [test/*report-counters* (ref test/*initial-report-counters*)]
+      (test/do-report {:type :begin-test-ns :ns test-ns})
+      (test/test-vars vars)
+      (test/do-report {:type :end-test-ns :ns test-ns})
+      (let [summary (assoc @test/*report-counters* :type :summary)]
+        (test/do-report summary)
+        summary))))
+
+(defn -main [& args]
+  (let [container (doto (PostgreSQLContainer. "postgres:17.6")
+                    (.withDatabaseName "poc_idp_local_test"))
+        failed? (try
+                  (.start container)
+                  (configure-container! container)
+                  (reset! protection-test/server-log #(.getLogs container))
+                  (let [{:keys [fail error]} (with-redefs [db/datasource test-datasource]
+                                               (if (= ["--upgrade-tests-reversed"] args)
+                                                 (run-upgrade-tests-reversed)
+                                                 (test/run-tests 'poc-idp.integration-test 'poc-idp.delegation-test 'poc-idp.protection-test)))]
+                    (pos? (+ fail error)))
+                  (finally
+                    (try
+                      (when (.isRunning container)
+                        (.stop container))
+                      (finally (shutdown-agents)))))]
+    (when failed?
+      (System/exit 1))))
