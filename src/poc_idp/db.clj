@@ -82,6 +82,29 @@
         (not= "off" plan) :plan-logging
         (not (contains? #{nil "-1"} explain)) :auto-explain))))
 
+(defn ready?
+  "Confere o esquema e os privilégios exigidos pelo runtime."
+  [ds]
+  (let [options {:builder-fn rs/as-unqualified-lower-maps}
+        ready (jdbc/execute-one! ds
+                                 ["SELECT to_regclass('public.realms') IS NOT NULL AS realms, to_regclass('public.realm_users') IS NOT NULL AS users, to_regclass('public.realm_sessions') IS NOT NULL AS sessions, to_regclass('public.login_attempts') IS NOT NULL AS attempts, NOT has_schema_privilege(current_user, 'public', 'CREATE') AS no_schema_create, has_table_privilege(current_user, 'public.realms', 'SELECT') AS realm_read, NOT has_table_privilege(current_user, 'public.realms', 'INSERT') AS no_realm_insert, NOT has_table_privilege(current_user, 'public.realms', 'UPDATE') AS no_realm_update, NOT has_table_privilege(current_user, 'public.realms', 'DELETE') AS no_realm_delete, has_table_privilege(current_user, 'public.realm_users', 'SELECT') AS user_read, NOT has_table_privilege(current_user, 'public.realm_users', 'INSERT') AS no_user_insert, NOT has_table_privilege(current_user, 'public.realm_users', 'UPDATE') AS no_user_update, NOT has_table_privilege(current_user, 'public.realm_users', 'DELETE') AS no_user_delete, has_table_privilege(current_user, 'public.realm_sessions', 'SELECT') AS session_read, has_table_privilege(current_user, 'public.realm_sessions', 'INSERT') AS session_insert, has_table_privilege(current_user, 'public.realm_sessions', 'UPDATE') AS session_update, has_table_privilege(current_user, 'public.realm_sessions', 'DELETE') AS session_delete, has_table_privilege(current_user, 'public.login_attempts', 'SELECT') AS attempt_read, has_table_privilege(current_user, 'public.login_attempts', 'INSERT') AS attempt_insert, has_table_privilege(current_user, 'public.login_attempts', 'UPDATE') AS attempt_update, to_regclass('public.realm_administrators') IS NOT NULL AS administrators, has_table_privilege(current_user, 'public.realm_administrators', 'SELECT') AS administrator_read, NOT has_any_column_privilege(current_user, 'public.realm_administrators', 'INSERT, UPDATE') AS no_administrator_write, NOT has_table_privilege(current_user, 'public.realm_administrators', 'DELETE') AS no_administrator_delete, NOT has_any_column_privilege(current_user, 'public.realm_users', 'INSERT, UPDATE') AS no_user_column_write, NOT has_any_column_privilege(current_user, 'public.user_admin_events', 'INSERT, UPDATE') AS no_event_write, NOT pg_has_role(current_user, 'idp_operator', 'MEMBER') AS not_operator, NOT pg_has_role(current_user, 'idp_api_owner', 'MEMBER') AS not_api_owner"]
+                                 options)
+        columns (jdbc/execute-one! ds
+                                   ["SELECT (SELECT count(*) = 1 FROM pg_attribute WHERE attrelid = to_regclass('public.realms') AND attname = 'session_epoch' AND NOT attisdropped) AS epoch, (SELECT count(*) = 1 FROM pg_attribute WHERE attrelid = to_regclass('public.realm_users') AND attname = 'password_hash' AND NOT attisdropped) AS password_hash, (SELECT count(*) = 3 FROM pg_attribute WHERE attrelid = to_regclass('public.realm_users') AND attname IN ('active', 'auth_epoch', 'suspension_protection') AND NOT attisdropped) AS user_lifecycle_columns, (SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = to_regclass('public.user_admin_events') AND attname IN ('actor_user_id', 'outcome') AND NOT attisdropped) AS event_columns, (SELECT count(*) = 3 FROM pg_attribute WHERE attrelid = to_regclass('public.realm_sessions') AND attname IN ('token_hash', 'idle_expires_at', 'absolute_expires_at') AND NOT attisdropped) AS session_columns, (SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = to_regclass('public.login_attempts') AND attname IN ('attempts', 'window_started_at') AND NOT attisdropped) AS attempt_columns, (SELECT count(*) = 1 FROM pg_constraint WHERE conrelid = to_regclass('public.realm_users') AND conname = 'realm_users_realm_id_id_unique' AND contype = 'u' AND convalidated) AS realm_user_unique, (SELECT count(*) = 1 FROM pg_constraint WHERE conrelid = to_regclass('public.realm_sessions') AND conname = 'realm_sessions_realm_user_fk' AND contype = 'f' AND convalidated) AS session_user_fk"]
+                                   options)]
+    (every? true? (concat (vals ready) (vals columns)))))
+
+(defn require-operator! [ds]
+  (let [authority (jdbc/execute-one! ds
+                                     ["SELECT COALESCE((SELECT pg_has_role(current_user, oid, 'USAGE') FROM pg_roles WHERE rolname = 'idp_operator'), FALSE) AS is_operator, has_table_privilege(current_user, 'realms', 'SELECT') AS can_read_realms, has_table_privilege(current_user, 'realm_users', 'SELECT') AS can_read_users, has_table_privilege(current_user, 'user_admin_events', 'SELECT') AS can_read_events, (SELECT has_schema_privilege(current_user, n.oid, 'USAGE') AND has_function_privilege(current_user, p.oid, 'EXECUTE') FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'idp_api' AND p.proname = 'account_write') AS can_write_accounts"]
+                                     {:builder-fn rs/as-unqualified-lower-maps})]
+    ;; Função ausente é schema sem V006, não falta de autoridade.
+    (when (nil? (:can_write_accounts authority))
+      (throw (ex-info "Schema sem a função de escrita de conta" {:code :database-schema})))
+    (when-not (every? authority [:is_operator :can_read_realms :can_read_users :can_read_events :can_write_accounts])
+      (throw (ex-info "Operador não autorizado" {:code :operator-required})))
+    true))
+
 (defn datasource
   ([] (datasource :runtime))
   ([purpose] (datasource purpose nil))

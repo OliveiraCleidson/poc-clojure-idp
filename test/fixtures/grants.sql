@@ -28,6 +28,10 @@ BEGIN
         GRANT USAGE ON SCHEMA idp_api TO idp_runtime;
         GRANT EXECUTE ON FUNCTION idp_api.account_write(uuid, uuid, text, text, uuid) TO idp_runtime;
     END IF;
+    -- V010: a web só aceita convite pela função; não recebe nada nas tabelas de convite e acesso.
+    IF to_regprocedure('idp_api.accept_invite(uuid, uuid, text, uuid)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.accept_invite(uuid, uuid, text, uuid) TO idp_runtime;
+    END IF;
 
     -- O provisionador insere exatamente nas quatro colunas. Excesso conta o que herda, o que vem de PUBLIC e o
     -- que pode assumir por vínculo. A matriz não revoga concessão feita a terceiros: recusa.

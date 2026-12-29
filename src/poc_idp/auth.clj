@@ -259,7 +259,7 @@
         :offset offset}))))
 
 (defn- require-silent-parameters!
-  "O token segue como parâmetro até a função: recusa antes do envio se a conexão puder registrá-lo."
+  "Token e convite seguem como parâmetros até a função: recusa antes do envio se a conexão puder registrá-los."
   [tx]
   (when-let [reason (db/parameter-exposure tx)]
     (throw (ex-info "Escrita delegada recusada: o log do banco pode registrar parâmetros"
@@ -275,6 +275,30 @@
     (let [result (write-account! tx realm-id (parse-uuid target) action token correlation)]
       (touch-session tx realm-id token)
       result)))
+
+;; --- convite ------------------------------------------------------------------
+
+(defn accept-invite!
+  "Aceita o convite em nome do titular da sessão. A função revalida tudo e tira a aplicação do convite;
+  convite que não serve a esta conta agora volta sempre como :invalid-invitation."
+  [ds realm-id token invitation correlation]
+  (require-session! token)
+  (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+    (require-silent-parameters! tx)
+    (let [row (jdbc/execute-one! tx
+                                 ["SELECT accept_status, accept_application, accept_user, accept_changed FROM idp_api.accept_invite(?::uuid, ?::uuid, ?::text, ?::uuid)"
+                                  realm-id (parse-uuid invitation) token correlation]
+                                 {:builder-fn rs/as-unqualified-lower-maps})
+          status (:accept_status row)]
+      (when-not (= "ok" status)
+        (throw (ex-info "Aceite de convite recusado" {:code (keyword (str/replace status "_" "-"))})))
+      (touch-session tx realm-id token)
+      {:realm_id realm-id
+       :application_id (:accept_application row)
+       :user_id (:accept_user row)
+       :granted true
+       :changed (:accept_changed row)
+       :correlation correlation})))
 
 ;; --- auditoria ----------------------------------------------------------------
 

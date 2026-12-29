@@ -206,7 +206,8 @@
                                  ["origem null" (assoc valid-mutation :request-origin "null")]
                                  ["sem cookie csrf" (dissoc valid-mutation :csrf)]
                                  ["sem cabeçalho" (dissoc valid-mutation :csrf-header)]
-                                 ["divergente" (assoc valid-mutation :csrf-header "outro")]]]
+                                 ["divergente" (assoc valid-mutation :csrf-header "outro")]
+                                 ["ambos vazios" (assoc valid-mutation :csrf "" :csrf-header "")]]]
           (is (= [403 "request_rejected"] (error-code (api-post app realm-a token (:id ana) "suspend" options))) label))
         (is (= 404 (:status (api-get app realm-a token (str "/" (:id ana) "/suspend")))))
         (is (= 404 (:status (request app :post realm-a "" (assoc valid-mutation :token token)))))
@@ -557,7 +558,14 @@
                         (columns "realm_users" "SELECT" ["id" "realm_id" "active" "auth_epoch" "suspension_protection"])
                         (columns "realm_users" "UPDATE" ["active" "auth_epoch" "suspension_protection"])
                         (columns "realm_sessions" "SELECT" ["token_hash" "realm_id" "user_id" "idle_expires_at" "absolute_expires_at"])
-                        (columns "realm_administrators" "SELECT" ["realm_id" "user_id"])])
+                        (columns "realm_administrators" "SELECT" ["realm_id" "user_id"])
+                        (columns "application_invitations" "SELECT"
+                                 ["id" "realm_id" "application_id" "user_id" "access_mark" "expires_at"])
+                        (columns "application_access_events" "SELECT"
+                                 ["id" "realm_id" "application_id" "user_id" "action" "invitation_id"])
+                        (columns "application_access_events" "INSERT"
+                                 ["realm_id" "application_id" "user_id" "action" "changed" "actor_role"
+                                  "connection_role" "correlation" "invitation_id"])])
                (set (map :grant_name (granted "idp_api_owner")))))
         (is (= [{:rolsuper false :rolcreaterole false :rolcreatedb false :rolbypassrls false :rolcanlogin false :rolreplication false}]
                (query root "SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls, rolcanlogin, rolreplication FROM pg_roles WHERE rolname = 'idp_api_owner'")))
@@ -566,12 +574,17 @@
                (query root "SELECT member::regrole::text AS member, inherit_option, set_option, admin_option FROM pg_auth_members WHERE roleid = 'idp_api_owner'::regrole"))))
       (testing "o operador perdeu a escrita direta e conserva o restante"
         (is (= (reduce into #{"realms:SELECT" "realm_users:SELECT" "realm_sessions:DELETE" "user_admin_events:SELECT"
-                              "applications:SELECT" "application_clients:SELECT"}
+                              "applications:SELECT" "application_clients:SELECT"
+                              "application_access_events:SELECT" "application_invitations:SELECT"}
                        [(columns "realm_sessions" "SELECT" ["realm_id" "user_id"])
                         (columns "applications" "INSERT" ["id" "realm_id" "name" "responsible_user_id"])
                         (columns "application_registrations" "INSERT" ["realm_id" "application_id" "correlation"])
                         (columns "application_clients" "INSERT" ["id" "realm_id" "application_id" "redirect_uri"])
-                        (columns "application_client_registrations" "INSERT" ["realm_id" "application_id" "client_id" "correlation"])])
+                        (columns "application_client_registrations" "INSERT" ["realm_id" "application_id" "client_id" "correlation"])
+                        (columns "application_access_events" "INSERT"
+                                 ["realm_id" "application_id" "user_id" "action" "changed" "correlation"])
+                        (columns "application_invitations" "INSERT"
+                                 ["realm_id" "application_id" "user_id" "access_mark" "correlation"])])
                (set (map :grant_name (granted "idp_operator"))))))
       (testing "nenhum papel de aplicação tem repasse ou chega ao dono"
         (doseq [role ["idp_api_owner" "idp_operator" "idp_runtime"]]
@@ -579,11 +592,15 @@
         (doseq [role ["idp_runtime" "idp_admin" "idp_cli_operator"]]
           (is (= [{:owner false}] (query root "SELECT pg_has_role(?, 'idp_api_owner', 'MEMBER') AS owner" role)) role))
         (is (= [{:operator false}] (query root "SELECT pg_has_role('idp_runtime', 'idp_operator', 'MEMBER') AS operator"))))
-      (testing "uma única função privilegiada, sem PUBLIC e com search_path fixo"
-        (is (= [{:proname "account_write" :owner "idp_api_owner" :prosecdef true :config "search_path=pg_catalog, pg_temp"}]
-               (query root "SELECT proname::text, proowner::regrole::text AS owner, prosecdef, array_to_string(proconfig, ';') AS config FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace")))
-        (is (= #{"idp_api_owner" "idp_operator" "idp_runtime"}
-               (set (map :grantee (query root "SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.pronamespace = 'idp_api'::regnamespace"))))))
+      (testing "só as duas funções privilegiadas, sem PUBLIC e com search_path fixo"
+        (is (= (mapv (fn [name] {:proname name :owner "idp_api_owner" :prosecdef true :provolatile "v"
+                                 :config "search_path=pg_catalog, pg_temp"})
+                     ["accept_invite" "account_write"])
+               (query root "SELECT proname::text, proowner::regrole::text AS owner, prosecdef, provolatile::text, array_to_string(proconfig, ';') AS config FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace ORDER BY 1")))
+        (is (= {"account_write" #{"idp_api_owner" "idp_operator" "idp_runtime"}
+                "accept_invite" #{"idp_api_owner" "idp_runtime"}}
+               (update-vals (group-by :proname (query root "SELECT p.proname::text, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.pronamespace = 'idp_api'::regnamespace"))
+                            #(set (map :grantee %))))))
       (testing "escrita direta e SET ROLE negados"
         (doseq [role ["RUNTIME" "ADMIN" "OPERATOR"]
                 statement ["UPDATE realm_users SET active = FALSE WHERE FALSE"

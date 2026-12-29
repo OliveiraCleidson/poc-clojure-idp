@@ -1,12 +1,14 @@
 (ns poc-idp.test-runner
   (:require [clojure.string :as str]
             [clojure.test :as test]
+            [poc-idp.access-test]
             [poc-idp.application-test]
             [poc-idp.client-test]
             [poc-idp.db :as db]
             [poc-idp.delegation-test]
             [poc-idp.integration-test]
             [poc-idp.operator-account-test]
+            [poc-idp.invitation-test]
             [poc-idp.migrations :as migrations]
             [poc-idp.protection-test :as protection-test])
   (:import [java.sql DriverManager]
@@ -123,9 +125,17 @@
                                                (case args
                                                  ["--upgrade-tests-reversed"] (run-upgrade-tests-reversed)
                                                  ["--t4-isolation-tests"] (run-t4-isolation-tests)
+                                                 ["--v010-runtime-login-acl"]
+                                                 (let [summary (ref {:test 0 :pass 0 :fail 0 :error 0})]
+                                                   (binding [test/*report-counters* summary]
+                                                     (test/test-vars [#'protection-test/accept-invite-acl-allows-only-a-configured-login
+                                                                      #'protection-test/bootstrap-and-migration-check-the-same-boundary]))
+                                                   (println "Focal V010:" @summary)
+                                                   @summary)
                                                  (test/run-tests 'poc-idp.integration-test 'poc-idp.operator-account-test
                                                                  'poc-idp.delegation-test 'poc-idp.protection-test
-                                                                 'poc-idp.application-test 'poc-idp.client-test)))]
+                                                                 'poc-idp.application-test 'poc-idp.client-test
+                                                                 'poc-idp.access-test 'poc-idp.invitation-test)))]
                     (pos? (+ fail error)))
                   (finally
                     (try

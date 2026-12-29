@@ -2,7 +2,6 @@
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [next.jdbc :as jdbc]
             [poc-idp.auth :as auth]
             [poc-idp.cli :as cli]
             [poc-idp.clients :as clients]
@@ -69,7 +68,7 @@
             app (server/handler nil (:origin settings) (:secure? settings))
             responses (atom nil)
             captured (with-out-str
-                       (with-redefs [jdbc/execute-one! (fn [& _]
+                       (with-redefs [realms/find-by-id (fn [& _]
                                                          {:id realm-id :display_name "Realm" :active true})
                                      auth/authenticate! (fn [& _]
                                                           {:id (java.util.UUID/randomUUID) :session_epoch 1})
@@ -107,6 +106,54 @@
         (is (= 403 (get-in @responses [:mismatched :status])))
         (is (string? captured)))
       (finally (java.util.Locale/setDefault previous-locale)))))
+
+(deftest blank-csrf-is-refused-and-an-empty-cookie-gets-a-new-token
+  (let [realm-id (java.util.UUID/randomUUID)
+        app (server/handler nil "http://127.0.0.1:8080" false)
+        path (str "/realms/" realm-id)
+        csrf-cookie #(str "idp_csrf_" realm-id "=" %)
+        post (fn [route value]
+               (let [response (atom nil)
+                     log (with-out-str
+                           (reset! response
+                                   (app {:request-method :post
+                                         :uri (str path route)
+                                         :headers {"origin" "http://127.0.0.1:8080"
+                                                   "cookie" (str (csrf-cookie value) "; idp_session_" realm-id "=" (apply str (repeat 43 "s")))
+                                                   "x-csrf-token" value
+                                                   "content-type" "application/x-www-form-urlencoded"}
+                                         :body (java.io.ByteArrayInputStream.
+                                                (.getBytes (str "csrf=" (java.net.URLEncoder/encode ^String value "UTF-8")
+                                                                "&email=a%40example.test&password=x") "UTF-8"))})))]
+                 [(:status @response) (get (json/read-str log) "csrf_match")]))
+        reached (atom [])
+        record (fn [operation] (fn [& _] (swap! reached conj operation) nil))]
+    (with-redefs [realms/find-by-id (fn [& _] {:id realm-id :display_name "Realm" :active true})
+                  auth/authenticate! (record :login)
+                  auth/revoke-session! (record :logout)
+                  auth/delegated-write! (record :admin)
+                  auth/accept-invite! (record :convite)
+                  auth/session-user (fn [& _] {:email "a@example.test"})]
+      (testing "vazio ou só espaços não confere em nenhuma mutação, nem no indicador do log"
+        (doseq [route ["/login" "/logout" (str "/admin/users/" (java.util.UUID/randomUUID) "/suspend")
+                       (str "/invitations/" (java.util.UUID/randomUUID) "/accept")]
+                value ["" "   "]]
+          (is (= [403 false] (post route value)) (pr-str [route value])))
+        (is (= [] @reached)))
+      (testing "com valor, a mutação segue"
+        (is (= [303 true] (post "/logout" "synthetic-csrf")))
+        (is (= [:logout] @reached)))
+      (testing "cookie vazio no GET recebe um token novo"
+        (doseq [route ["/login" "/session"]]
+          (let [response (atom nil)
+                _ (with-out-str (reset! response (app {:request-method :get
+                                                       :uri (str path route)
+                                                       :headers {"cookie" (csrf-cookie "")}})))
+                token (second (re-find (re-pattern (str "idp_csrf_" realm-id "=([^;]*)"))
+                                       (str (get-in @response [:headers "set-cookie"]))))]
+            (is (= 200 (:status @response)) route)
+            (is (re-matches #"[A-Za-z0-9_-]{43}" (str token)) route)
+            (is (str/includes? (:body @response) (str "value=\"" token "\"")) route)))))))
 
 (defn- parsed-csrf-input-values [html]
   (let [values (atom [])
@@ -187,10 +234,21 @@
     (is (= "database_unavailable"
            (:code (error-info (java.sql.SQLException. "Connection refused" "08001")))))))
 
+(deftest readiness-translates-database-status
+  (let [app (server/handler nil "http://127.0.0.1:8080" false)
+        request {:request-method :get :uri "/api/health/ready" :headers {}}]
+    (doseq [[probe expected] [[(constantly true) [200 "ready"]]
+                              [(constantly false) [503 "unready"]]
+                              [(fn [_] (throw (java.sql.SQLException.))) [503 "unready"]]]]
+      (with-redefs [db/ready? probe
+                    db/log-json! (constantly nil)]
+        (let [{:keys [status body]} (app request)]
+          (is (= expected [status (get (json/read-str body) "status")])))))))
+
 (deftest wrapped-database-error-keeps-category-in-http-response-and-log
   (let [response (atom nil)
         captured (with-out-str
-                   (with-redefs [jdbc/execute-one! (fn [& _]
+                   (with-redefs [realms/find-by-id (fn [& _]
                                                      (throw (ex-info "wrapped driver error" {}
                                                                      (java.sql.SQLException.
                                                                       "Connection to localhost:1 refused. Check that hostname and port are correct."
@@ -208,7 +266,7 @@
         app (server/handler nil "http://127.0.0.1:8080" false)
         response (atom nil)
         captured (with-out-str
-                   (with-redefs [jdbc/execute-one! (fn [& _] {:id realm-id :display_name "Realm" :active true})
+                   (with-redefs [realms/find-by-id (fn [& _] {:id realm-id :display_name "Realm" :active true})
                                  auth/authenticate! (fn [& _]
                                                       (throw (ex-info "busy" {:code :authentication-overloaded})))]
                      (let [login (app {:request-method :get
@@ -334,6 +392,12 @@
                                                (cli/-main "client" "create" realm-id target "https://app.example.test/cb"))))
                 "correlation"))
         "cadastro de cliente")
+    (doseq [operation ["grant" "revoke" "invite"]]
+      (is (= (str recorded)
+             (get (json/read-str (with-out-str (with-redefs [cli/execute (fn [_] {:correlation recorded})]
+                                                 (cli/-main "access" operation realm-id target target))))
+                  "correlation"))
+          operation))
     (let [first-query (run "event")
           second-query (run "event")]
       (is (= (str recorded)
@@ -367,7 +431,12 @@
                            [["client" "create" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000"] :usage]
                            [["client" "create" "00000000-0000-0000-0000-000000000000" "not-a-uuid" "https://app.example.test/cb"] :invalid-uuid]
                            [["client" "create" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "http://app.example.test/cb"] :invalid-redirect-uri]
-                           [["client" "get" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "not-a-uuid"] :invalid-uuid]]]
+                           [["client" "get" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "not-a-uuid"] :invalid-uuid]
+                           [["access" "list" "00000000-0000-0000-0000-000000000000"] :usage]
+                           [["access" "grant" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000"] :usage]
+                           [["access" "revoke" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "not-a-uuid"] :invalid-uuid]
+                           [["access" "invite" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000"] :usage]
+                           [["access" "invite" "00000000-0000-0000-0000-000000000000" "not-a-uuid" "00000000-0000-0000-0000-000000000000"] :invalid-uuid]]]
     (let [error (try
                   (with-redefs [db/datasource (fn [& _] (throw (ex-info "datasource reached" {:code :database})))
                                 db/close! (fn [& _] nil)]
@@ -471,7 +540,8 @@
   (doseq [token [nil "" "curto"]
           attempt [#(auth/delegated-write! nil (java.util.UUID/randomUUID) token "x" "suspend" (java.util.UUID/randomUUID))
                    #(auth/delegated-get nil (java.util.UUID/randomUUID) token "x")
-                   #(auth/delegated-list nil (java.util.UUID/randomUUID) token {:search "" :limit 1 :offset 0})]]
+                   #(auth/delegated-list nil (java.util.UUID/randomUUID) token {:search "" :limit 1 :offset 0})
+                   #(auth/accept-invite! nil (java.util.UUID/randomUUID) token "x" (java.util.UUID/randomUUID))]]
     (is (= :session-invalid
            (try (attempt) nil
                 (catch clojure.lang.ExceptionInfo exception (:code (ex-data exception))))))))

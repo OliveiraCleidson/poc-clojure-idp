@@ -23,10 +23,13 @@
                       (UUID/randomUUID) name]
                      {:builder-fn rs/as-unqualified-lower-maps}))
 
+(defn find-by-id [ds uuid]
+  (jdbc/execute-one! ds
+                     ["SELECT id, display_name, active, created_at FROM realms WHERE id = ?" uuid]
+                     {:builder-fn rs/as-unqualified-lower-maps}))
+
 (defn get-by-id [ds id]
-  (or (jdbc/execute-one! ds
-                         ["SELECT id, display_name, active, created_at FROM realms WHERE id = ?" (parse-id id)]
-                         {:builder-fn rs/as-unqualified-lower-maps})
+  (or (find-by-id ds (parse-id id))
       (throw (ex-info "Realm não encontrado" {:code :not-found}))))
 
 (defn list-all [ds]

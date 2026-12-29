@@ -213,11 +213,14 @@
                 application (str (get-in created [:json "data" "id"]))
                 redirect-uri "https://app.example.test/cb?b=2&a=%2F"
                 client (it/cli-with on-database "client" "create" (str realm) application redirect-uri)
+                accesses (mapv #(it/cli-with on-database "access" % (str realm) application (str user))
+                               ["grant" "revoke" "grant"])
                 snapshot #(hash-map :applications (d/query root "SELECT * FROM applications")
                                     :responsible (d/query root "SELECT * FROM realm_users")
                                     :registrations (d/query root "SELECT * FROM application_registrations")
                                     :clients (d/query root "SELECT * FROM application_clients")
                                     :client-registrations (d/query root "SELECT * FROM application_client_registrations")
+                                    :access (d/query root "SELECT * FROM application_access_events ORDER BY id")
                                     :acl (d/query root acl-snapshot))
                 before (snapshot)]
             (is (= 0 (:status created)) (:stderr created))
@@ -225,10 +228,14 @@
             (is (= [1 1 1 1 1] (mapv (comp count before)
                                      [:applications :responsible :registrations :clients :client-registrations])))
             (is (= redirect-uri (:redirect_uri (first (:clients before)))))
+            (is (= [0 0 0] (mapv :status accesses)) (str/join (map :stderr accesses)))
+            (is (= ["grant" "revoke" "grant"] (mapv :action (:access before))))
             (is (= (get-in created [:json "correlation"]) (str (:correlation (first (:registrations before))))))
             (is (seq (:acl before)))
             (migrate!)
-            (is (= before (snapshot)) "aplicação, responsável, cliente, URI, auditorias, correlações e ACLs inalterados")
+            (is (= before (snapshot)) "aplicação, responsável, cliente, URI, acesso, auditorias, correlações e ACLs inalterados")
+            (is (true? (get-in (it/cli-with on-database "access" "get" (str realm) application (str user))
+                               [:json "data" "effective"])))
             (testing "consultas alteradas do ops-check, sobre o banco reaplicado"
               (doseq [[label [expected sql]] (ops-check-expectations)]
                 (is (and expected sql) (str label " não encontrado no roteiro"))

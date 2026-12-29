@@ -4,6 +4,8 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [next.jdbc :as jdbc]
+            [poc-idp.access :as access]
+            [poc-idp.applications :as applications]
             [poc-idp.auth :as auth]
             [poc-idp.db :as db]
             [poc-idp.delegation-test :as d]
@@ -63,9 +65,11 @@
   (with-open [root (d/superuser (url-of database))]
     (sql! root (str "SET idp.runtime_login = '" login "'") (slurp "test/fixtures/api-bootstrap.sql"))))
 
-(defn- migrate! [database]
-  (with-open [migrator (d/connect "MIGRATION" (url-of database))]
-    (:applied (migrations/migrate! migrator))))
+(defn- migrate!
+  ([database] (migrate! database (url-of database)))
+  ([_ url]
+   (with-open [migrator (d/connect "MIGRATION" url)]
+     (:applied (migrations/migrate! migrator)))))
 
 (defn- install! [root database login]
   (bootstrap! database login)
@@ -242,6 +246,67 @@
               (with-open [runtime-ds (pool :runtime runtime)]
                 (is (= "state_changed" (:outcome (delegate! runtime-ds people ana "suspend"))))))))))))
 
+(deftest database-log-shows-acceptance-without-token-or-invitation
+  (let [database "poc_idp_invite_log_test"]
+    (with-database database
+      (fn [root]
+        (install! root database "idp_runtime")
+        (sql! root (str "ALTER DATABASE " database " SET log_statement = 'all'"))
+        (let [runtime (credentials "RUNTIME" (url-of database))
+              {:keys [realm chief ana]} (people! database runtime)]
+          (with-open [admin-ds (pool :admin (credentials "ADMIN" (url-of database)))
+                      runtime-ds (pool :runtime runtime)
+                      simple-ds (pool :runtime (assoc runtime :url (url-of database "preferQueryMode=simple")))
+                      logged-root (d/superuser (url-of database))]
+            (let [application (str (:id (applications/create! admin-ds (str realm) "Portal" (str (:id chief)))))
+                  invite! #(str (:invitation_id (access/invite! admin-ds (str realm) application (str (:id ana)))))
+                  token (d/login runtime-ds ana)
+                  accept (fn [ds invitation]
+                           (let [app (server/handler ds d/origin false)
+                                 response (atom nil)
+                                 app-log (with-out-str
+                                           (reset! response (app {:request-method :post
+                                                                  :uri (str "/realms/" realm "/invitations/" invitation "/accept")
+                                                                  :headers {"origin" d/origin
+                                                                            "x-csrf-token" "synthetic-csrf"
+                                                                            "cookie" (str "idp_csrf_" realm "=synthetic-csrf; idp_session_" realm "=" token)}})))]
+                             [(:status @response) app-log]))
+                  observed (fn [ds invitation]
+                             (let [result (atom nil)
+                                   segment (log-segment logged-root #(reset! result (accept ds invitation)))]
+                               (conj @result segment)))
+                  secret-free (fn [invitation app-log segment]
+                                (doseq [secret [token invitation]]
+                                  (is (false? (logged? segment secret)))
+                                  (is (false? (str/includes? app-log secret)))))]
+              (testing "modo que registra parâmetros é recusado antes do envio"
+                (let [invitation (invite!)
+                      [status app-log segment] (observed simple-ds invitation)]
+                  (is (= 503 status))
+                  (is (str/includes? app-log "simple-query-mode"))
+                  (is (false? (str/includes? segment "idp_api.accept_invite(")) "a função não foi chamada")
+                  (secret-free invitation app-log segment)))
+              (testing "sucesso"
+                (let [invitation (invite!)
+                      [status app-log segment] (observed runtime-ds invitation)]
+                  (is (= 200 status))
+                  (is (str/includes? segment "idp_api.accept_invite($1") "protocolo estendido observado")
+                  (secret-free invitation app-log segment)))
+              (testing "falha no INSERT: o banco registra o erro sem o convite"
+                (let [invitation (invite!)]
+                  (sql! logged-root "ALTER TABLE application_access_events ADD CONSTRAINT fixture_no_audit CHECK (false) NOT VALID")
+                  (let [[status app-log segment] (observed runtime-ds invitation)]
+                    (is (= 503 status))
+                    (is (str/includes? segment "ERROR:"))
+                    (is (str/includes? segment "fixture_no_audit"))
+                    (secret-free invitation app-log segment))
+                  (sql! logged-root "ALTER TABLE application_access_events DROP CONSTRAINT fixture_no_audit"))))))))))
+
+(defn- failure [f]
+  (try (f) nil
+       (catch SQLException exception
+         [(.getSQLState exception) (.getMessage exception)])))
+
 (deftest alternative-runtime-login-is-protected-only-after-bootstrap
   (let [database "poc_idp_alt_login_test"
         login "idp_web_alt"
@@ -263,7 +328,13 @@
                   (is (false? (logged? segment token)))))
               (testing "reaplicar bootstrap e migração aceita o login configurado"
                 (bootstrap! database login)
-                (is (migrate! database)))
+                (is (migrate! database (url-of database (str "options=-c%20idp.runtime_login%3D" login))))
+                (is (= [{:allowed true}]
+                       (d/query root "SELECT has_function_privilege(?, 'idp_api.accept_invite(uuid, uuid, text, uuid)', 'EXECUTE') AS allowed" login))))
+              (testing "sem a configuração, os parâmetros de log não bastam para o aceite"
+                (let [[state message] (failure #(migrate! database))]
+                  (is (= "42501" state))
+                  (is (str/includes? (str message) (str "ACL inesperada em accept_invite: " login)))))
               (testing "sem a configuração do login, a do banco não basta e a escrita é recusada"
                 (sql! logged-root
                       (str "ALTER ROLE " login " IN DATABASE " database " RESET ALL")
@@ -287,11 +358,6 @@
        "UNION ALL SELECT 'table', relname || ':' || relowner::regrole::text || ':' || coalesce(relacl::text, '') FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' "
        "UNION ALL SELECT 'column', attrelid::regclass::text || '.' || attname || ':' || attacl::text FROM pg_attribute WHERE attacl IS NOT NULL "
        "ORDER BY 1, 2"))
-
-(defn- failure [f]
-  (try (f) nil
-       (catch SQLException exception
-         [(.getSQLState exception) (.getMessage exception)])))
 
 (defn- with-synthetic-dba
   "Superusuário sintético próprio: o PostgreSQL não deixa revogar o ADMIN do superusuário inicial."
@@ -323,6 +389,18 @@
               (let [before (d/query root boundary-state)]
                 (is (= "42704" (first (failure #(bootstrap! database "idp_login_ausente")))))
                 (is (= before (d/query root boundary-state)))))
+            (testing "sem nenhuma função legítima, objeto alheio no schema é recusado"
+              (bootstrap! database "idp_runtime")
+              (doseq [signature ["idp_api.fixture_extra()" "idp_api.accept_invite(text)"]]
+                (with-open [breaking (d/superuser (url-of database))]
+                  (sql! breaking (str "CREATE FUNCTION " signature " RETURNS int LANGUAGE sql AS 'SELECT 1'")))
+                (let [before (d/query root boundary-state)]
+                  (doseq [apply! [#(bootstrap! database "idp_runtime") #(migrate! database)]]
+                    (let [[state message] (failure apply!)]
+                      (is (= "42501" state) signature)
+                      (is (str/includes? (str message) "objeto inesperado em idp_api") signature)
+                      (is (= before (d/query root boundary-state)) signature))))
+                (sql! root (str "DROP FUNCTION " signature))))
             (testing "instalação e reaplicação válidas"
               (install! root database "idp_runtime")
               (let [installed (d/query root boundary-state)]
@@ -330,7 +408,8 @@
                 (is (migrate! database))
                 (bootstrap! database "idp_runtime")
                 (is (= installed (d/query root boundary-state)))))
-            (let [signature "idp_api.account_write(uuid, uuid, text, text, uuid)"]
+            (let [signature "idp_api.account_write(uuid, uuid, text, text, uuid)"
+                  accept "idp_api.accept_invite(uuid, uuid, text, uuid)"]
               (doseq [[label finding break restore]
                       [["atributo administrativo" "atributo administrativo"
                         "ALTER ROLE idp_api_owner CREATEROLE" "ALTER ROLE idp_api_owner NOCREATEROLE"]
@@ -358,6 +437,22 @@
                         "CREATE FUNCTION idp_api.fixture_extra() RETURNS int LANGUAGE sql AS 'SELECT 1'" "DROP FUNCTION idp_api.fixture_extra()"]
                        ["função com outro dono" "função account_write com outro dono"
                         (str "ALTER FUNCTION " signature " OWNER TO idp_migrator") (str "ALTER FUNCTION " signature " OWNER TO idp_api_owner")]
+                       ["operador no aceite" "ACL inesperada em accept_invite: idp_operator"
+                        (str "GRANT EXECUTE ON FUNCTION " accept " TO idp_operator") (str "REVOKE EXECUTE ON FUNCTION " accept " FROM idp_operator")]
+                       ["PUBLIC no aceite" "ACL inesperada em accept_invite: PUBLIC"
+                        (str "GRANT EXECUTE ON FUNCTION " accept " TO PUBLIC") (str "REVOKE EXECUTE ON FUNCTION " accept " FROM PUBLIC")]
+                       ["repasse no aceite" "ACL inesperada em accept_invite: idp_runtime"
+                        (str "GRANT EXECUTE ON FUNCTION " accept " TO idp_runtime WITH GRANT OPTION") (str "REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION " accept " FROM idp_runtime")]
+                       ["aceite com outro dono" "função accept_invite com outro dono"
+                        (str "ALTER FUNCTION " accept " OWNER TO idp_migrator") (str "ALTER FUNCTION " accept " OWNER TO idp_api_owner")]
+                       ["coluna excessiva no convite" "privilégio excessivo: application_invitations.correlation:SELECT"
+                        "GRANT SELECT (correlation) ON application_invitations TO idp_api_owner" "REVOKE SELECT (correlation) ON application_invitations FROM idp_api_owner"]
+                       ["horário do evento gravável" "privilégio excessivo: application_access_events.occurred_at:INSERT"
+                        "GRANT INSERT (occurred_at) ON application_access_events TO idp_api_owner" "REVOKE INSERT (occurred_at) ON application_access_events FROM idp_api_owner"]
+                       ["convite gravável via PUBLIC" "privilégio excessivo: application_invitations.id:INSERT"
+                        "GRANT INSERT (id) ON application_invitations TO PUBLIC" "REVOKE INSERT (id) ON application_invitations FROM PUBLIC"]
+                       ["evento apagável" "privilégio excessivo: application_access_events:DELETE"
+                        "GRANT DELETE ON application_access_events TO idp_api_owner" "REVOKE DELETE ON application_access_events FROM idp_api_owner"]
                        ["terceiro só com ADMIN" "membro indevido do dono: idp_admin_like"
                         "GRANT idp_api_owner TO idp_admin_like WITH ADMIN TRUE, INHERIT FALSE, SET FALSE" "REVOKE idp_api_owner FROM idp_admin_like"]
                        ["superusuário com ADMIN" (str "membro indevido do dono: " dba)
@@ -389,6 +484,82 @@
                 (bootstrap! database "idp_runtime")
                 (is (migrate! database))
                 (finally (sql! root (str "REVOKE idp_api_owner FROM " dba)))))))))))
+
+(deftest silent-logging-does-not-authorize-a-third-party-to-accept-invitations
+  (let [database "poc_idp_third_party_test"
+        third-party "idp_terceiro_sintetico"
+        accept "idp_api.accept_invite(uuid, uuid, text, uuid)"]
+    (with-open [root (d/superuser)]
+      (sql! root (str "CREATE ROLE " third-party " LOGIN")))
+    (try
+      (with-database database
+        (fn [root]
+          (install! root database "idp_runtime")
+          (sql! root
+                (str "ALTER ROLE " third-party " IN DATABASE " database " SET log_parameter_max_length = 0")
+                (str "ALTER ROLE " third-party " IN DATABASE " database " SET log_parameter_max_length_on_error = 0")
+                (str "GRANT USAGE ON SCHEMA idp_api TO " third-party)
+                (str "GRANT EXECUTE ON FUNCTION " accept " TO " third-party))
+          (let [before (d/query root boundary-state)]
+            (doseq [[label apply!] [["migração" #(migrate! database)]
+                                    ["bootstrap" #(bootstrap! database "idp_runtime")]]]
+              (let [[state message] (failure apply!)]
+                (is (= "42501" state) label)
+                (is (str/includes? (str message) (str "ACL inesperada em accept_invite: " third-party)) label)
+                (is (= before (d/query root boundary-state)) label))))
+          (testing "sem a concessão alheia, volta a aplicar"
+            (sql! root (str "REVOKE EXECUTE ON FUNCTION " accept " FROM " third-party))
+            (is (migrate! database))
+            (bootstrap! database "idp_runtime"))))
+      (finally
+        (with-open [root (d/superuser)]
+          (sql! root (str "DROP ROLE " third-party)))))))
+
+(deftest accept-invite-acl-allows-only-a-configured-login
+  (let [database "poc_idp_v010_runtime_acl_test"
+        no-login "idp_runtime_nologin_synthetic"
+        alternate "idp_runtime_alt_synthetic"
+        accept "idp_api.accept_invite(uuid, uuid, text, uuid)"
+        acl-state "SELECT proacl::text AS acl FROM pg_proc WHERE oid = 'idp_api.accept_invite(uuid, uuid, text, uuid)'::regprocedure"
+        configured-url (fn [login]
+                         (url-of database (str "options=-c%20idp.runtime_login%3D" login)))]
+    (with-open [root (d/superuser)]
+      (sql! root
+            "ALTER ROLE idp_operator LOGIN PASSWORD 'synthetic-operator-login'"
+            (str "CREATE ROLE " no-login " NOLOGIN")
+            (str "CREATE ROLE " alternate " LOGIN PASSWORD 'synthetic-alternate-login'")))
+    (try
+      (with-database database
+        (fn [root]
+          (install! root database "idp_runtime")
+          (sql! root (str "REVOKE EXECUTE ON FUNCTION " accept " FROM idp_runtime"))
+          (doseq [[label login bootstrap-state migrate-state]
+                  [["operador configurado" "idp_operator" "42501" "42501"]
+                   ["papel sem login" no-login "42501" "42501"]]]
+            (sql! root (str "GRANT EXECUTE ON FUNCTION " accept " TO " login))
+            (let [before (d/query root boundary-state)]
+              (doseq [[path expected apply!]
+                      [["bootstrap" bootstrap-state #(bootstrap! database login)]
+                       ["migrate" migrate-state #(migrate! database (configured-url login))]]]
+                (let [[state _] (failure apply!)]
+                  (is (= expected state) (str label ", " path))
+                  (is (= before (d/query root boundary-state)) (str label ", " path ", catálogo preservado"))))
+              (sql! root (str "REVOKE EXECUTE ON FUNCTION " accept " FROM " login))))
+          (testing "login alternativo com ACL própria permanece válido após os dois caminhos"
+            (sql! root (str "GRANT EXECUTE ON FUNCTION " accept " TO " alternate))
+            (let [installed (d/query root acl-state)]
+              (bootstrap! database alternate)
+              (is (= installed (d/query root acl-state)) "bootstrap preserva ACL válida")
+              (is (migrate! database (configured-url alternate)))
+              (is (= installed (d/query root acl-state)) "migrate preserva ACL válida")
+              (is (= [{:allowed true}]
+                     (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" alternate accept)))))))
+      (finally
+        (with-open [root (d/superuser)]
+          (sql! root
+                (str "DROP ROLE " no-login)
+                (str "DROP ROLE " alternate)
+                "ALTER ROLE idp_operator NOLOGIN PASSWORD NULL"))))))
 
 (deftest bootstrap-and-migration-check-the-same-boundary
   (let [block #(re-find #"(?s)-- >>> fronteira idp_api.*-- <<< fronteira idp_api" (slurp %))]

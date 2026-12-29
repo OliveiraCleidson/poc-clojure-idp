@@ -1,7 +1,6 @@
 (ns poc-idp.cli
   (:require [clojure.data.json :as json]
-            [next.jdbc :as jdbc]
-            [next.jdbc.result-set :as rs]
+            [poc-idp.access :as access]
             [poc-idp.applications :as applications]
             [poc-idp.auth :as auth]
             [poc-idp.clients :as clients]
@@ -33,6 +32,10 @@
   clojure -M -m poc-idp.cli app get <realm-uuid> <app-uuid>
   clojure -M -m poc-idp.cli client create <realm-uuid> <app-uuid> <redirect-uri>
   clojure -M -m poc-idp.cli client get <realm-uuid> <app-uuid> <client-uuid>
+  clojure -M -m poc-idp.cli access grant <realm-uuid> <app-uuid> <user-uuid>
+  clojure -M -m poc-idp.cli access get <realm-uuid> <app-uuid> <user-uuid>
+  clojure -M -m poc-idp.cli access revoke <realm-uuid> <app-uuid> <user-uuid>
+  clojure -M -m poc-idp.cli access invite <realm-uuid> <app-uuid> <user-uuid>
   clojure -M -m poc-idp.cli serve")
 
 (def ^:private account-writes #{"suspend" "reactivate" "grant-admin" "revoke-admin"})
@@ -118,25 +121,18 @@
                (if (= "create" operation)
                  (clients/validate-redirect-uri target)
                  (realms/parse-id target)))
+    "access" (let [[_ operation & values] args]
+               (when-not (and (#{"grant" "get" "revoke" "invite"} operation) (= 3 (count values)))
+                 (throw (ex-info "Uso inválido" {:code :usage})))
+               (run! realms/parse-id values))
     (throw (ex-info "Uso inválido" {:code :usage}))))
-
-(defn- require-operator! [ds]
-  (let [authority (jdbc/execute-one! ds
-                                     ["SELECT COALESCE((SELECT pg_has_role(current_user, oid, 'USAGE') FROM pg_roles WHERE rolname = 'idp_operator'), FALSE) AS is_operator, has_table_privilege(current_user, 'realms', 'SELECT') AS can_read_realms, has_table_privilege(current_user, 'realm_users', 'SELECT') AS can_read_users, has_table_privilege(current_user, 'user_admin_events', 'SELECT') AS can_read_events, (SELECT has_schema_privilege(current_user, n.oid, 'USAGE') AND has_function_privilege(current_user, p.oid, 'EXECUTE') FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'idp_api' AND p.proname = 'account_write') AS can_write_accounts"]
-                                     {:builder-fn rs/as-unqualified-lower-maps})]
-    ;; Função ausente é schema sem V006, não falta de autoridade.
-    (when (nil? (:can_write_accounts authority))
-      (throw (ex-info "Schema sem a função de escrita de conta" {:code :database-schema})))
-    (when-not (every? authority [:is_operator :can_read_realms :can_read_users :can_read_events :can_write_accounts])
-      (throw (ex-info "Operador não autorizado" {:code :operator-required})))
-    true))
 
 (defn execute [args]
   (validate-command! args)
   (let [purpose (if (= "migrate" (first args)) :migration :admin)
         ds (db/datasource purpose)]
     (try
-      (when (#{"user" "app" "client"} (first args)) (require-operator! ds))
+      (when (#{"user" "app" "client" "access"} (first args)) (db/require-operator! ds))
       (case (first args)
         "migrate" (if (= 1 (count args)) (migrations/migrate! ds) (throw (ex-info "Uso inválido" {:code :usage})))
         "realm" (let [[_ operation & values] args]
@@ -170,6 +166,12 @@
                    (case operation
                      "create" (clients/create! ds realm-id application-id target)
                      "get" (clients/get-by-id ds realm-id application-id target)))
+        "access" (let [[_ operation realm-id application-id user-id] args]
+                   (case operation
+                     "grant" (access/grant! ds realm-id application-id user-id)
+                     "get" (access/get-access ds realm-id application-id user-id)
+                     "revoke" (access/revoke! ds realm-id application-id user-id)
+                     "invite" (access/invite! ds realm-id application-id user-id)))
         (throw (ex-info "Uso inválido" {:code :usage})))
       (finally (db/close! ds)))))
 
@@ -226,7 +228,8 @@
                (cond-> {"ok" true "data" data}
                  ;; Só a escrita publica no envelope a correlação gravada; consulta tem a própria.
                  (or (and (= "user" (first args)) (account-writes (second args)))
-                     (contains? #{["app" "create"] ["client" "create"]} (vec (take 2 args))))
+                     (contains? #{["app" "create"] ["client" "create"] ["access" "grant"] ["access" "revoke"] ["access" "invite"]}
+                                (vec (take 2 args))))
                  (assoc "correlation" (get data "correlation"))))))
     (catch Exception exception
       (let [{:keys [code message exit]} (error-info exception)]

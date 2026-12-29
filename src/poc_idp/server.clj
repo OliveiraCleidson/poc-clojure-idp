@@ -4,8 +4,7 @@
             [clojure.data.json :as json]
             [poc-idp.auth :as auth]
             [poc-idp.db :as db]
-            [next.jdbc :as jdbc]
-            [next.jdbc.result-set :as rs]
+            [poc-idp.realms :as realms]
             [ring.adapter.jetty :as jetty]
             [ring.middleware.params :refer [wrap-params]])
   (:import [org.eclipse.jetty.server.handler StatisticsHandler]
@@ -37,8 +36,15 @@
     (.nextBytes random bytes)
     (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) bytes)))
 
-(defn- constant-equal? [a b]
-  (and (string? a) (string? b)
+(defn- present
+  "O próprio valor, ou nil quando ausente, vazio ou só com espaços."
+  [value]
+  (when-not (str/blank? value) value))
+
+(defn- constant-equal?
+  "Compara valores CSRF em tempo constante. Ausente, vazio ou só espaços nunca confere."
+  [a b]
+  (and (string? a) (string? b) (some? (present a))
        (MessageDigest/isEqual (.getBytes ^String a "UTF-8") (.getBytes ^String b "UTF-8"))))
 
 (defn- header [request header-name]
@@ -101,10 +107,8 @@
   (assoc (html (str "<main><h1>" (escape-html realm-name) "</h1><p class=\"error\" role=\"alert\">" (escape-html message) "</p><a href=\"login\">Voltar ao login</a></main>")) :status status))
 
 (defn- realm-row [ds id]
-  (when-let [uuid (try (java.util.UUID/fromString id)
-                       (catch IllegalArgumentException _ nil))]
-    (jdbc/execute-one! ds ["SELECT id, display_name, active FROM realms WHERE id = ?" uuid]
-                       {:builder-fn rs/as-unqualified-lower-maps})))
+  (when-let [uuid (parse-uuid id)]
+    (realms/find-by-id ds uuid)))
 
 (defn- response-cookie [response cookie-value]
   (assoc-in response [:headers "set-cookie"] cookie-value))
@@ -139,7 +143,7 @@
           base (str "/realms/" id "/")
           csrf-name (str "idp_csrf_" id)
           session-name (str "idp_session_" id)
-          csrf-cookie-value (cookie request csrf-name)
+          csrf-cookie-value (present (cookie request csrf-name))
           csrf (or csrf-cookie-value (token))
           params (or (:form-params request) {})
           scalar-form? (every? string? (keep params ["email" "password" "csrf"]))
@@ -204,6 +208,13 @@
     (when (and limit offset (pos? limit) (string? search) (<= (count search) 254))
       {:search (lower-root (str/trim search)) :limit (min limit max-page-size) :offset offset})))
 
+(defn- trusted-mutation?
+  "Origin configurada e CSRF do cookie do realm repetido no cabeçalho."
+  [origin request realm-id]
+  (and (same-origin? origin (header request "origin"))
+       (constant-equal? (cookie request (str "idp_csrf_" realm-id))
+                        (header request "x-csrf-token"))))
+
 (defn- admin-handler
   "API JSON do administrador delegado. A identidade vem somente do cookie de sessão do realm da URL."
   [ds origin request correlation id target action]
@@ -212,9 +223,7 @@
       (or (not realm) (not= (:request-method request) (if action :post :get)))
       (api-error 404 "not_found")
 
-      (and action (not (and (same-origin? origin (header request "origin"))
-                            (constant-equal? (cookie request (str "idp_csrf_" (:id realm)))
-                                             (header request "x-csrf-token")))))
+      (and action (not (trusted-mutation? origin request (:id realm))))
       (api-error 403 "request_rejected")
 
       :else
@@ -231,6 +240,26 @@
             (if-let [[status code] (delegated-refusals (:code (ex-data exception)))]
               (api-error status code)
               (throw exception))))))))
+
+(def ^:private invitation-refusals
+  {:session-invalid [401 "unauthenticated"]
+   :invalid-invitation [404 "not_found"]})
+
+(defn- invitation-handler
+  "Aceite de convite. A conta vem do cookie de sessão do realm da URL e a aplicação, do convite."
+  [ds origin request correlation id invitation]
+  (let [realm (realm-row ds id)]
+    (cond
+      (or (not realm) (not= :post (:request-method request))) (api-error 404 "not_found")
+      (not (trusted-mutation? origin request (:id realm))) (api-error 403 "request_rejected")
+      :else
+      (try
+        (json-response 200 (auth/accept-invite! ds (:id realm) (cookie request (str "idp_session_" (:id realm)))
+                                                invitation (UUID/fromString correlation)))
+        (catch clojure.lang.ExceptionInfo exception
+          (if-let [[status code] (invitation-refusals (:code (ex-data exception)))]
+            (api-error status code)
+            (throw exception)))))))
 
 (defn- wrap-request-body-limit [handler origin]
   (fn [request]
@@ -268,17 +297,9 @@
                          (if @draining?
                            {:status 503 :headers {"content-type" "application/json"} :body "{\"status\":\"draining\"}"}
                            (try
-                             (let [ready (jdbc/execute-one! ds
-                                                            ["SELECT to_regclass('public.realms') IS NOT NULL AS realms, to_regclass('public.realm_users') IS NOT NULL AS users, to_regclass('public.realm_sessions') IS NOT NULL AS sessions, to_regclass('public.login_attempts') IS NOT NULL AS attempts, NOT has_schema_privilege(current_user, 'public', 'CREATE') AS no_schema_create, has_table_privilege(current_user, 'public.realms', 'SELECT') AS realm_read, NOT has_table_privilege(current_user, 'public.realms', 'INSERT') AS no_realm_insert, NOT has_table_privilege(current_user, 'public.realms', 'UPDATE') AS no_realm_update, NOT has_table_privilege(current_user, 'public.realms', 'DELETE') AS no_realm_delete, has_table_privilege(current_user, 'public.realm_users', 'SELECT') AS user_read, NOT has_table_privilege(current_user, 'public.realm_users', 'INSERT') AS no_user_insert, NOT has_table_privilege(current_user, 'public.realm_users', 'UPDATE') AS no_user_update, NOT has_table_privilege(current_user, 'public.realm_users', 'DELETE') AS no_user_delete, has_table_privilege(current_user, 'public.realm_sessions', 'SELECT') AS session_read, has_table_privilege(current_user, 'public.realm_sessions', 'INSERT') AS session_insert, has_table_privilege(current_user, 'public.realm_sessions', 'UPDATE') AS session_update, has_table_privilege(current_user, 'public.realm_sessions', 'DELETE') AS session_delete, has_table_privilege(current_user, 'public.login_attempts', 'SELECT') AS attempt_read, has_table_privilege(current_user, 'public.login_attempts', 'INSERT') AS attempt_insert, has_table_privilege(current_user, 'public.login_attempts', 'UPDATE') AS attempt_update, to_regclass('public.realm_administrators') IS NOT NULL AS administrators, has_table_privilege(current_user, 'public.realm_administrators', 'SELECT') AS administrator_read, NOT has_any_column_privilege(current_user, 'public.realm_administrators', 'INSERT, UPDATE') AS no_administrator_write, NOT has_table_privilege(current_user, 'public.realm_administrators', 'DELETE') AS no_administrator_delete, NOT has_any_column_privilege(current_user, 'public.realm_users', 'INSERT, UPDATE') AS no_user_column_write, NOT has_any_column_privilege(current_user, 'public.user_admin_events', 'INSERT, UPDATE') AS no_event_write, NOT pg_has_role(current_user, 'idp_operator', 'MEMBER') AS not_operator, NOT pg_has_role(current_user, 'idp_api_owner', 'MEMBER') AS not_api_owner"]
-                                                            {:builder-fn rs/as-unqualified-lower-maps})
-                                   columns (jdbc/execute-one! ds
-                                                              ["SELECT (SELECT count(*) = 1 FROM pg_attribute WHERE attrelid = to_regclass('public.realms') AND attname = 'session_epoch' AND NOT attisdropped) AS epoch, (SELECT count(*) = 1 FROM pg_attribute WHERE attrelid = to_regclass('public.realm_users') AND attname = 'password_hash' AND NOT attisdropped) AS password_hash, (SELECT count(*) = 3 FROM pg_attribute WHERE attrelid = to_regclass('public.realm_users') AND attname IN ('active', 'auth_epoch', 'suspension_protection') AND NOT attisdropped) AS user_lifecycle_columns, (SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = to_regclass('public.user_admin_events') AND attname IN ('actor_user_id', 'outcome') AND NOT attisdropped) AS event_columns, (SELECT count(*) = 3 FROM pg_attribute WHERE attrelid = to_regclass('public.realm_sessions') AND attname IN ('token_hash', 'idle_expires_at', 'absolute_expires_at') AND NOT attisdropped) AS session_columns, (SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = to_regclass('public.login_attempts') AND attname IN ('attempts', 'window_started_at') AND NOT attisdropped) AS attempt_columns, (SELECT count(*) = 1 FROM pg_constraint WHERE conrelid = to_regclass('public.realm_users') AND conname = 'realm_users_realm_id_id_unique' AND contype = 'u' AND convalidated) AS realm_user_unique, (SELECT count(*) = 1 FROM pg_constraint WHERE conrelid = to_regclass('public.realm_sessions') AND conname = 'realm_sessions_realm_user_fk' AND contype = 'f' AND convalidated) AS session_user_fk"]
-                                                              {:builder-fn rs/as-unqualified-lower-maps})
-                                   required (concat (vals ready)
-                                                    (vals columns))]
-                               (if (every? true? required)
-                                 {:status 200 :headers {"content-type" "application/json"} :body "{\"status\":\"ready\"}"}
-                                 {:status 503 :headers {"content-type" "application/json"} :body "{\"status\":\"unready\"}"}))
+                             (if (db/ready? ds)
+                               {:status 200 :headers {"content-type" "application/json"} :body "{\"status\":\"ready\"}"}
+                               {:status 503 :headers {"content-type" "application/json"} :body "{\"status\":\"unready\"}"})
                              (catch Exception _ {:status 503 :headers {"content-type" "application/json"} :body "{\"status\":\"unready\"}"})))
 
                          :else
@@ -286,7 +307,9 @@
                            (realm-handler ds origin secure? request id action)
                            (if-let [[_ id target action] (re-matches #"/realms/([^/]+)/admin/users(?:/([^/]+)(?:/(suspend|reactivate))?)?" (:uri request))]
                              (admin-handler ds origin request correlation id target action)
-                             (error-page 404 "IdP" "Página não encontrada."))))
+                             (if-let [[_ id invitation] (re-matches #"/realms/([^/]+)/invitations/([^/]+)/accept" (:uri request))]
+                               (invitation-handler ds origin request correlation id invitation)
+                               (error-page 404 "IdP" "Página não encontrada.")))))
                        (catch SQLException exception
                          (db/log-json! (json/write-str {"timestamp" (str (Instant/now)) "level" "error"
                                                         "source" "poc-idp.http" "event" "database_failure"
@@ -329,9 +352,9 @@
                                        "origin_match" (or (not= :post (:request-method request))
                                                           (same-origin? origin (header request "origin")))
                                        "csrf_match" (if (= :post (:request-method request))
-                                                      (let [[_ realm-id route] (re-matches #"/realms/([^/]+)/(login|logout|admin)(?:/.*)?" (:uri request))]
+                                                      (let [[_ realm-id route] (re-matches #"/realms/([^/]+)/(login|logout|admin|invitations)(?:/.*)?" (:uri request))]
                                                         (constant-equal? (cookie request (str "idp_csrf_" realm-id))
-                                                                         (if (= "admin" route)
+                                                                         (if (#{"admin" "invitations"} route)
                                                                            (header request "x-csrf-token")
                                                                            (get-in request [:form-params "csrf"]))))
                                                       true)}))

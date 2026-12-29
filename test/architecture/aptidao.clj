@@ -159,6 +159,33 @@
              (filter string?)
              doall)))))
 
+;; HTTP e CLI chamam operações do produto. Só os módulos internos executam SQL.
+(defn- interface-ns? [n]
+  (re-matches #"poc-idp\.(server|cli)(\..*)?" (str n)))
+
+(defn- persistence-violations [analysis]
+  (let [entries (filter #(interface-ns? (:name %)) (:namespace-definitions analysis))
+        files (into {} (map (juxt :filename :name)) entries)]
+    (concat
+     (for [{:keys [from to]} (concat (:namespace-usages analysis) (:var-usages analysis))
+           :when (and (interface-ns? from) (re-matches #"(next\.jdbc|clojure\.java\.jdbc)(\..*)?" (str to)))]
+       (violation :entrada-jdbc (str from " -> " to)))
+     (for [{:keys [filename class]} (:java-class-usages analysis)
+           :when (and (files filename)
+                      (re-matches #"java\.sql\.(Connection|DriverManager|.*Statement)|javax\.sql\.DataSource|org\.postgresql\..*" class))]
+       (violation :entrada-jdbc (str (files filename) " -> " class)))
+     (for [[filename entry] files
+           literal (literals filename)
+           :let [[_ verb] (re-find #"(?i)^\s*(SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|WITH|ALTER\s+TABLE|CREATE\s+TABLE|DROP\s+TABLE|CALL)\s+" literal)]
+           :when verb]
+       (violation :entrada-sql (str entry " contém SQL literal (" (str/upper-case verb) ")"))))))
+
+(defn- reverse-dependencies [root analysis]
+  (for [{:keys [from to filename]} (:namespace-usages analysis)
+        :when (and (interface-ns? to) (not (interface-ns? from))
+                   (str/starts-with? filename (str root "src/")))]
+    (violation :dependencia-invertida (str from " -> " to))))
+
 (defn- entry-violations [root analysis deps [alias forbidden-ns unit?]]
   (let [config (get-in deps [:aliases alias])
         main (some-> (second (drop-while #(not= "-m" %) (:main-opts config))) symbol)
@@ -208,6 +235,8 @@
       (concat
        (for [c (cycles (ns-edges analysis))]
          (violation :ciclo (str/join " <-> " (sort c))))
+       (persistence-violations analysis)
+       (reverse-dependencies root analysis)
        (pure-violations analysis rules)
        (when-not only-src?
          (symbol-path-violations analysis (or symbol-rules project-symbol-rules)))
@@ -244,6 +273,21 @@
 (def fixtures
   "nome -> [arquivos substituídos, regras violadas esperadas]"
   {"valido" [{} #{}]
+   "jdbc-http" [{"src/poc_idp/server.clj" "(ns poc-idp.server (:require [next.jdbc :as store]))\n(defn- lookup [ds q] (store/execute-one! ds q))"}
+                #{:entrada-jdbc}]
+   "jdbc-cli" [{"src/poc_idp/cli.clj" "(ns poc-idp.cli (:import [java.sql DriverManager]))\n(defn execute [url] (DriverManager/getConnection url))"}
+               #{:entrada-jdbc}]
+   "sql-http" [{"src/poc_idp/server.clj" "(ns poc-idp.server)\n(def query \"  select id from realms\")"}
+               #{:entrada-sql}]
+   "sql-helper-http" [{"src/poc_idp/server/pages.clj" "(ns poc-idp.server.pages)\n(def query \"INSERT INTO realms VALUES (?)\")"}
+                      #{:entrada-sql}]
+   "sql-cli" [{"src/poc_idp/cli.clj" "(ns poc-idp.cli)\n(def query \"DELETE FROM realms\")"}
+              #{:entrada-sql}]
+   "dependencia-invertida" [{"src/poc_idp/queries.clj" "(ns poc-idp.queries (:require [poc-idp.server]))"}
+                            #{:dependencia-invertida}]
+   "entrada-sem-sql" [{"src/poc_idp/cli.clj" "(ns poc-idp.cli (:require [poc-idp.server :as server]))\n(defn serve [] (server/start!))"
+                       "src/poc_idp/server.clj" "(ns poc-idp.server (:require [app.store :as store]) (:import [java.sql SQLException]))\n;; SELECT id FROM realms\n(defn start! [] :ok)\n(defn handler [ds data] (try (store/save! ds data) (catch SQLException _ :unavailable)))"}
+                      #{}]
    "ciclo" [{"src/app/rules.clj" "(ns app.rules (:require [app.store]))\n(defn valid? [s] s)"}
             #{:ciclo}]
    "pura-adaptador-transitivo"
