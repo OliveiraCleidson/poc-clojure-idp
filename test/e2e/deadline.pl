@@ -8,7 +8,16 @@ my $limit = shift;
 my $pid = fork() // die "fork: $!";
 if (!$pid) { setpgrp(0, 0); exec { $ARGV[0] } @ARGV; exit 127 }
 setpgrp($pid, $pid);
-sub stop { kill 'TERM', -$pid; sleep 2; kill 'KILL', -$pid }
+# DEADLINE_GRACE: segundos para o filho terminar o que está fazendo após o TERM, antes do KILL (padrão: 2).
+sub stop {
+    kill 'TERM', -$pid;
+    my $grace = $ENV{DEADLINE_GRACE};
+    if ($grace) {
+        for (1 .. 10 * $grace) { last if waitpid($pid, 1) != 0; select undef, undef, undef, 0.1 }
+    }
+    else { sleep 2 }
+    kill 'KILL', -$pid;
+}
 $SIG{$_} = sub { stop(); exit 130 } for qw(INT TERM HUP);
 $SIG{ALRM} = sub { print STDERR "prazo de ${limit}s excedido: $ARGV[0]\n"; stop(); exit 124 };
 alarm $limit;
