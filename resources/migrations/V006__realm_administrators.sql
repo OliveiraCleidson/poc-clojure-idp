@@ -11,6 +11,13 @@ DECLARE
     v_schema oid := to_regnamespace('idp_api');
     v_database oid := (SELECT oid FROM pg_database WHERE datname = current_database());
     v_grantees name[];
+    v_mailers name[];
+    v_issuers name[];
+    -- 'final' é a repetição que o migrate faz depois de criar os objetos, na mesma transação.
+    v_stage text := COALESCE(current_setting('poc_idp.boundary_stage', true), '');
+    v_queue oid := to_regclass('public.invitation_deliveries');
+    v_enqueue oid := to_regprocedure('public.enqueue_invitation_delivery()');
+    v_recovery oid := to_regclass('public.password_recoveries');
     v_found text;
 BEGIN
     -- Podem usar a API: o operador, o login efetivo e os logins que o DBA já deixou sem log de parâmetros aqui.
@@ -18,23 +25,54 @@ BEGIN
       FROM pg_db_role_setting s JOIN pg_roles r ON r.oid = s.setrole
      WHERE s.setdatabase = v_database
        AND s.setconfig @> ARRAY['log_parameter_max_length=0', 'log_parameter_max_length_on_error=0'];
+    -- O emissor e quem recebe o papel dele só executam a entrega, mas seguem sob a guarda do hash e do dono.
+    SELECT COALESCE(array_agg(r.rolname), ARRAY[]::name[]) INTO v_mailers
+      FROM pg_roles r WHERE NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_mailer'), 'MEMBER');
+    -- O emissor da recuperação (V014) tem papel próprio: a credencial dele é autoridade de emissão de senha.
+    SELECT COALESCE(array_agg(r.rolname), ARRAY[]::name[]) INTO v_issuers
+      FROM pg_roles r WHERE NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_recovery_issuer'), 'MEMBER');
 
     -- Funções legítimas são as de assinatura exata; a lista pode ser vazia e nunca contém NULL.
-    -- No aceite de convite só o runtime configurado executa; parâmetro de log não autoriza.
+    -- No aceite de convite, na troca e na recuperação de senha só o runtime configurado executa; parâmetro de log
+    -- não autoriza.
     WITH legit(fn, name, grantees) AS (
         SELECT p.oid, p.proname::text,
-               CASE p.proname WHEN 'account_write' THEN v_grantees
+               CASE WHEN p.proname = 'account_write'
+                        THEN ARRAY(SELECT g FROM unnest(v_grantees) AS g
+                                    WHERE g <> ALL (v_mailers) AND g <> ALL (v_issuers))
+                    WHEN p.proname IN ('claim_invitation_delivery', 'finish_invitation_delivery')
+                        THEN ARRAY['idp_mailer']::name[]
+                    WHEN p.proname IN ('claim_password_recovery', 'prepare_password_recovery',
+                                       'finish_password_recovery')
+                        THEN ARRAY['idp_recovery_issuer']::name[]
+                    WHEN p.proname = 'retry_invitation_delivery' THEN ARRAY['idp_operator']::name[]
                     ELSE ARRAY(SELECT r.rolname FROM pg_roles r
                                WHERE r.rolname::text = v_runtime AND r.rolcanlogin AND r.rolname <> 'idp_operator') END
           FROM pg_proc p
          WHERE p.pronamespace = v_schema
            AND (p.proname::text, oidvectortypes(p.proargtypes)) IN
-               (('account_write', 'uuid, uuid, text, text, uuid'), ('accept_invite', 'uuid, uuid, text, uuid'))
+               (('account_write', 'uuid, uuid, text, text, uuid'), ('accept_invite', 'uuid, uuid, text, uuid'),
+                ('change_password', 'uuid, text, uuid, bigint, text, uuid'),
+                ('logout_all', 'uuid, text, uuid'), ('claim_invitation_delivery', ''),
+                ('finish_invitation_delivery', 'uuid, uuid, text, text, integer'),
+                ('retry_invitation_delivery', 'uuid, uuid, uuid'),
+                ('request_password_recovery', 'uuid, text'), ('check_password_recovery', 'uuid, text'),
+                ('consume_password_recovery', 'uuid, text, text, uuid'), ('claim_password_recovery', ''),
+                ('prepare_password_recovery', 'uuid, uuid, bytea'),
+                ('finish_password_recovery', 'uuid, uuid, text, text, integer'))
     ),
     allowed(item) AS (
         SELECT format('%s.%s:%s', t, c, 'SELECT') FROM (VALUES
-            ('realms', ARRAY['id', 'active']),
-            ('realm_users', ARRAY['id', 'realm_id', 'active', 'auth_epoch', 'suspension_protection']),
+            ('realms', ARRAY['id', 'active', 'display_name', 'session_epoch']),
+            ('password_recoveries', ARRAY['recovery_id', 'realm_id', 'address_key', 'user_id', 'auth_epoch',
+                                          'session_epoch', 'created_at', 'expires_at', 'digest', 'verifications',
+                                          'verified_at', 'consumed_at', 'status', 'attempts', 'next_attempt_at',
+                                          'attempt_id', 'lease_expires_at']),
+            ('realm_users', ARRAY['id', 'realm_id', 'active', 'auth_epoch', 'suspension_protection', 'email']),
+            ('applications', ARRAY['id', 'realm_id', 'name']),
+            ('invitation_deliveries', ARRAY['delivery_id', 'invitation_id', 'realm_id', 'application_id', 'user_id',
+                                            'status', 'attempts', 'max_attempts', 'next_attempt_at', 'attempt_id',
+                                            'lease_expires_at', 'last_attempt_at']),
             ('realm_sessions', ARRAY['token_hash', 'realm_id', 'user_id', 'idle_expires_at', 'absolute_expires_at']),
             ('realm_administrators', ARRAY['realm_id', 'user_id']),
             ('application_invitations', ARRAY['id', 'realm_id', 'application_id', 'user_id', 'access_mark', 'expires_at']),
@@ -43,7 +81,19 @@ BEGIN
         UNION ALL SELECT 'application_access_events.' || c || ':INSERT'
           FROM unnest(ARRAY['realm_id', 'application_id', 'user_id', 'action', 'changed', 'actor_role',
                             'connection_role', 'correlation', 'invitation_id']) AS c
-        UNION ALL SELECT 'realm_users.' || c || ':UPDATE' FROM unnest(ARRAY['active', 'auth_epoch', 'suspension_protection']) AS c
+        UNION ALL SELECT 'realm_users.' || c || ':UPDATE'
+          FROM unnest(ARRAY['active', 'auth_epoch', 'suspension_protection', 'password_hash']) AS c
+        UNION ALL SELECT 'invitation_deliveries.' || c || ':UPDATE'
+          FROM unnest(ARRAY['status', 'attempts', 'next_attempt_at', 'attempt_id', 'lease_expires_at',
+                            'last_attempt_at', 'last_outcome', 'last_stage', 'last_code', 'reprocessed_at',
+                            'reprocessed_by', 'reprocess_correlation']) AS c
+        UNION ALL SELECT 'password_recoveries.' || c || ':INSERT'
+          FROM unnest(ARRAY['realm_id', 'address_key', 'user_id', 'auth_epoch', 'session_epoch', 'created_at',
+                            'expires_at', 'status']) AS c
+        UNION ALL SELECT 'password_recoveries.' || c || ':UPDATE'
+          FROM unnest(ARRAY['expires_at', 'digest', 'verifications', 'verified_at', 'consumed_at', 'status',
+                            'attempts', 'next_attempt_at', 'attempt_id', 'lease_expires_at', 'last_outcome',
+                            'last_stage', 'last_code']) AS c
         UNION ALL SELECT unnest(ARRAY['realm_sessions:DELETE', 'realm_administrators:INSERT',
                                       'realm_administrators:DELETE', 'user_admin_events:INSERT'])
     ),
@@ -52,7 +102,31 @@ BEGIN
          WHERE c.relnamespace = to_regnamespace('public')
            AND c.relname IN ('realms', 'realm_users', 'realm_sessions', 'login_attempts',
                              'realm_administrators', 'user_admin_events',
-                             'application_invitations', 'application_access_events')
+                             'application_invitations', 'application_access_events',
+                             'applications', 'invitation_deliveries', 'password_recoveries')
+    ),
+    -- Serviço: os logins da API, o provisionador e quem os recebe por vínculo. Superusuários e o migrador são a
+    -- manutenção confiável.
+    service(oid, name) AS (
+        SELECT r.oid, r.rolname::text FROM pg_roles r
+         WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+           AND EXISTS (SELECT 1 FROM pg_roles g
+                        WHERE (g.rolname = ANY (v_grantees)
+                               OR g.rolname IN ('idp_admin', 'idp_mailer', 'idp_recovery_issuer'))
+                          AND pg_has_role(r.oid, g.oid, 'MEMBER'))
+    ),
+    -- Fila de entrega (V013): a web, o provisionador, o emissor e PUBLIC não a acessam; o operador lê só o
+    -- diagnóstico, sem repasse. Vale para o que cada um alcança, por herança ou SET ROLE.
+    queue_reach(label, held, diagnosis) AS (
+        SELECT 'PUBLIC', 'public'::name, false
+        UNION ALL
+        SELECT s.name, h.rolname,
+               COALESCE(pg_has_role(s.oid, to_regrole('idp_operator'), 'MEMBER'), false)
+               AND NOT s.name = ANY (v_mailers::text[])
+               AND NOT s.name = ANY (v_issuers::text[])
+               AND NOT EXISTS (SELECT 1 FROM pg_roles w
+                                WHERE w.rolname::text = v_runtime AND pg_has_role(s.oid, w.oid, 'MEMBER'))
+          FROM service s JOIN pg_roles h ON pg_has_role(s.oid, h.oid, 'MEMBER')
     ),
     problems(item) AS (
         -- atributos, vínculos herdados e quem consegue assumir o dono
@@ -68,9 +142,114 @@ BEGIN
         -- Papéis do serviço não chegam ao dono nem por cadeia de vínculos.
         UNION ALL SELECT 'papel do serviço alcança o dono: ' || r.rolname FROM pg_roles r
          WHERE v_owner IS NOT NULL
-           AND (r.rolname = ANY (v_grantees)
+           AND (r.rolname = ANY (v_grantees) OR r.rolname = ANY (v_mailers) OR r.rolname = ANY (v_issuers)
                 OR (NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_operator'), 'MEMBER')))
            AND pg_has_role(r.oid, v_owner, 'MEMBER')
+        -- O papel do emissor não conecta nem administra, não se soma a outro papel do serviço e não lê tabelas.
+        UNION ALL SELECT 'emissor com atributo administrativo ou login' FROM pg_roles
+         WHERE rolname = 'idp_mailer'
+           AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolcanlogin OR rolreplication OR rolbypassrls)
+        UNION ALL SELECT 'emissor acumula papel do serviço: ' || r.rolname FROM pg_roles r
+         WHERE r.rolname = ANY (v_mailers)
+           AND EXISTS (SELECT 1 FROM pg_roles g
+                        WHERE g.rolname::text IN ('idp_operator', 'idp_admin', 'idp_recovery_issuer', v_runtime)
+                          AND pg_has_role(r.oid, g.oid, 'MEMBER'))
+        -- Nem por papel assumível: o emissor executa só os atos de entrega.
+        UNION ALL SELECT DISTINCT format('emissor executa além da entrega: %s em %s', r.rolname, p.proname)
+          FROM pg_roles r
+          JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+          JOIN pg_proc p ON p.pronamespace = v_schema AND has_function_privilege(held.oid, p.oid, 'EXECUTE')
+         WHERE r.rolname = ANY (v_mailers)
+           AND p.proname NOT IN ('claim_invitation_delivery', 'finish_invitation_delivery')
+        UNION ALL SELECT format('emissor com acesso direto: %s em %s', r.rolname, c.relname)
+          FROM pg_roles r CROSS JOIN pg_class c
+         WHERE r.rolname = ANY (v_mailers)
+           AND c.relnamespace = to_regnamespace('public') AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+           AND EXISTS (SELECT 1 FROM pg_roles held
+                        WHERE pg_has_role(r.oid, held.oid, 'MEMBER')
+                          AND (has_any_column_privilege(held.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+                               OR has_table_privilege(held.oid, c.oid, 'DELETE, TRUNCATE, TRIGGER')))
+        -- O emissor da recuperação segue as mesmas restrições, com credencial própria.
+        UNION ALL SELECT 'emissor de recuperação com atributo administrativo ou login' FROM pg_roles
+         WHERE rolname = 'idp_recovery_issuer'
+           AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolcanlogin OR rolreplication OR rolbypassrls)
+        UNION ALL SELECT 'emissor de recuperação acumula papel do serviço: ' || r.rolname FROM pg_roles r
+         WHERE r.rolname = ANY (v_issuers)
+           AND EXISTS (SELECT 1 FROM pg_roles g
+                        WHERE g.rolname::text IN ('idp_operator', 'idp_admin', 'idp_mailer', v_runtime)
+                          AND pg_has_role(r.oid, g.oid, 'MEMBER'))
+        UNION ALL SELECT DISTINCT format('emissor de recuperação executa além da emissão: %s em %s', r.rolname, p.proname)
+          FROM pg_roles r
+          JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+          JOIN pg_proc p ON p.pronamespace = v_schema AND has_function_privilege(held.oid, p.oid, 'EXECUTE')
+         WHERE r.rolname = ANY (v_issuers)
+           AND p.proname NOT IN ('claim_password_recovery', 'prepare_password_recovery', 'finish_password_recovery')
+        UNION ALL SELECT format('emissor de recuperação com acesso direto: %s em %s', r.rolname, c.relname)
+          FROM pg_roles r CROSS JOIN pg_class c
+         WHERE r.rolname = ANY (v_issuers)
+           AND c.relnamespace = to_regnamespace('public') AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+           AND EXISTS (SELECT 1 FROM pg_roles held
+                        WHERE pg_has_role(r.oid, held.oid, 'MEMBER')
+                          AND (has_any_column_privilege(held.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+                               OR has_table_privilege(held.oid, c.oid, 'DELETE, TRUNCATE, TRIGGER')))
+        UNION ALL SELECT DISTINCT format('fila de entrega: acesso indevido de %s (%s)', q.label, p)
+          FROM queue_reach q
+          JOIN pg_attribute a ON a.attrelid = v_queue AND a.attnum > 0 AND NOT a.attisdropped
+          CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p
+         WHERE has_column_privilege(q.held, a.attrelid, a.attnum, p)
+           AND (has_column_privilege(q.held, a.attrelid, a.attnum, p || ' WITH GRANT OPTION')
+                OR NOT (p = 'SELECT' AND q.diagnosis
+                        AND a.attname IN ('delivery_id', 'realm_id', 'application_id', 'user_id', 'status',
+                                          'attempts', 'max_attempts', 'next_attempt_at', 'last_attempt_at',
+                                          'last_outcome', 'last_stage', 'last_code', 'reprocessed_at',
+                                          'reprocessed_by', 'reprocess_correlation', 'created_at')))
+        UNION ALL SELECT DISTINCT format('fila de entrega: acesso indevido de %s (%s)', q.label, p)
+          FROM queue_reach q CROSS JOIN unnest(ARRAY['DELETE', 'TRUNCATE', 'TRIGGER']) AS p
+         WHERE v_queue IS NOT NULL AND has_table_privilege(q.held, v_queue, p)
+        -- Recuperação de senha (V014): nenhum serviço nem PUBLIC acessa a tabela; não há diagnóstico.
+        UNION ALL SELECT DISTINCT 'recuperação de senha: acesso indevido de ' || q.label
+          FROM queue_reach q
+         WHERE v_recovery IS NOT NULL
+           AND (has_any_column_privilege(q.held, v_recovery, 'SELECT, INSERT, UPDATE, REFERENCES')
+                OR has_table_privilege(q.held, v_recovery, 'DELETE, TRUNCATE, TRIGGER'))
+        -- As operações web da recuperação não se somam a outra autoridade do serviço, nem por SET sem herança:
+        -- a ACL nominal fica igual e o alcance muda. Vale nos dois sentidos do vínculo.
+        UNION ALL SELECT DISTINCT 'recuperação de senha: operação da web ao alcance de ' || r.rolname FROM pg_roles r
+          JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+          JOIN pg_proc p ON p.pronamespace = v_schema AND has_function_privilege(held.oid, p.oid, 'EXECUTE')
+         WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+           AND p.proname IN ('request_password_recovery', 'check_password_recovery', 'consume_password_recovery')
+           AND EXISTS (SELECT 1 FROM pg_roles g
+                        WHERE g.rolname IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
+                          AND pg_has_role(r.oid, g.oid, 'MEMBER'))
+        UNION ALL SELECT DISTINCT 'recuperação de senha: operação de emissão ao alcance de ' || r.rolname FROM pg_roles r
+          JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+          JOIN pg_proc p ON p.pronamespace = v_schema AND has_function_privilege(held.oid, p.oid, 'EXECUTE')
+         WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+           AND p.proname IN ('claim_password_recovery', 'prepare_password_recovery', 'finish_password_recovery')
+           AND EXISTS (SELECT 1 FROM pg_roles g
+                        WHERE g.rolname::text IN ('idp_operator', 'idp_admin', 'idp_mailer', v_runtime)
+                          AND pg_has_role(r.oid, g.oid, 'MEMBER'))
+        -- A função do gatilho escreve como o dono das tabelas: sem EXECUTE alheio e só ligada ao convite novo.
+        UNION ALL SELECT 'gatilho de entrega com outro dono' FROM pg_proc p
+         WHERE p.oid = v_enqueue
+           AND p.proowner IS DISTINCT FROM (SELECT relowner FROM pg_class
+                                             WHERE oid = to_regclass('public.application_invitations'))
+        UNION ALL SELECT 'gatilho de entrega: EXECUTE indevido de ' || COALESCE(r.rolname, 'PUBLIC')
+          FROM pg_proc p CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) x
+          LEFT JOIN pg_roles r ON r.oid = x.grantee
+         WHERE p.oid = v_enqueue AND x.grantee IS DISTINCT FROM p.proowner
+        UNION ALL SELECT format('gatilho de entrega fora da origem: %s (%s)', t.tgrelid::regclass, t.tgname)
+          FROM pg_trigger t
+         WHERE t.tgfoid = v_enqueue
+           AND NOT (t.tgrelid IS NOT DISTINCT FROM to_regclass('public.application_invitations') AND t.tgtype = 5
+                    AND t.tgname = 'application_invitations_delivery')
+        UNION ALL SELECT 'gatilho de entrega sem vínculo ativo por linha no convite'
+         WHERE v_stage = 'final'
+           AND NOT EXISTS (SELECT 1 FROM pg_trigger t
+                            WHERE t.tgfoid = v_enqueue AND t.tgrelid = to_regclass('public.application_invitations')
+                              AND t.tgname = 'application_invitations_delivery'
+                              AND t.tgtype = 5 AND t.tgenabled IN ('O', 'A') AND t.tgqual IS NULL)
         -- posse: somente o schema e as funções, neste banco ou em objetos compartilhados
         UNION ALL SELECT 'posse inesperada: ' || pg_describe_object(d.classid, d.objid, d.objsubid) FROM pg_shdepend d
          WHERE d.refclassid = 'pg_authid'::regclass AND d.refobjid = v_owner AND d.deptype = 'o'
@@ -98,6 +277,16 @@ BEGIN
          WHERE v_owner IS NOT NULL AND has_table_privilege(v_owner, t.oid, p)
            AND (has_table_privilege(v_owner, t.oid, p || ' WITH GRANT OPTION')
                 OR format('%s:%s', t.relname, p) NOT IN (SELECT item FROM allowed))
+        -- O hash de senha muda só pela função: nem PUBLIC nem serviço o escrevem, por tabela, coluna, herança ou
+        -- papel assumível. Vale desde que a coluna exista, mesmo antes do dono.
+        UNION ALL SELECT 'escrita direta do hash de senha: PUBLIC' FROM pg_attribute a
+         WHERE a.attrelid = to_regclass('public.realm_users') AND a.attname = 'password_hash' AND NOT a.attisdropped
+           AND has_column_privilege('public', a.attrelid, a.attnum, 'UPDATE')
+        UNION ALL SELECT 'escrita direta do hash de senha: ' || s.name FROM pg_attribute a CROSS JOIN service s
+         WHERE a.attrelid = to_regclass('public.realm_users') AND a.attname = 'password_hash' AND NOT a.attisdropped
+           AND EXISTS (SELECT 1 FROM pg_roles held
+                        WHERE pg_has_role(s.oid, held.oid, 'MEMBER')
+                          AND has_column_privilege(held.oid, a.attrelid, a.attnum, 'UPDATE'))
         -- CREATE nominal em public (o de PUBLIC é da matriz do ambiente) ou efetivo no banco
         UNION ALL SELECT 'dono cria no schema public' FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) x
          WHERE n.nspname = 'public' AND x.grantee = v_owner AND x.privilege_type = 'CREATE'
@@ -112,7 +301,8 @@ BEGIN
           LEFT JOIN pg_roles r ON r.oid = x.grantee
          WHERE n.oid = v_schema AND x.grantee IS DISTINCT FROM n.nspowner
            AND NOT (x.privilege_type = 'USAGE' AND NOT x.is_grantable
-                    AND COALESCE(r.rolname = ANY (v_grantees), false))
+                    AND COALESCE(r.rolname = ANY (v_grantees) OR r.rolname IN ('idp_mailer', 'idp_recovery_issuer'),
+                                 false))
         UNION ALL SELECT 'objeto inesperado em idp_api: ' || pg_describe_object('pg_proc'::regclass, p.oid, 0) FROM pg_proc p
          WHERE p.pronamespace = v_schema AND p.oid NOT IN (SELECT fn FROM legit)
         UNION ALL SELECT 'objeto inesperado em idp_api: ' || c.relname FROM pg_class c WHERE c.relnamespace = v_schema
@@ -129,7 +319,8 @@ BEGIN
     SELECT string_agg(item, '; ' ORDER BY item) INTO v_found FROM problems;
 
     IF v_found IS NOT NULL THEN
-        RAISE EXCEPTION 'idp_api: fronteira incompatível: %', v_found USING ERRCODE = '42501';
+        RAISE EXCEPTION 'idp_api: fronteira incompatível%: %',
+            CASE WHEN v_stage = 'final' THEN ' após criar os objetos' ELSE '' END, v_found USING ERRCODE = '42501';
     END IF;
 END
 $boundary$;

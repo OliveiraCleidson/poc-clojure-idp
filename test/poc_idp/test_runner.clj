@@ -6,11 +6,16 @@
             [poc-idp.client-test]
             [poc-idp.db :as db]
             [poc-idp.delegation-test]
+            [poc-idp.delivery-test]
             [poc-idp.integration-test]
             [poc-idp.operator-account-test]
             [poc-idp.invitation-test]
             [poc-idp.migrations :as migrations]
-            [poc-idp.protection-test :as protection-test])
+            [poc-idp.password-test]
+            [poc-idp.protection-test :as protection-test]
+            [poc-idp.recovery-authority-test]
+            [poc-idp.recovery-delivery-test]
+            [poc-idp.recovery-test])
   (:import [java.sql DriverManager]
            [org.testcontainers.postgresql PostgreSQLContainer]))
 
@@ -36,7 +41,9 @@
         roles {:migration ["idp_migrator" "synthetic-migration-only"]
                :admin ["idp_admin" "synthetic-admin-only"]
                :operator ["idp_cli_operator" "synthetic-cli-operator-only"]
-               :runtime ["idp_runtime" "synthetic-runtime-only"]}]
+               :runtime ["idp_runtime" "synthetic-runtime-only"]
+               :mailer ["idp_mailer_login" "synthetic-mailer-only"]
+               :recovery ["idp_recovery_login" "synthetic-recovery-only"]}]
     (doseq [[role [username role-password]] roles]
       (System/setProperty (str "IDP_" (str/upper-case (name role)) "_DATABASE_URL") url)
       (System/setProperty (str "IDP_" (str/upper-case (name role)) "_DATABASE_USER") username)
@@ -50,6 +57,8 @@
                    "GRANT idp_operator TO idp_cli_operator"
                    "CREATE ROLE idp_admin_like LOGIN PASSWORD 'synthetic-admin-like-only'"
                    "CREATE ROLE idp_runtime LOGIN PASSWORD 'synthetic-runtime-only'"
+                   "CREATE ROLE idp_mailer_login LOGIN PASSWORD 'synthetic-mailer-only'"
+                   "CREATE ROLE idp_recovery_login LOGIN PASSWORD 'synthetic-recovery-only'"
                    "ALTER ROLE idp_migrator SET lock_timeout = '7s'"
                    "ALTER ROLE idp_migrator SET statement_timeout = '9s'"
                    "ALTER ROLE idp_admin SET lock_timeout = '11s'"
@@ -60,6 +69,12 @@
                    "CREATE TABLE shadow.realms (id UUID PRIMARY KEY)"
                    "GRANT CONNECT ON DATABASE poc_idp_local_test TO idp_admin, idp_runtime"])
     (execute-sql! url user password [(slurp "test/fixtures/api-bootstrap.sql")])
+    (execute-sql! url user password ["GRANT idp_mailer TO idp_mailer_login"
+                                     "ALTER ROLE idp_mailer_login IN DATABASE poc_idp_local_test SET log_parameter_max_length = 0"
+                                     "ALTER ROLE idp_mailer_login IN DATABASE poc_idp_local_test SET log_parameter_max_length_on_error = 0"
+                                     "GRANT idp_recovery_issuer TO idp_recovery_login"
+                                     "ALTER ROLE idp_recovery_login IN DATABASE poc_idp_local_test SET log_parameter_max_length = 0"
+                                     "ALTER ROLE idp_recovery_login IN DATABASE poc_idp_local_test SET log_parameter_max_length_on_error = 0"])
     (let [migration-ds (test-datasource :migration)]
       (try (migrations/migrate! migration-ds)
            (finally (db/close! migration-ds))))
@@ -114,6 +129,24 @@
         (test/do-report summary)
         summary))))
 
+(defn- run-ses03-tests []
+  (let [vars (mapv (fn [[namespace name]] (ns-resolve (the-ns namespace) name))
+                   [['poc-idp.password-test 'populated-v010-upgrades-and-reapplies-keeping-the-audit]
+                    ['poc-idp.password-test 'logout-all-preserves-authentication-state-and-refuses-old-cookies]
+                    ['poc-idp.password-test 'logout-all-origin-csrf-and-log-guards]
+                    ['poc-idp.password-test 'concurrent-logout-all-revokes-once-and-rechecks-expiry-after-the-lock]
+                    ['poc-idp.password-test 'logout-all-late-audit-failure-rolls-back-epoch-and-sessions]
+                    ['poc-idp.password-test 'logout-all-function-validates-context-and-isolation]
+                    ['poc-idp.delegation-test 'effective-database-privileges-allow-only-the-function]
+                    ['poc-idp.protection-test 'unsafe-logging-refuses-before-the-token-is-sent]
+                    ['poc-idp.protection-test 'accept-invite-acl-allows-only-a-configured-login]
+                    ['poc-idp.protection-test 'bootstrap-and-migration-check-the-same-boundary]])]
+    (binding [test/*report-counters* (ref test/*initial-report-counters*)]
+      (test/test-vars vars)
+      (let [summary (assoc @test/*report-counters* :type :summary)]
+        (test/do-report summary)
+        summary))))
+
 (defn -main [& args]
   (let [container (doto (PostgreSQLContainer. "postgres:17.6")
                     (.withDatabaseName "poc_idp_local_test"))
@@ -125,6 +158,10 @@
                                                (case args
                                                  ["--upgrade-tests-reversed"] (run-upgrade-tests-reversed)
                                                  ["--t4-isolation-tests"] (run-t4-isolation-tests)
+                                                 ["--ses03-tests"] (run-ses03-tests)
+                                                 ["--recovery-tests"] (test/run-tests 'poc-idp.recovery-test
+                                                                                      'poc-idp.recovery-authority-test
+                                                                 'poc-idp.recovery-delivery-test)
                                                  ["--v010-runtime-login-acl"]
                                                  (let [summary (ref {:test 0 :pass 0 :fail 0 :error 0})]
                                                    (binding [test/*report-counters* summary]
@@ -135,7 +172,11 @@
                                                  (test/run-tests 'poc-idp.integration-test 'poc-idp.operator-account-test
                                                                  'poc-idp.delegation-test 'poc-idp.protection-test
                                                                  'poc-idp.application-test 'poc-idp.client-test
-                                                                 'poc-idp.access-test 'poc-idp.invitation-test)))]
+                                                                 'poc-idp.access-test 'poc-idp.invitation-test
+                                                                 'poc-idp.password-test 'poc-idp.delivery-test
+                                                                 'poc-idp.recovery-test
+                                                                 'poc-idp.recovery-authority-test
+                                                                 'poc-idp.recovery-delivery-test)))]
                     (pos? (+ fail error)))
                   (finally
                     (try

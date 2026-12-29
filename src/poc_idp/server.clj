@@ -73,7 +73,7 @@
            (= (effective-port expected-uri) (effective-port actual-uri))))
     (catch Exception _ false)))
 
-(defn- valid-origin? [origin]
+(defn valid-origin? [origin]
   (try
     (let [uri (URI. origin)]
       (and (contains? #{"http" "https"} (some-> (.getScheme uri) str/lower-case))
@@ -119,7 +119,8 @@
              "/login\"><input type=\"hidden\" name=\"csrf\" value=\"" (escape-html csrf)
              "\"><label>E-mail<input name=\"email\" type=\"email\" maxlength=\"254\" autocomplete=\"username\" required></label>"
              "<label>Senha<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>"
-             "<button>Entrar</button></form></main>")))
+             "<button>Entrar</button></form>"
+             "<p>Após muitas tentativas, o limite de login pode continuar valendo por um tempo, mesmo depois de recuperar a senha.</p></main>")))
 
 (defn- login-post [ds realm realm-name base session-name secure? params]
   (let [email (get params "email" "")
@@ -136,7 +137,61 @@
             (error-page 403 realm-name "A conta ou o realm foi desativado. Atualize a página e tente novamente.")
             (throw exception)))))))
 
-(defn- realm-handler [ds origin secure? request id action]
+(def ^:private password-refusals
+  {:invalid-password [400 "Informe a senha atual e a nova senha."]
+   :session-invalid [401 "Sessão inválida. Entre novamente."]
+   :current-password-refused [403 "Senha atual inválida."]})
+
+(defn- password-post
+  "Troca a senha do titular da sessão. Do corpo vêm só as senhas; a conta sai do cookie do realm."
+  [ds realm-id realm-name base session-name secure? token params correlation]
+  (let [current (get params "current_password")
+        new-password (get params "new_password")]
+    (if-not (and (string? current) (string? new-password))
+      (error-page 400 realm-name "A solicitação contém campos inválidos.")
+      (try
+        (auth/change-password! ds realm-id token (.toCharArray ^String current) (.toCharArray ^String new-password)
+                               correlation)
+        (response-cookie {:status 303 :headers {"location" (str base "login") "cache-control" "no-store"} :body ""}
+                         (set-cookie session-name "" base secure? true))
+        (catch clojure.lang.ExceptionInfo exception
+          (if-let [[status message] (password-refusals (:code (ex-data exception)))]
+            (error-page status realm-name message)
+            (throw exception)))))))
+
+(defn- recovery-post
+  "Pedido anônimo de recuperação. A resposta é a mesma para conta ativa, ausente, suspensa ou limitada."
+  [ds realm-id realm-name params]
+  (let [email (get params "email")]
+    (if-not (and (string? email) (auth/valid-email? email))
+      (error-page 400 realm-name "A solicitação contém campos inválidos.")
+      (do (auth/request-recovery! ds realm-id email)
+          (assoc (html (str "<main><h1>" (escape-html realm-name)
+                            "</h1><p>Se houver uma conta ativa para este e-mail, um código de recuperação pode ser enviado. "
+                            "Se ele não chegar em alguns minutos, tente pedir de novo mais tarde.</p>"
+                            "<a href=\"login\">Voltar ao login</a></main>"))
+                 :status 202)))))
+
+(def ^:private recovery-refusals
+  {:invalid-password [400 "Informe o código e a senha nova."]
+   :recovery-refused [403 "Código inválido ou expirado."]})
+
+(defn- recovery-consume-post
+  "Senha nova a partir do código. Não cria sessão nem toca nos cookies de sessão do navegador."
+  [ds realm-id realm-name base params correlation]
+  (let [code (get params "code")
+        new-password (get params "new_password")]
+    (if-not (and (string? code) (string? new-password))
+      (error-page 400 realm-name "A solicitação contém campos inválidos.")
+      (try
+        (auth/recover-password! ds realm-id code (.toCharArray ^String new-password) correlation)
+        {:status 303 :headers {"location" (str base "login") "cache-control" "no-store"} :body ""}
+        (catch clojure.lang.ExceptionInfo exception
+          (if-let [[status message] (recovery-refusals (:code (ex-data exception)))]
+            (error-page status realm-name message)
+            (throw exception)))))))
+
+(defn- realm-handler [ds origin secure? request correlation id action]
   (if-let [realm (realm-row ds id)]
     (let [id (str (:id realm))
           realm-name (:display_name realm)
@@ -165,7 +220,9 @@
         (if-let [session-user (auth/session-user ds (:id realm) (cookie request session-name))]
           (let [response (html (str "<main><h1>" (escape-html realm-name) "</h1><p>Você entrou como <strong>" (escape-html (:email session-user))
                                     "</strong>.</p><form method=\"post\" action=\"/realms/" id "/logout\"><input type=\"hidden\" name=\"csrf\" value=\""
-                                    (escape-html csrf) "\"><button>Sair</button></form></main>"))]
+                                    (escape-html csrf) "\"><button>Sair</button></form><form method=\"post\" action=\"/realms/" id
+                                    "/logout-all\"><input type=\"hidden\" name=\"csrf\" value=\"" (escape-html csrf)
+                                    "\"><button>Encerrar todas as minhas sessões</button></form></main>"))]
             (if csrf-cookie-value
               response
               (response-cookie response (csrf-cookie csrf-name csrf base secure?))))
@@ -178,6 +235,32 @@
                 (response-cookie {:status 303 :headers {"location" (str base "login") "cache-control" "no-store"} :body ""}
                                  (set-cookie session-name "" base secure? true)))
             (error-page 403 realm-name "A solicitação não pôde ser validada.")))
+        (and (= :post method) (= "logout-all" action))
+        (if-not (string? (get params "csrf"))
+          (error-page 400 realm-name "A solicitação contém campos inválidos.")
+          (if (and origin-ok csrf-ok)
+            (try
+              (auth/logout-all! ds (:id realm) (cookie request session-name) (UUID/fromString correlation))
+              (response-cookie {:status 303 :headers {"location" (str base "login") "cache-control" "no-store"} :body ""}
+                               (set-cookie session-name "" base secure? true))
+              (catch clojure.lang.ExceptionInfo exception
+                (if (= :session-invalid (:code (ex-data exception)))
+                  (error-page 401 realm-name "Sessão inválida. Entre novamente.")
+                  (throw exception))))
+            (error-page 403 realm-name "A solicitação não pôde ser validada.")))
+        (and (= :post method) (= "password" action))
+        (if (and origin-ok csrf-ok)
+          (password-post ds (:id realm) realm-name base session-name secure? (cookie request session-name) params
+                         (UUID/fromString correlation))
+          (error-page 403 realm-name "A solicitação não pôde ser validada."))
+        (and (= :post method) (= "recovery" action))
+        (if (and origin-ok csrf-ok)
+          (recovery-post ds (:id realm) realm-name params)
+          (error-page 403 realm-name "A solicitação não pôde ser validada."))
+        (and (= :post method) (= "recovery-consume" action))
+        (if (and origin-ok csrf-ok)
+          (recovery-consume-post ds (:id realm) realm-name base params (UUID/fromString correlation))
+          (error-page 403 realm-name "A solicitação não pôde ser validada."))
         :else (error-page 404 realm-name "Página não encontrada.")))
     (error-page 404 "IdP" "Realm não encontrado.")))
 
@@ -303,8 +386,8 @@
                              (catch Exception _ {:status 503 :headers {"content-type" "application/json"} :body "{\"status\":\"unready\"}"})))
 
                          :else
-                         (if-let [[_ id action] (re-matches #"/realms/([^/]+)/(login|session|logout)" (:uri request))]
-                           (realm-handler ds origin secure? request id action)
+                         (if-let [[_ id action] (re-matches #"/realms/([^/]+)/(login|session|logout|logout-all|password|recovery|recovery-consume)" (:uri request))]
+                           (realm-handler ds origin secure? request correlation id action)
                            (if-let [[_ id target action] (re-matches #"/realms/([^/]+)/admin/users(?:/([^/]+)(?:/(suspend|reactivate))?)?" (:uri request))]
                              (admin-handler ds origin request correlation id target action)
                              (if-let [[_ id invitation] (re-matches #"/realms/([^/]+)/invitations/([^/]+)/accept" (:uri request))]
@@ -352,7 +435,7 @@
                                        "origin_match" (or (not= :post (:request-method request))
                                                           (same-origin? origin (header request "origin")))
                                        "csrf_match" (if (= :post (:request-method request))
-                                                      (let [[_ realm-id route] (re-matches #"/realms/([^/]+)/(login|logout|admin|invitations)(?:/.*)?" (:uri request))]
+                                                      (let [[_ realm-id route] (re-matches #"/realms/([^/]+)/(login|logout|logout-all|password|recovery|recovery-consume|admin|invitations)(?:/.*)?" (:uri request))]
                                                         (constant-equal? (cookie request (str "idp_csrf_" realm-id))
                                                                          (if (#{"admin" "invitations"} route)
                                                                            (header request "x-csrf-token")

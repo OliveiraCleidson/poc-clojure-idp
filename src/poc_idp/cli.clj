@@ -1,13 +1,16 @@
 (ns poc-idp.cli
   (:require [clojure.data.json :as json]
+            [clojure.string :as str]
             [poc-idp.access :as access]
             [poc-idp.applications :as applications]
             [poc-idp.auth :as auth]
             [poc-idp.clients :as clients]
             [poc-idp.db :as db]
+            [poc-idp.delivery :as delivery]
             [poc-idp.migrations :as migrations]
             [poc-idp.realms :as realms]
-            [poc-idp.server :as server])
+            [poc-idp.server :as server]
+            [poc-idp.smtp :as smtp])
   (:import [java.time Instant]
            [java.util UUID]))
 
@@ -36,6 +39,9 @@
   clojure -M -m poc-idp.cli access get <realm-uuid> <app-uuid> <user-uuid>
   clojure -M -m poc-idp.cli access revoke <realm-uuid> <app-uuid> <user-uuid>
   clojure -M -m poc-idp.cli access invite <realm-uuid> <app-uuid> <user-uuid>
+  clojure -M -m poc-idp.cli delivery list <realm-uuid>
+  clojure -M -m poc-idp.cli delivery retry <realm-uuid> <delivery-uuid>
+  clojure -M -m poc-idp.cli mailer run
   clojure -M -m poc-idp.cli serve")
 
 (def ^:private account-writes #{"suspend" "reactivate" "grant-admin" "revoke-admin"})
@@ -125,14 +131,64 @@
                (when-not (and (#{"grant" "get" "revoke" "invite"} operation) (= 3 (count values)))
                  (throw (ex-info "Uso inválido" {:code :usage})))
                (run! realms/parse-id values))
+    "delivery" (let [[_ operation & values] args]
+                 (when-not (= ({"list" 1 "retry" 2} operation) (count values))
+                   (throw (ex-info "Uso inválido" {:code :usage})))
+                 (run! realms/parse-id values))
+    "mailer" (when-not (= ["mailer" "run"] (vec args))
+               (throw (ex-info "Uso inválido" {:code :usage})))
     (throw (ex-info "Uso inválido" {:code :usage}))))
+
+;; A recuperação é do mesmo comando, com login e chave próprios. Sem nenhuma destas variáveis, não se aplica; sem a
+;; credencial ou sem a chave, não é reservada e os convites seguem. Chave presente e inválida recusa o comando.
+(defn- recovery-settings []
+  (let [value #(let [v (System/getenv %)] (when-not (str/blank? v) v))
+        url (db/configured-url :recovery)
+        user (value "IDP_RECOVERY_DATABASE_USER")
+        password (value "IDP_RECOVERY_DATABASE_PASSWORD")
+        encoded (value "IDP_RECOVERY_CODE_KEY")]
+    (cond
+      (not (or (value "IDP_RECOVERY_DATABASE_URL") user password encoded)) {}
+      (and user password encoded (not (str/blank? url))) {:recovery-key (delivery/recovery-key encoded)}
+      :else {:recovery-incomplete true})))
+
+;; Configuração do emissor, inteira validada antes de abrir o banco e de reservar qualquer entrega.
+(defn- mailer-settings []
+  (let [origin (System/getenv "IDP_PUBLIC_ORIGIN")
+        port (System/getenv "IDP_SMTP_PORT")
+        read-timeout (System/getenv "IDP_SMTP_READ_TIMEOUT_MS")
+        smtp-settings (cond-> {:port (some-> port parse-long) :from (System/getenv "IDP_SMTP_FROM")}
+                        read-timeout (assoc :read-timeout-ms (parse-long read-timeout)))]
+    (when-not (server/valid-origin? origin)
+      (throw (ex-info "IDP_PUBLIC_ORIGIN inválida" {:code :configuration})))
+    (let [settings (merge (try
+                            {:origin origin :smtp (smtp/config smtp-settings)}
+                            (catch clojure.lang.ExceptionInfo _
+                              (throw (ex-info "Configuração SMTP inválida" {:code :configuration}))))
+                          (recovery-settings))]
+      ;; As duas antes de qualquer conexão: uma recusa não reserva nenhuma das filas.
+      (db/require-credential-free-url! (db/configured-url :mailer))
+      (when (:recovery-key settings)
+        (db/require-credential-free-url! (db/configured-url :recovery)))
+      settings)))
+
+;; Os convites vão primeiro e o pool da recuperação só abre depois: falha dela não os retém.
+(defn- run-mailer! [ds {:keys [recovery-key recovery-incomplete] :as settings}]
+  (let [invitations (delivery/deliver-pending! ds settings)]
+    (cond
+      recovery-incomplete (assoc invitations :recovery {:status "incomplete_configuration"})
+      recovery-key (let [recovery-ds (db/datasource :recovery)]
+                     (try (assoc invitations :recovery (delivery/deliver-recoveries! recovery-ds settings))
+                          (finally (db/close! recovery-ds))))
+      :else invitations)))
 
 (defn execute [args]
   (validate-command! args)
-  (let [purpose (if (= "migrate" (first args)) :migration :admin)
+  (let [mailer (when (= "mailer" (first args)) (mailer-settings))
+        purpose (case (first args) "migrate" :migration "mailer" :mailer :admin)
         ds (db/datasource purpose)]
     (try
-      (when (#{"user" "app" "client" "access"} (first args)) (db/require-operator! ds))
+      (when (#{"user" "app" "client" "access" "delivery"} (first args)) (db/require-operator! ds))
       (case (first args)
         "migrate" (if (= 1 (count args)) (migrations/migrate! ds) (throw (ex-info "Uso inválido" {:code :usage})))
         "realm" (let [[_ operation & values] args]
@@ -172,6 +228,11 @@
                      "get" (access/get-access ds realm-id application-id user-id)
                      "revoke" (access/revoke! ds realm-id application-id user-id)
                      "invite" (access/invite! ds realm-id application-id user-id)))
+        "delivery" (let [[_ operation realm-id delivery-id] args]
+                     (case operation
+                       "list" (delivery/list-deliveries ds realm-id)
+                       "retry" (delivery/retry! ds realm-id delivery-id)))
+        "mailer" (run-mailer! ds mailer)
         (throw (ex-info "Uso inválido" {:code :usage})))
       (finally (db/close! ds)))))
 
@@ -195,6 +256,11 @@
       :database-unavailable {:code "database_unavailable" :message "O banco está indisponível." :exit 5}
       :invalid-password {:code "invalid_password" :message "As senhas não coincidem." :exit 3}
       :not-found {:code "not_found" :message "Realm não encontrado ou inativo." :exit 4}
+      :unsafe-database-logging {:code "unsafe_database_logging" :message "Desative o log de parâmetros para o login do emissor." :exit 5}
+      :delivery-not-found {:code "delivery_not_found" :message "Entrega não encontrada no realm." :exit 4}
+      :delivery-not-failed {:code "delivery_not_failed" :message "Só uma entrega com falha pode ser reprocessada." :exit 4}
+      :delivery-exhausted {:code "delivery_exhausted" :message "Sem tentativas restantes; emita um novo convite." :exit 4}
+      :delivery-obsolete {:code "delivery_obsolete" :message "O convite venceu, foi usado ou revogado." :exit 4}
       :usage {:code "usage_error" :message usage :exit 2}
       {:code "database_error" :message "Falha ao acessar o banco de dados." :exit 5})))
 
@@ -228,7 +294,7 @@
                (cond-> {"ok" true "data" data}
                  ;; Só a escrita publica no envelope a correlação gravada; consulta tem a própria.
                  (or (and (= "user" (first args)) (account-writes (second args)))
-                     (contains? #{["app" "create"] ["client" "create"] ["access" "grant"] ["access" "revoke"] ["access" "invite"]}
+                     (contains? #{["app" "create"] ["client" "create"] ["access" "grant"] ["access" "revoke"] ["access" "invite"] ["delivery" "retry"]}
                                 (vec (take 2 args))))
                  (assoc "correlation" (get data "correlation"))))))
     (catch Exception exception

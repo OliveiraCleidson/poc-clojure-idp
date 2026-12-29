@@ -259,11 +259,25 @@
         :offset offset}))))
 
 (defn- require-silent-parameters!
-  "Token e convite seguem como parâmetros até a função: recusa antes do envio se a conexão puder registrá-los."
+  "Token, convite e hash novo seguem como parâmetros até a função: recusa antes do envio se a conexão puder
+  registrá-los."
   [tx]
   (when-let [reason (db/parameter-exposure tx)]
     (throw (ex-info "Escrita delegada recusada: o log do banco pode registrar parâmetros"
                     {:code :unsafe-database-logging :reason reason}))))
+
+(defn logout-all! [ds realm-id token correlation]
+  (let [realm-id (realms-id realm-id)]
+    (require-session! token)
+    (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+      (require-silent-parameters! tx)
+      (let [row (jdbc/execute-one! tx
+                                   ["SELECT logout_status, logout_sessions_revoked FROM idp_api.logout_all(?::uuid, ?::text, ?::uuid)"
+                                    realm-id token correlation]
+                                   {:builder-fn rs/as-unqualified-lower-maps})]
+        (when-not (= "ok" (:logout_status row))
+          (throw (ex-info "Sessão inválida" {:code :session-invalid})))
+        {:sessions_revoked (:logout_sessions_revoked row)}))))
 
 (defn delegated-write!
   "Suspende ou reativa em nome do titular da sessão. A função revalida sessão, mandato e alvo."
@@ -299,6 +313,95 @@
        :granted true
        :changed (:accept_changed row)
        :correlation correlation})))
+
+;; --- troca da própria senha ---------------------------------------------------
+
+(defn- current-session
+  "Conta da sessão vigente, só por leitura: não renova os prazos."
+  [ds realm-id token]
+  (jdbc/execute-one! ds
+                     ["SELECT u.id, u.email FROM realm_sessions s JOIN realm_users u ON u.realm_id = s.realm_id AND u.id = s.user_id JOIN realms r ON r.id = s.realm_id WHERE s.realm_id = ? AND s.token_hash = ? AND u.active = TRUE AND r.active = TRUE AND s.idle_expires_at > statement_timestamp() AND s.absolute_expires_at > statement_timestamp()"
+                      realm-id (digest token)]
+                     {:builder-fn rs/as-unqualified-lower-maps}))
+
+(defn change-password!
+  "Troca a senha do titular da sessão e revoga todas as sessões da conta no realm, inclusive a usada.
+  A senha atual passa por authenticate!, com o e-mail da sessão: mesma janela de tentativas do login, reservada
+  antes do Argon2id. Verificação e hash novo ocorrem fora da trava; a função do banco revalida conta, geração,
+  realm e sessão depois dela. Zera as duas senhas recebidas."
+  [ds realm-id token ^chars current-password ^chars new-password correlation]
+  (try
+    (let [realm-id (realms-id realm-id)]
+      (when (or (zero? (alength current-password)) (zero? (alength new-password)))
+        (throw (ex-info "Senha vazia" {:code :invalid-password})))
+      (require-session! token)
+      (let [{:keys [id email]} (current-session ds realm-id token)
+            _ (when-not id
+                (throw (ex-info "Sessão inválida" {:code :session-invalid})))
+            account (authenticate! ds realm-id email current-password)]
+        (when-not (= id (:id account))
+          (throw (ex-info "Senha atual recusada" {:code :current-password-refused})))
+        (let [new-hash (hash-password new-password)]
+          (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+            (require-silent-parameters! tx)
+            (let [row (jdbc/execute-one! tx
+                                         ["SELECT change_status, change_sessions_revoked FROM idp_api.change_password(?::uuid, ?::text, ?::uuid, ?::bigint, ?::text, ?::uuid)"
+                                          realm-id token id (:auth_epoch account) new-hash correlation]
+                                         {:builder-fn rs/as-unqualified-lower-maps})
+                  status (:change_status row)]
+              (when-not (= "ok" status)
+                (throw (ex-info "Troca de senha recusada" {:code (keyword (str/replace status "_" "-"))})))
+              {:sessions_revoked (:change_sessions_revoked row)})))))
+    (finally
+      (java.util.Arrays/fill current-password \u0000)
+      (java.util.Arrays/fill new-password \u0000))))
+
+;; --- recuperação de senha -----------------------------------------------------
+
+(def ^:private recovery-code-pattern #"v1\.[0-9a-f]{32}\.[A-Za-z0-9_-]{43}")
+
+(defn request-recovery!
+  "Registra o pedido anônimo. A função do banco decide em silêncio: nada no retorno depende da conta."
+  [ds realm-id email]
+  (let [realm-id (realms-id realm-id)
+        email (normalize-email email)]
+    (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+      (require-silent-parameters! tx)
+      (jdbc/execute-one! tx ["SELECT idp_api.request_password_recovery(?::uuid, ?::text)" realm-id email]))
+    nil))
+
+(defn- check-recovery!
+  "Conta a verificação na emissão e diz se o código serve. Transação própria: a contagem não volta atrás."
+  [ds realm-id code]
+  (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+    (require-silent-parameters! tx)
+    (:valid (jdbc/execute-one! tx
+                               ["SELECT idp_api.check_password_recovery(?::uuid, ?::text) AS valid" realm-id code]
+                               {:builder-fn rs/as-unqualified-lower-maps}))))
+
+(defn recover-password!
+  "Define a senha nova a partir do código, sem criar sessão. O banco verifica o código antes do Argon2id e revalida
+  tudo no consumo, depois da trava. A conta sai da emissão. Zera a senha recebida."
+  [ds realm-id code ^chars new-password correlation]
+  (try
+    (let [realm-id (realms-id realm-id)
+          refused #(ex-info "Código recusado" {:code :recovery-refused})]
+      (when (zero? (alength new-password))
+        (throw (ex-info "Senha vazia" {:code :invalid-password})))
+      (when-not (and (re-matches recovery-code-pattern code) (check-recovery! ds realm-id code))
+        (throw (refused)))
+      (let [new-hash (hash-password new-password)]
+        (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+          (require-silent-parameters! tx)
+          (let [row (jdbc/execute-one! tx
+                                       ["SELECT consume_status, consume_sessions_revoked FROM idp_api.consume_password_recovery(?::uuid, ?::text, ?::text, ?::uuid)"
+                                        realm-id code new-hash correlation]
+                                       {:builder-fn rs/as-unqualified-lower-maps})]
+            (when-not (= "ok" (:consume_status row))
+              (throw (refused)))
+            {:sessions_revoked (:consume_sessions_revoked row)}))))
+    (finally
+      (java.util.Arrays/fill new-password \u0000))))
 
 ;; --- auditoria ----------------------------------------------------------------
 

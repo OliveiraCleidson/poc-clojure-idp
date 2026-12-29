@@ -6,6 +6,7 @@
             [poc-idp.cli :as cli]
             [poc-idp.clients :as clients]
             [poc-idp.db :as db]
+            [poc-idp.delivery :as delivery]
             [poc-idp.realms :as realms]
             [poc-idp.redirect-uris :as redirect-uris]
             [poc-idp.server :as server]
@@ -38,6 +39,33 @@
   (is (= :invalid-uuid
          (try (realms/parse-id "not-a-uuid") nil
               (catch clojure.lang.ExceptionInfo exception (:code (ex-data exception)))))))
+
+(deftest recovery-code-follows-the-emission-contract
+  ;; Valor conhecido calculado fora do Clojure, com a chave sintética de bytes 0 a 31.
+  (let [mac-key (delivery/recovery-key "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+        realm #uuid "00000000-0000-4000-8000-00000000000a"
+        recovery #uuid "00000000-0000-4000-8000-000000000001"
+        code (delivery/recovery-code mac-key realm recovery)]
+    (is (= "v1.00000000000040008000000000000001.RCHF9c1eFufTFJkQoIRpYkHcvjyQCfT7Ycr7TT3EkBg" code))
+    (is (not= code (delivery/recovery-code mac-key recovery recovery)) "o realm entra no MAC")
+    (is (not= code (delivery/recovery-code (byte-array 32) realm recovery)) "a chave entra no MAC"))
+  (testing "chave ausente, curta ou fora do base64 é recusada sem levar o valor"
+    (doseq [invalid [nil "" "c3ludGV0aWNh" "não é base64"]]
+      (let [failure (try (delivery/recovery-key invalid) nil
+                         (catch clojure.lang.ExceptionInfo exception exception))]
+        (is (= [:configuration "IDP_RECOVERY_CODE_KEY inválida" nil]
+               [(:code (ex-data failure)) (ex-message failure) (ex-cause failure)]))))))
+
+(deftest mailer-database-urls-cannot-carry-credentials
+  (is (nil? (db/require-credential-free-url! "jdbc:postgresql://localhost:5432/idp?sslmode=verify-full")))
+  (doseq [url ["jdbc:postgresql://localhost/idp?user=alguem" "jdbc:postgresql://localhost/idp?password="
+               "jdbc:postgresql://localhost/idp?sslmode=require&password=sintetica"
+               "jdbc:postgresql://alguem:sintetica@localhost/idp" "jdbc:postgresql://localhost/idp?password=%zz"
+               "isto não é uma URL" "" nil]]
+    (let [failure (try (db/require-credential-free-url! url) nil
+                       (catch clojure.lang.ExceptionInfo exception exception))]
+      (is (= [:configuration "URL do banco recusada" nil]
+             [(:code (ex-data failure)) (some-> failure ex-message) (some-> failure ex-cause)])))))
 
 (deftest public-origin-must-be-a-bare-http-origin
   (let [valid-origin (ns-resolve 'poc-idp.server 'valid-origin?)

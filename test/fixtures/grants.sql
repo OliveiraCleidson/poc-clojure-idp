@@ -32,6 +32,41 @@ BEGIN
     IF to_regprocedure('idp_api.accept_invite(uuid, uuid, text, uuid)') IS NOT NULL THEN
         GRANT EXECUTE ON FUNCTION idp_api.accept_invite(uuid, uuid, text, uuid) TO idp_runtime;
     END IF;
+    -- V011: a web troca a senha só pela função; não recebe UPDATE de conta nem acesso ao evento.
+    IF to_regprocedure('idp_api.change_password(uuid, text, uuid, bigint, text, uuid)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.change_password(uuid, text, uuid, bigint, text, uuid) TO idp_runtime;
+    END IF;
+
+    -- V012: a web encerra as sessões do titular somente pela função.
+    IF to_regprocedure('idp_api.logout_all(uuid, text, uuid)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.logout_all(uuid, text, uuid) TO idp_runtime;
+    END IF;
+
+    -- V013: o emissor reserva e conclui entregas somente pelas funções; não recebe nada em public.
+    IF to_regrole('idp_mailer') IS NOT NULL
+       AND to_regprocedure('idp_api.claim_invitation_delivery()') IS NOT NULL THEN
+        GRANT CONNECT ON DATABASE poc_idp_local_test TO idp_mailer;
+        GRANT USAGE ON SCHEMA idp_api TO idp_mailer;
+        GRANT EXECUTE ON FUNCTION idp_api.claim_invitation_delivery() TO idp_mailer;
+        GRANT EXECUTE ON FUNCTION idp_api.finish_invitation_delivery(uuid, uuid, text, text, integer) TO idp_mailer;
+    END IF;
+
+    -- V014: a web pede, verifica e consome a recuperação somente pelas funções.
+    IF to_regprocedure('idp_api.request_password_recovery(uuid, text)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.request_password_recovery(uuid, text) TO idp_runtime;
+        GRANT EXECUTE ON FUNCTION idp_api.check_password_recovery(uuid, text) TO idp_runtime;
+        GRANT EXECUTE ON FUNCTION idp_api.consume_password_recovery(uuid, text, text, uuid) TO idp_runtime;
+    END IF;
+    -- V014: o emissor da recuperação tem papel próprio e só reserva, prepara e conclui pelas funções.
+    IF to_regrole('idp_recovery_issuer') IS NOT NULL
+       AND to_regprocedure('idp_api.claim_password_recovery()') IS NOT NULL THEN
+        GRANT CONNECT ON DATABASE poc_idp_local_test TO idp_recovery_issuer;
+        GRANT USAGE ON SCHEMA idp_api TO idp_recovery_issuer;
+        GRANT EXECUTE ON FUNCTION idp_api.claim_password_recovery() TO idp_recovery_issuer;
+        GRANT EXECUTE ON FUNCTION idp_api.prepare_password_recovery(uuid, uuid, bytea) TO idp_recovery_issuer;
+        GRANT EXECUTE ON FUNCTION idp_api.finish_password_recovery(uuid, uuid, text, text, integer)
+            TO idp_recovery_issuer;
+    END IF;
 
     -- O provisionador insere exatamente nas quatro colunas. Excesso conta o que herda, o que vem de PUBLIC e o
     -- que pode assumir por vínculo. A matriz não revoga concessão feita a terceiros: recusa.
@@ -47,6 +82,91 @@ BEGIN
     IF v_wrong IS NOT NULL THEN
         RAISE EXCEPTION 'grants: INSERT de idp_admin em realm_users diverge nas colunas: %', v_wrong
             USING ERRCODE = '42501';
+    END IF;
+
+    -- O hash de senha muda só pela função. Nem PUBLIC nem serviço escrevem a coluna, por tabela, coluna, herança
+    -- ou papel assumível. A matriz não revoga concessão feita a terceiros: recusa.
+    SELECT string_agg(s.name, ', ' ORDER BY s.name) INTO v_wrong
+      FROM pg_attribute a
+     CROSS JOIN LATERAL (
+           SELECT 'PUBLIC'::text AS name WHERE has_column_privilege('public', a.attrelid, a.attnum, 'UPDATE')
+           UNION ALL
+           SELECT r.rolname::text FROM pg_roles r
+            WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+              AND EXISTS (SELECT 1 FROM pg_roles g
+                           WHERE g.rolname IN ('idp_runtime', 'idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
+                             AND pg_has_role(r.oid, g.oid, 'MEMBER'))
+              AND EXISTS (SELECT 1 FROM pg_roles held
+                           WHERE pg_has_role(r.oid, held.oid, 'MEMBER')
+                             AND has_column_privilege(held.oid, a.attrelid, a.attnum, 'UPDATE'))) s
+     WHERE a.attrelid = 'public.realm_users'::regclass AND a.attname = 'password_hash';
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: escrita direta do hash de senha: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V014: web e emissão da recuperação não se somam a outra autoridade, nem por SET sem herança.
+    SELECT string_agg(DISTINCT x.kind || ' ao alcance de ' || r.rolname, '; ') INTO v_wrong
+      FROM (VALUES ('operação da web',
+                    ARRAY['request_password_recovery', 'check_password_recovery', 'consume_password_recovery'],
+                    ARRAY['idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer']),
+                   ('operação de emissão',
+                    ARRAY['claim_password_recovery', 'prepare_password_recovery', 'finish_password_recovery'],
+                    ARRAY['idp_operator', 'idp_admin', 'idp_mailer', 'idp_runtime']))
+           AS x(kind, functions, others)
+      JOIN pg_proc p ON p.pronamespace = to_regnamespace('idp_api') AND p.proname = ANY (x.functions)
+      JOIN pg_roles held ON has_function_privilege(held.oid, p.oid, 'EXECUTE')
+      JOIN pg_roles r ON pg_has_role(r.oid, held.oid, 'MEMBER')
+     WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+       AND EXISTS (SELECT 1 FROM pg_roles g WHERE g.rolname = ANY (x.others) AND pg_has_role(r.oid, g.oid, 'MEMBER'));
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: recuperação de senha: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V013: a fila de entrega não é acessada pela web, pelo provisionador, pelo emissor ou por PUBLIC; o operador lê
+    -- só o diagnóstico, sem repasse. Concessão a terceiros não é revogada: a matriz recusa.
+    SELECT string_agg(DISTINCT s.label, ', ') INTO v_wrong
+      FROM (SELECT 'PUBLIC'::text AS label, 'public'::name AS held, false AS diagnosis
+            UNION ALL
+            SELECT r.rolname::text, h.rolname,
+                   pg_has_role(r.oid, 'idp_operator', 'MEMBER') AND NOT pg_has_role(r.oid, 'idp_runtime', 'MEMBER')
+                   AND NOT COALESCE(pg_has_role(r.oid, to_regrole('idp_mailer'), 'MEMBER'), false)
+                   AND NOT COALESCE(pg_has_role(r.oid, to_regrole('idp_recovery_issuer'), 'MEMBER'), false)
+              FROM pg_roles r JOIN pg_roles h ON pg_has_role(r.oid, h.oid, 'MEMBER')
+             WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+               AND EXISTS (SELECT 1 FROM pg_roles g
+                            WHERE g.rolname IN ('idp_runtime', 'idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
+                              AND pg_has_role(r.oid, g.oid, 'MEMBER'))) s
+     WHERE EXISTS (SELECT 1 FROM pg_attribute a
+                    CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p
+                    WHERE a.attrelid = to_regclass('public.invitation_deliveries')
+                      AND a.attnum > 0 AND NOT a.attisdropped
+                      AND has_column_privilege(s.held, a.attrelid, a.attnum, p)
+                      AND (has_column_privilege(s.held, a.attrelid, a.attnum, p || ' WITH GRANT OPTION')
+                           OR NOT (p = 'SELECT' AND s.diagnosis
+                                   AND a.attname IN ('delivery_id', 'realm_id', 'application_id', 'user_id', 'status',
+                                                     'attempts', 'max_attempts', 'next_attempt_at', 'last_attempt_at',
+                                                     'last_outcome', 'last_stage', 'last_code', 'reprocessed_at',
+                                                     'reprocessed_by', 'reprocess_correlation', 'created_at'))))
+        OR has_table_privilege(s.held, to_regclass('public.invitation_deliveries'), 'DELETE, TRUNCATE, TRIGGER');
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: fila de entrega: acesso indevido de %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V014: nenhum serviço nem PUBLIC acessa a tabela de recuperação, por coluna, tabela, herança ou SET ROLE.
+    SELECT string_agg(DISTINCT s.label, ', ') INTO v_wrong
+      FROM (SELECT 'PUBLIC'::text AS label, 'public'::name AS held
+            UNION ALL
+            SELECT r.rolname::text, h.rolname
+              FROM pg_roles r JOIN pg_roles h ON pg_has_role(r.oid, h.oid, 'MEMBER')
+             WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+               AND EXISTS (SELECT 1 FROM pg_roles g
+                            WHERE g.rolname IN ('idp_runtime', 'idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
+                              AND pg_has_role(r.oid, g.oid, 'MEMBER'))) s
+     WHERE has_any_column_privilege(s.held, to_regclass('public.password_recoveries'),
+                                    'SELECT, INSERT, UPDATE, REFERENCES')
+        OR has_table_privilege(s.held, to_regclass('public.password_recoveries'), 'DELETE, TRUNCATE, TRIGGER');
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: recuperação de senha: acesso indevido de %', v_wrong USING ERRCODE = '42501';
     END IF;
 END
 $grants$;

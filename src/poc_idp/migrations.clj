@@ -12,11 +12,23 @@
                  "migrations/V007__applications.sql"
                  "migrations/V008__application_clients.sql"
                  "migrations/V009__application_access.sql"
-                 "migrations/V010__application_invitations.sql"])
+                 "migrations/V010__application_invitations.sql"
+                 "migrations/V011__password_change.sql"
+                 "migrations/V012__logout_all.sql"
+                 "migrations/V013__invitation_delivery.sql"
+                 "migrations/V014__password_recovery.sql"])
+
+;; A fronteira da V006, sem cópia: repetida depois de todas as migrações, confere os objetos recém-criados
+;; antes do commit.
+(defn- boundary-check []
+  (re-find #"(?s)-- >>> fronteira idp_api.*?-- <<< fronteira idp_api"
+           (slurp (io/resource "migrations/V006__realm_administrators.sql"))))
 
 (defn migrate! [ds]
   (jdbc/with-transaction [tx ds]
     (jdbc/execute-one! tx ["SELECT pg_advisory_xact_lock(hashtextextended(?, 0))" "poc-idp:migrations"])
     (doseq [migration migrations]
-      (jdbc/execute! tx [(slurp (io/resource migration))])))
+      (jdbc/execute! tx [(slurp (io/resource migration))]))
+    (jdbc/execute-one! tx ["SELECT set_config('poc_idp.boundary_stage', 'final', true)"])
+    (jdbc/execute! tx [(boundary-check)]))
   {:migrations (mapv #(last (str/split % #"/")) migrations) :applied true})

@@ -219,15 +219,49 @@
            (violation :entrada-e2e
                       (str label ": " (subs filename (count root)) " referencia \"" literal "\""))))))))
 
+(defn- project-analysis [root only-src?]
+  (let [files (cond->> (clj-files root)
+                only-src? (filter #(str/starts-with? % (str root "src/"))))]
+    (when-not (some #(str/starts-with? % (str root "src/")) files)
+      (throw (ex-info (str "nenhum fonte em " root "src") {})))
+    (analyze files)))
+
+(defn- group-sizes
+  "Componentes sem direção entre funções locais, incluindo as isoladas."
+  [analysis n names]
+  (let [graph (reduce (fn [g {:keys [from to from-var name]}]
+                        (if (and (= n from to) (names from-var) (names name))
+                          (-> g (update from-var conj name) (update name conj from-var))
+                          g))
+                      (zipmap names (repeat #{})) (:var-usages analysis))]
+    (loop [pending names sizes []]
+      (if-let [start (first pending)]
+        (let [members (keys (reachable graph start))]
+          (recur (reduce disj pending members) (conj sizes (count members))))
+        sizes))))
+
+(defn- metrics [root]
+  (let [analysis (project-analysis (str (.getCanonicalPath (io/file root)) "/") true)
+        edges (ns-edges analysis)
+        consumers (frequencies (mapcat val edges))
+        functions (group-by :ns (filter #('#{clojure.core/defn clojure.core/defn-} (:defined-by %))
+                                        (:var-definitions analysis)))]
+    (for [n (sort (keys edges))
+          :let [defs (functions n)
+                sizes (group-sizes analysis n (set (map :name defs)))]]
+      [n (count defs) (count (remove :private defs)) (get consumers n 0) (count (edges n))
+       (count sizes) (reduce max 0 sizes)])))
+
+(defn- print-metrics [root]
+  (println "namespace\tfuncoes\tpublicas\tconsumidores\tdependencias\tgrupos\tmaior_grupo")
+  (doseq [row (metrics root)] (println (str/join "\t" row)))
+  0)
+
 (defn check
   "Devolve as violações do projeto em root."
   [root {:keys [pure-rules only-src? symbol-rules]}]
   (let [root (str (.getCanonicalPath (io/file root)) "/")
-        files (cond->> (clj-files root)
-                only-src? (filter #(str/starts-with? % (str root "src/"))))
-        _ (when-not (some #(str/starts-with? % (str root "src/")) files)
-            (throw (ex-info (str "nenhum fonte em " root "src") {})))
-        analysis (analyze files)
+        analysis (project-analysis root only-src?)
         rules (cond->> pure-rules
                 only-src? (remove #(= "poc-idp.test-support" (namespace %))))]
     (vec
@@ -273,6 +307,7 @@
 (def fixtures
   "nome -> [arquivos substituídos, regras violadas esperadas]"
   {"valido" [{} #{}]
+   "metricas" [{"src/app/store.clj" "(ns app.store (:require [app.rules :as rules]))\n(defn- clean [x] (rules/valid? x))\n(defn save! [x] (clean x))\n(defn extra [] :ok)"} #{}]
    "jdbc-http" [{"src/poc_idp/server.clj" "(ns poc-idp.server (:require [next.jdbc :as store]))\n(defn- lookup [ds q] (store/execute-one! ds q))"}
                 #{:entrada-jdbc}]
    "jdbc-cli" [{"src/poc_idp/cli.clj" "(ns poc-idp.cli (:import [java.sql DriverManager]))\n(defn execute [url] (DriverManager/getConnection url))"}
@@ -362,25 +397,29 @@
         (let [f (io/file dir path)]
           (io/make-parents f)
           (spit f content)))
-      (check dir {:pure-rules '[app.rules/valid?]
-                  :symbol-rules
-                  (case name
-                    "simbolo-proibido-indireto" [{:root 'app.web/handler :require #{}
-                                                  :forbid '#{app.install/start!}}]
-                    "simbolo-permitido" [{:root 'app.web/handler :require '#{app.auth/login!} :forbid #{}}]
-                    "http-five-paths-positive" [(first project-symbol-rules)]
-                    "http-operator-write-direct" [(first project-symbol-rules)]
-                    "http-operator-write-indirect" [(first project-symbol-rules)]
-                    "http-set-user-active-direct" [(first project-symbol-rules)]
-                    "http-set-user-active-indirect" [(first project-symbol-rules)]
-                    "http-realm-set-active-direct" [(first project-symbol-rules)]
-                    "http-realm-set-active-indirect" [(first project-symbol-rules)]
-                    "cli-e-serve-permitidos" [{:root 'app.cli/execute
-                                               :require '#{app.auth/operator-write! app.auth/set-user-active! app.realms/set-active!}
-                                               :forbid #{}}
-                                              {:root 'app.cli/main :require '#{app.auth/delegated-write!}
-                                               :forbid #{}}]
-                    [])})
+      (if (= name "metricas")
+        (let [rows (filter #('#{app.rules app.store} (first %)) (metrics dir))]
+          (when-not (= '([app.rules 1 1 1 0 1 1] [app.store 3 2 0 1 2 2]) rows)
+            [(violation :metricas (pr-str rows))]))
+        (check dir {:pure-rules '[app.rules/valid?]
+                    :symbol-rules
+                    (case name
+                      "simbolo-proibido-indireto" [{:root 'app.web/handler :require #{}
+                                                    :forbid '#{app.install/start!}}]
+                      "simbolo-permitido" [{:root 'app.web/handler :require '#{app.auth/login!} :forbid #{}}]
+                      "http-five-paths-positive" [(first project-symbol-rules)]
+                      "http-operator-write-direct" [(first project-symbol-rules)]
+                      "http-operator-write-indirect" [(first project-symbol-rules)]
+                      "http-set-user-active-direct" [(first project-symbol-rules)]
+                      "http-set-user-active-indirect" [(first project-symbol-rules)]
+                      "http-realm-set-active-direct" [(first project-symbol-rules)]
+                      "http-realm-set-active-indirect" [(first project-symbol-rules)]
+                      "cli-e-serve-permitidos" [{:root 'app.cli/execute
+                                                 :require '#{app.auth/operator-write! app.auth/set-user-active! app.realms/set-active!}
+                                                 :forbid #{}}
+                                                {:root 'app.cli/main :require '#{app.auth/delegated-write!}
+                                                 :forbid #{}}]
+                      [])}))
       (finally
         (doseq [f (reverse (file-seq dir))]
           (io/delete-file f))))))
@@ -411,12 +450,13 @@
      (cond
        extra 2
        (nil? command) (report (check "." {:pure-rules project-pure-rules}))
+       (and (= "--metrics" command) (nil? argument)) (print-metrics ".")
        (= "--self-test" command) (self-test)
        (and (= "--fixture" command) (fixtures argument)) (report (check-fixture argument))
        (and (= "--only-src" command) argument)
        (do (println "Somente src: entradas de regressão e deps.edn NÃO avaliados.")
            (report (check argument {:pure-rules project-pure-rules :only-src? true})))
-       :else (do (println "uso: aptidao.sh [--self-test | --fixture <nome> | --only-src <raiz>]") 2))
+       :else (do (println "uso: aptidao.sh [--metrics | --self-test | --fixture <nome> | --only-src <raiz>]") 2))
      (catch Exception e
        (println "ERRO de análise:" (ex-message e))
        2))))

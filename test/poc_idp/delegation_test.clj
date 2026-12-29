@@ -554,9 +554,28 @@
       (testing "o dono da função tem só o necessário, sem posse de tabela nem repasse"
         (is (= (reduce into #{"realm_sessions:DELETE" "realm_administrators:INSERT" "realm_administrators:DELETE"
                               "user_admin_events:INSERT"}
-                       [(columns "realms" "SELECT" ["id" "active"])
-                        (columns "realm_users" "SELECT" ["id" "realm_id" "active" "auth_epoch" "suspension_protection"])
-                        (columns "realm_users" "UPDATE" ["active" "auth_epoch" "suspension_protection"])
+                       [(columns "realms" "SELECT" ["id" "active" "display_name" "session_epoch"])
+                        (columns "password_recoveries" "SELECT"
+                                 ["recovery_id" "realm_id" "address_key" "user_id" "auth_epoch" "session_epoch"
+                                  "created_at" "expires_at" "digest" "verifications" "verified_at" "consumed_at" "status"
+                                  "attempts" "next_attempt_at" "attempt_id" "lease_expires_at"])
+                        (columns "password_recoveries" "INSERT"
+                                 ["realm_id" "address_key" "user_id" "auth_epoch" "session_epoch" "created_at"
+                                  "expires_at" "status"])
+                        (columns "password_recoveries" "UPDATE"
+                                 ["expires_at" "digest" "verifications" "verified_at" "consumed_at" "status" "attempts"
+                                  "next_attempt_at" "attempt_id" "lease_expires_at" "last_outcome" "last_stage"
+                                  "last_code"])
+                        (columns "realm_users" "SELECT" ["id" "realm_id" "active" "auth_epoch" "suspension_protection" "email"])
+                        (columns "applications" "SELECT" ["id" "realm_id" "name"])
+                        (columns "invitation_deliveries" "SELECT"
+                                 ["delivery_id" "invitation_id" "realm_id" "application_id" "user_id" "status" "attempts"
+                                  "max_attempts" "next_attempt_at" "attempt_id" "lease_expires_at" "last_attempt_at"])
+                        (columns "invitation_deliveries" "UPDATE"
+                                 ["status" "attempts" "next_attempt_at" "attempt_id" "lease_expires_at" "last_attempt_at"
+                                  "last_outcome" "last_stage" "last_code" "reprocessed_at" "reprocessed_by"
+                                  "reprocess_correlation"])
+                        (columns "realm_users" "UPDATE" ["active" "auth_epoch" "suspension_protection" "password_hash"])
                         (columns "realm_sessions" "SELECT" ["token_hash" "realm_id" "user_id" "idle_expires_at" "absolute_expires_at"])
                         (columns "realm_administrators" "SELECT" ["realm_id" "user_id"])
                         (columns "application_invitations" "SELECT"
@@ -584,21 +603,41 @@
                         (columns "application_access_events" "INSERT"
                                  ["realm_id" "application_id" "user_id" "action" "changed" "correlation"])
                         (columns "application_invitations" "INSERT"
-                                 ["realm_id" "application_id" "user_id" "access_mark" "correlation"])])
+                                 ["realm_id" "application_id" "user_id" "access_mark" "correlation"])
+                        (columns "invitation_deliveries" "SELECT"
+                                 ["delivery_id" "realm_id" "application_id" "user_id" "status" "attempts" "max_attempts"
+                                  "next_attempt_at" "last_attempt_at" "last_outcome" "last_stage" "last_code"
+                                  "reprocessed_at" "reprocessed_by" "reprocess_correlation" "created_at"])])
                (set (map :grant_name (granted "idp_operator"))))))
       (testing "nenhum papel de aplicação tem repasse ou chega ao dono"
-        (doseq [role ["idp_api_owner" "idp_operator" "idp_runtime"]]
+        (doseq [role ["idp_api_owner" "idp_operator" "idp_runtime" "idp_mailer" "idp_recovery_issuer"]]
           (is (not-any? :is_grantable (granted role)) role))
+        (is (= #{} (set (map :grant_name (granted "idp_mailer")))) "o emissor não recebe tabela nem coluna")
+        (is (= #{} (set (map :grant_name (granted "idp_recovery_issuer")))) "nem o da recuperação")
         (doseq [role ["idp_runtime" "idp_admin" "idp_cli_operator"]]
           (is (= [{:owner false}] (query root "SELECT pg_has_role(?, 'idp_api_owner', 'MEMBER') AS owner" role)) role))
         (is (= [{:operator false}] (query root "SELECT pg_has_role('idp_runtime', 'idp_operator', 'MEMBER') AS operator"))))
-      (testing "só as duas funções privilegiadas, sem PUBLIC e com search_path fixo"
+      (testing "só as treze funções privilegiadas, sem PUBLIC e com search_path fixo"
         (is (= (mapv (fn [name] {:proname name :owner "idp_api_owner" :prosecdef true :provolatile "v"
                                  :config "search_path=pg_catalog, pg_temp"})
-                     ["accept_invite" "account_write"])
+                     ["accept_invite" "account_write" "change_password" "check_password_recovery"
+                      "claim_invitation_delivery" "claim_password_recovery" "consume_password_recovery"
+                      "finish_invitation_delivery" "finish_password_recovery" "logout_all"
+                      "prepare_password_recovery" "request_password_recovery" "retry_invitation_delivery"])
                (query root "SELECT proname::text, proowner::regrole::text AS owner, prosecdef, provolatile::text, array_to_string(proconfig, ';') AS config FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace ORDER BY 1")))
         (is (= {"account_write" #{"idp_api_owner" "idp_operator" "idp_runtime"}
-                "accept_invite" #{"idp_api_owner" "idp_runtime"}}
+                "accept_invite" #{"idp_api_owner" "idp_runtime"}
+                "change_password" #{"idp_api_owner" "idp_runtime"}
+                "logout_all" #{"idp_api_owner" "idp_runtime"}
+                "claim_invitation_delivery" #{"idp_api_owner" "idp_mailer"}
+                "finish_invitation_delivery" #{"idp_api_owner" "idp_mailer"}
+                "retry_invitation_delivery" #{"idp_api_owner" "idp_operator"}
+                "request_password_recovery" #{"idp_api_owner" "idp_runtime"}
+                "check_password_recovery" #{"idp_api_owner" "idp_runtime"}
+                "consume_password_recovery" #{"idp_api_owner" "idp_runtime"}
+                "claim_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}
+                "prepare_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}
+                "finish_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}}
                (update-vals (group-by :proname (query root "SELECT p.proname::text, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.pronamespace = 'idp_api'::regnamespace"))
                             #(set (map :grantee %))))))
       (testing "escrita direta e SET ROLE negados"

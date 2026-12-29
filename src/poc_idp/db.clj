@@ -4,6 +4,8 @@
             [next.jdbc.result-set :as rs])
   (:import [com.zaxxer.hikari HikariConfig HikariDataSource]
            [java.sql Connection SQLException]
+           [java.util Properties]
+           [org.postgresql Driver]
            [org.postgresql PGConnection]
            [org.postgresql.jdbc PreferQueryMode]
            [org.postgresql.util PSQLException]))
@@ -105,13 +107,38 @@
       (throw (ex-info "Operador não autorizado" {:code :operator-required})))
     true))
 
+(defn- variables-prefix [purpose]
+  (case purpose
+    :migration "IDP_MIGRATION_DATABASE"
+    :admin "IDP_ADMIN_DATABASE"
+    :mailer "IDP_MAILER_DATABASE"
+    :recovery "IDP_RECOVERY_DATABASE"
+    "IDP_RUNTIME_DATABASE"))
+
+(defn configured-url
+  "URL da finalidade, com o fallback comum."
+  [purpose]
+  (or (System/getenv (str (variables-prefix purpose) "_URL")) (System/getenv "IDP_DATABASE_URL")))
+
+(defn require-credential-free-url!
+  "No pgJDBC a URL prevalece sobre o usuário e a senha dados à parte. Recusa a que traga um deles, por parâmetro,
+  serviço ou userinfo, e a que o driver não interprete. A falha não leva URL, valor nem causa."
+  [url]
+  (let [parsed (try (Driver/parseURL (str url) (Properties.))
+                    (catch Exception _ nil))]
+    (when (or (nil? parsed)
+              (.containsKey ^Properties parsed "user")
+              (.containsKey ^Properties parsed "password")
+              (str/includes? (str (.getProperty ^Properties parsed "PGHOST")) "@"))
+      (throw (ex-info "URL do banco recusada" {:code :configuration})))))
+
 (defn datasource
   ([] (datasource :runtime))
   ([purpose] (datasource purpose nil))
   ([purpose explicit-config]
-   (let [prefix (case purpose :migration "IDP_MIGRATION_DATABASE" :admin "IDP_ADMIN_DATABASE" "IDP_RUNTIME_DATABASE")
+   (let [prefix (variables-prefix purpose)
          url (if explicit-config (:url explicit-config)
-                 (or (System/getenv (str prefix "_URL")) (System/getenv "IDP_DATABASE_URL")))
+                 (configured-url purpose))
          user (if explicit-config (:user explicit-config)
                   (System/getenv (str prefix "_USER")))
          password (if explicit-config (:password explicit-config)
@@ -127,7 +154,7 @@
                     (.setConnectionTimeout 3000)
                     (.setPoolName "poc-idp"))]
        (.setConnectionInitSql config
-                              (if (= purpose :runtime)
+                              (if (#{:runtime :mailer :recovery} purpose)
                                 "SET lock_timeout = '2s'; SET statement_timeout = '5s'; SET search_path = public"
                                 "SET search_path = public"))
        (HikariDataSource. config)))))

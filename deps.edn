@@ -7,12 +7,17 @@
         net.java.dev.jna/jna {:mvn/version "5.16.0"}
         ring/ring-jetty-adapter {:mvn/version "1.12.2"}
         com.zaxxer/HikariCP {:mvn/version "5.1.0"}
-        org.slf4j/slf4j-nop {:mvn/version "2.0.9"}}
+        org.slf4j/slf4j-nop {:mvn/version "2.0.9"}
+        org.eclipse.angus/angus-mail {:mvn/version "2.0.5"}}
  :aliases {:test {:extra-paths ["test"]
                   :main-opts ["-m" "poc-idp.unit-runner"]}
            :test-integration {:extra-paths ["test"]
                               :extra-deps {org.testcontainers/testcontainers-postgresql {:mvn/version "2.0.5"}}
                               :main-opts ["-m" "poc-idp.test-runner"]}
+           :test-smtp-unit {:extra-paths ["test"]
+                            :main-opts ["-m" "poc-idp.smtp-runner" "poc-idp.smtp-test"]}
+           :test-smtp {:extra-paths ["test"]
+                       :main-opts ["-m" "poc-idp.smtp-runner" "poc-idp.smtp-collector-test"]}
            :lint {:extra-deps {clj-kondo/clj-kondo {:mvn/version "2025.10.23"}}
                   :main-opts ["-m" "clj-kondo.main"]}
            :fmt {:extra-deps {dev.weavejester/cljfmt {:mvn/version "0.13.1"}}

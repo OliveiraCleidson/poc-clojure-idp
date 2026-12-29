@@ -229,6 +229,14 @@
                       (is (= before (account-row root ana)))
                       (is (false? (logged? refused token)))
                       (is (false? (str/includes? refused "idp_api.account_write(")) "a função não foi chamada")
+                      (let [logout-refused (log-segment logged-root
+                                                        #(reset! observed
+                                                                 (refusal-reason
+                                                                  (fn [] (auth/logout-all! runtime-ds (:realm people) token
+                                                                                           (UUID/randomUUID))))))]
+                        (is (= reason @observed) "logout-all também exige parâmetros silenciosos")
+                        (is (false? (logged? logout-refused token)))
+                        (is (false? (str/includes? logout-refused "idp_api.logout_all(")) "a função não foi chamada"))
                       (is (true? (logged? control marker)) "o coletor enxerga o vazamento desta configuração")))
                   (finally (apply sql! logged-root restore)))))
             (testing "resposta e log da aplicação na recusa"
@@ -301,6 +309,90 @@
                     (is (str/includes? segment "fixture_no_audit"))
                     (secret-free invitation app-log segment))
                   (sql! logged-root "ALTER TABLE application_access_events DROP CONSTRAINT fixture_no_audit"))))))))))
+
+(deftest database-log-shows-password-change-without-password-hash-or-token
+  (let [database "poc_idp_password_log_test"]
+    (with-database database
+      (fn [root]
+        (install! root database "idp_runtime")
+        (sql! root (str "ALTER DATABASE " database " SET log_statement = 'all'"))
+        (let [runtime (credentials "RUNTIME" (url-of database))
+              {:keys [realm ana]} (people! database runtime)]
+          (with-open [runtime-ds (pool :runtime runtime)
+                      simple-ds (pool :runtime (assoc runtime :url (url-of database "preferQueryMode=simple")))
+                      logged-root (d/superuser (url-of database))]
+            (let [token (d/login runtime-ds ana)
+                  current (:password ana)
+                  new-password (str "Synthetic-new-" (UUID/randomUUID) "!")
+                  produced (atom nil)
+                  hash-password auth/hash-password
+                  stored #(:password_hash (first (d/query root "SELECT password_hash FROM realm_users WHERE id = ?" (:id ana))))
+                  observed (fn [ds]
+                             (let [app (server/handler ds d/origin false)
+                                   response (atom nil)
+                                   app-log (atom nil)
+                                   body (str "csrf=synthetic-csrf&current_password=" current "&new_password=" new-password)
+                                   segment (with-redefs [auth/hash-password (fn [password]
+                                                                              (reset! produced (hash-password password)))]
+                                             (log-segment
+                                              logged-root
+                                              #(reset! app-log
+                                                       (with-out-str
+                                                         (reset! response
+                                                                 (app {:request-method :post
+                                                                       :uri (str "/realms/" realm "/password")
+                                                                       :headers {"origin" d/origin
+                                                                                 "content-type" "application/x-www-form-urlencoded"
+                                                                                 "cookie" (str "idp_csrf_" realm "=synthetic-csrf; idp_session_" realm "=" token)}
+                                                                       :body (java.io.ByteArrayInputStream. (.getBytes body "UTF-8"))}))))))]
+                               {:status (:status @response) :app-log @app-log :segment segment}))
+                  ;; O salt sozinho: o PostgreSQL trunca cada valor do DETAIL, e o hash inteiro não apareceria.
+                  salt #(nth (str/split % #"\$") 4)
+                  secret-free (fn [{:keys [app-log segment]}]
+                                (doseq [[label secret] (cond-> [["token" token] ["senha atual" current] ["senha nova" new-password]]
+                                                         @produced (conj ["salt novo" (salt @produced)])
+                                                         true (conj ["salt atual" (salt (stored))]))]
+                                  (is (false? (logged? segment secret)) label)
+                                  (is (false? (str/includes? app-log secret)) label)))
+                  before (stored)]
+              (testing "modo que registra parâmetros é recusado antes do envio"
+                (let [result (observed simple-ds)]
+                  (is (= 503 (:status result)))
+                  (is (true? (str/includes? (:app-log result) "simple-query-mode")))
+                  (is (false? (str/includes? (:segment result) "idp_api.change_password(")) "a função não foi chamada")
+                  (is (true? (= before (stored))))
+                  (secret-free result)))
+              (testing "violação no UPDATE: erro registrado sem a linha recusada"
+                (sql! logged-root "ALTER TABLE realm_users ADD CONSTRAINT fixture_no_hash CHECK (false) NOT VALID")
+                (try
+                  (let [result (observed runtime-ds)
+                        segment (:segment result)]
+                    (is (= 503 (:status result)))
+                    (is (true? (str/includes? segment "idp_api.change_password($1")) "protocolo estendido observado")
+                    (is (true? (str/includes? segment "change_password: escrita recusada por fixture_no_hash")))
+                    (is (false? (str/includes? segment "Failing row contains")))
+                    (is (true? (= before (stored))))
+                    (secret-free result))
+                  (testing "controle: a mesma violação fora da função leva o salt ao log pelo DETAIL"
+                    (with-open [control (d/superuser (url-of database))]
+                      (sql! control "SET log_statement = 'none'" "SET log_parameter_max_length = 0"
+                            "SET log_parameter_max_length_on_error = 0" "SET ROLE idp_api_owner")
+                      (let [segment (log-segment
+                                     logged-root
+                                     #(try (jdbc/execute! control ["UPDATE realm_users SET password_hash = ? WHERE id = ?"
+                                                                   @produced (:id ana)])
+                                           (catch SQLException _ nil)))]
+                        (is (true? (str/includes? segment "Failing row contains")))
+                        (is (true? (str/includes? segment (salt @produced))))
+                        (is (false? (str/includes? segment @produced)) "o hash inteiro aparece truncado"))))
+                  (finally
+                    (sql! logged-root "ALTER TABLE realm_users DROP CONSTRAINT fixture_no_hash"))))
+              (testing "sucesso"
+                (let [result (observed runtime-ds)]
+                  (is (= 303 (:status result)))
+                  (is (true? (str/includes? (:segment result) "idp_api.change_password($1")))
+                  (is (true? (= @produced (stored))))
+                  (secret-free result))))))))))
 
 (defn- failure [f]
   (try (f) nil
@@ -409,7 +501,9 @@
                 (bootstrap! database "idp_runtime")
                 (is (= installed (d/query root boundary-state)))))
             (let [signature "idp_api.account_write(uuid, uuid, text, text, uuid)"
-                  accept "idp_api.accept_invite(uuid, uuid, text, uuid)"]
+                  accept "idp_api.accept_invite(uuid, uuid, text, uuid)"
+                  change "idp_api.change_password(uuid, text, uuid, bigint, text, uuid)"
+                  logout "idp_api.logout_all(uuid, text, uuid)"]
               (doseq [[label finding break restore]
                       [["atributo administrativo" "atributo administrativo"
                         "ALTER ROLE idp_api_owner CREATEROLE" "ALTER ROLE idp_api_owner NOCREATEROLE"]
@@ -445,6 +539,45 @@
                         (str "GRANT EXECUTE ON FUNCTION " accept " TO idp_runtime WITH GRANT OPTION") (str "REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION " accept " FROM idp_runtime")]
                        ["aceite com outro dono" "função accept_invite com outro dono"
                         (str "ALTER FUNCTION " accept " OWNER TO idp_migrator") (str "ALTER FUNCTION " accept " OWNER TO idp_api_owner")]
+                       ["operador na troca de senha" "ACL inesperada em change_password: idp_operator"
+                        (str "GRANT EXECUTE ON FUNCTION " change " TO idp_operator") (str "REVOKE EXECUTE ON FUNCTION " change " FROM idp_operator")]
+                       ["PUBLIC na troca de senha" "ACL inesperada em change_password: PUBLIC"
+                        (str "GRANT EXECUTE ON FUNCTION " change " TO PUBLIC") (str "REVOKE EXECUTE ON FUNCTION " change " FROM PUBLIC")]
+                       ["operador no logout-all" "ACL inesperada em logout_all: idp_operator"
+                        (str "GRANT EXECUTE ON FUNCTION " logout " TO idp_operator")
+                        (str "REVOKE EXECUTE ON FUNCTION " logout " FROM idp_operator")]
+                       ["PUBLIC no logout-all" "ACL inesperada em logout_all: PUBLIC"
+                        (str "GRANT EXECUTE ON FUNCTION " logout " TO PUBLIC")
+                        (str "REVOKE EXECUTE ON FUNCTION " logout " FROM PUBLIC")]
+                       ["repasse no logout-all" "ACL inesperada em logout_all: idp_runtime"
+                        (str "GRANT EXECUTE ON FUNCTION " logout " TO idp_runtime WITH GRANT OPTION")
+                        (str "REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION " logout " FROM idp_runtime")]
+                       ["logout-all com outro dono" "função logout_all com outro dono"
+                        (str "ALTER FUNCTION " logout " OWNER TO idp_migrator")
+                        (str "ALTER FUNCTION " logout " OWNER TO idp_api_owner")]
+                       ["recuperação legível por PUBLIC" "recuperação de senha: acesso indevido de PUBLIC"
+                        "GRANT SELECT (user_id) ON password_recoveries TO PUBLIC" "REVOKE SELECT (user_id) ON password_recoveries FROM PUBLIC"]
+                       ["recuperação legível pelo operador" "recuperação de senha: acesso indevido de idp_operator"
+                        "GRANT SELECT (recovery_id) ON password_recoveries TO idp_operator" "REVOKE SELECT (recovery_id) ON password_recoveries FROM idp_operator"]
+                       ["recuperação alcançada só por SET ROLE" "recuperação de senha: acesso indevido de idp_runtime"
+                        "GRANT SELECT (digest) ON password_recoveries TO idp_admin_like; GRANT idp_admin_like TO idp_runtime WITH INHERIT FALSE, SET TRUE"
+                        "REVOKE idp_admin_like FROM idp_runtime; REVOKE SELECT (digest) ON password_recoveries FROM idp_admin_like"]
+                       ["recuperação gravável pelo emissor" "recuperação de senha: acesso indevido de idp_mailer"
+                        "GRANT UPDATE (digest) ON password_recoveries TO idp_mailer" "REVOKE UPDATE (digest) ON password_recoveries FROM idp_mailer"]
+                       ["identidade da emissão gravável pelo dono" "privilégio excessivo: password_recoveries.recovery_id:INSERT"
+                        "GRANT INSERT (recovery_id) ON password_recoveries TO idp_api_owner" "REVOKE INSERT (recovery_id) ON password_recoveries FROM idp_api_owner"]
+                       ["operador no pedido de recuperação" "ACL inesperada em request_password_recovery: idp_operator"
+                        "GRANT EXECUTE ON FUNCTION idp_api.request_password_recovery(uuid, text) TO idp_operator"
+                        "REVOKE EXECUTE ON FUNCTION idp_api.request_password_recovery(uuid, text) FROM idp_operator"]
+                       ["PUBLIC no consumo da recuperação" "ACL inesperada em consume_password_recovery: PUBLIC"
+                        "GRANT EXECUTE ON FUNCTION idp_api.consume_password_recovery(uuid, text, text, uuid) TO PUBLIC"
+                        "REVOKE EXECUTE ON FUNCTION idp_api.consume_password_recovery(uuid, text, text, uuid) FROM PUBLIC"]
+                       ["web no preparo da recuperação" "ACL inesperada em prepare_password_recovery: idp_runtime"
+                        "GRANT EXECUTE ON FUNCTION idp_api.prepare_password_recovery(uuid, uuid, bytea) TO idp_runtime"
+                        "REVOKE EXECUTE ON FUNCTION idp_api.prepare_password_recovery(uuid, uuid, bytea) FROM idp_runtime"]
+                       ["emissor no consumo da recuperação" "ACL inesperada em consume_password_recovery: idp_mailer"
+                        "GRANT EXECUTE ON FUNCTION idp_api.consume_password_recovery(uuid, text, text, uuid) TO idp_mailer"
+                        "REVOKE EXECUTE ON FUNCTION idp_api.consume_password_recovery(uuid, text, text, uuid) FROM idp_mailer"]
                        ["coluna excessiva no convite" "privilégio excessivo: application_invitations.correlation:SELECT"
                         "GRANT SELECT (correlation) ON application_invitations TO idp_api_owner" "REVOKE SELECT (correlation) ON application_invitations FROM idp_api_owner"]
                        ["horário do evento gravável" "privilégio excessivo: application_access_events.occurred_at:INSERT"
@@ -520,6 +653,8 @@
         no-login "idp_runtime_nologin_synthetic"
         alternate "idp_runtime_alt_synthetic"
         accept "idp_api.accept_invite(uuid, uuid, text, uuid)"
+        change "idp_api.change_password(uuid, text, uuid, bigint, text, uuid)"
+        logout "idp_api.logout_all(uuid, text, uuid)"
         acl-state "SELECT proacl::text AS acl FROM pg_proc WHERE oid = 'idp_api.accept_invite(uuid, uuid, text, uuid)'::regprocedure"
         configured-url (fn [login]
                          (url-of database (str "options=-c%20idp.runtime_login%3D" login)))]
@@ -532,7 +667,13 @@
       (with-database database
         (fn [root]
           (install! root database "idp_runtime")
-          (sql! root (str "REVOKE EXECUTE ON FUNCTION " accept " FROM idp_runtime"))
+          ;; Trocar o login configurado exige retirar do anterior as funções restritas ao runtime.
+          (sql! root (str "REVOKE EXECUTE ON FUNCTION " accept " FROM idp_runtime")
+                (str "REVOKE EXECUTE ON FUNCTION " change " FROM idp_runtime")
+                (str "REVOKE EXECUTE ON FUNCTION " logout " FROM idp_runtime")
+                "REVOKE EXECUTE ON FUNCTION idp_api.request_password_recovery(uuid, text) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.check_password_recovery(uuid, text) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.consume_password_recovery(uuid, text, text, uuid) FROM idp_runtime")
           (doseq [[label login bootstrap-state migrate-state]
                   [["operador configurado" "idp_operator" "42501" "42501"]
                    ["papel sem login" no-login "42501" "42501"]]]
@@ -553,7 +694,9 @@
               (is (migrate! database (configured-url alternate)))
               (is (= installed (d/query root acl-state)) "migrate preserva ACL válida")
               (is (= [{:allowed true}]
-                     (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" alternate accept)))))))
+                     (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" alternate accept)))
+              (is (= [{:allowed false}]
+                     (d/query root "SELECT has_function_privilege('idp_runtime', ?, 'EXECUTE') AS allowed" logout)))))))
       (finally
         (with-open [root (d/superuser)]
           (sql! root
@@ -650,6 +793,68 @@
           (assert-provisioning-by-column root database)
           (apply-grants! root database)
           (assert-provisioning-by-column root database))))))
+
+(deftest effective-password-hash-write-by-a-service-role-is-refused
+  (let [database "poc_idp_hash_write_test"
+        login "idp_web_hash"
+        carrier "idp_hash_writer_synthetic"
+        grant-column "GRANT UPDATE (password_hash) ON realm_users TO "
+        revoke-column "REVOKE UPDATE (password_hash) ON realm_users FROM "]
+    (with-open [root (d/superuser)]
+      (sql! root (str "CREATE ROLE " login " LOGIN PASSWORD 'synthetic-web-hash-only'")
+            (str "CREATE ROLE " carrier " NOLOGIN")))
+    (try
+      (with-synthetic-dba
+        (fn [dba]
+          (with-database database
+            (fn [root]
+              (install! root database login)
+              (let [configured (url-of database (str "options=-c%20idp.runtime_login%3D" login))
+                    matrix (fixture "test/fixtures/grants.sql" database login)
+                    paths [["bootstrap" #(bootstrap! database login)]
+                           ["migrate" #(migrate! database configured)]
+                           ["grants" #(with-open [connection (d/superuser (url-of database))]
+                                        (sql! connection matrix))]]
+                    apply-all! (fn [label]
+                                 (doseq [[path apply!] paths]
+                                   (is (nil? (failure apply!)) (str label ", " path))))]
+                (apply-all! "instalação limpa")
+                (doseq [[label who break restore]
+                        [["coluna a PUBLIC" "PUBLIC" [(str grant-column "PUBLIC")] [(str revoke-column "PUBLIC")]]
+                         ["tabela ao runtime" login
+                          [(str "GRANT UPDATE ON realm_users TO " login)] [(str "REVOKE UPDATE ON realm_users FROM " login)]]
+                         ["coluna ao operador" "idp_operator"
+                          [(str grant-column "idp_operator")] [(str revoke-column "idp_operator")]]
+                         ["coluna ao provisionador" "idp_admin"
+                          [(str grant-column "idp_admin")] [(str revoke-column "idp_admin")]]
+                         ["herdada por login de operador" "idp_cli_operator"
+                          [(str grant-column carrier) (str "GRANT " carrier " TO idp_cli_operator")]
+                          [(str "REVOKE " carrier " FROM idp_cli_operator") (str revoke-column carrier)]]
+                         ["assumível pelo runtime sem herança" login
+                          [(str grant-column carrier) (str "GRANT " carrier " TO " login " WITH INHERIT FALSE, SET TRUE")]
+                          [(str "REVOKE " carrier " FROM " login) (str revoke-column carrier)]]
+                         ["operador assume o dono da tabela pela manutenção" "idp_cli_operator"
+                          ["GRANT idp_migrator TO idp_cli_operator WITH INHERIT FALSE, SET TRUE"]
+                          ["REVOKE idp_migrator FROM idp_cli_operator"]]]]
+                  (testing label
+                    (apply sql! root break)
+                    (try
+                      (let [before (d/query root boundary-state)]
+                        (doseq [[path apply!] paths]
+                          (let [[state message] (failure apply!)]
+                            (is (= "42501" state) path)
+                            (is (str/includes? (str message) "escrita direta do hash de senha") path)
+                            (is (str/includes? (str message) who) path)
+                            (is (= before (d/query root boundary-state)) (str path ", catálogo intacto")))))
+                      (finally (apply sql! root restore)))
+                    (apply-all! "retirado só o desvio")))
+                (testing "superusuário com o papel de operador é manutenção confiável"
+                  (sql! root (str "GRANT idp_operator TO " dba))
+                  (try (apply-all! "superusuário")
+                       (finally (sql! root (str "REVOKE idp_operator FROM " dba))))))))))
+      (finally
+        (with-open [root (d/superuser)]
+          (sql! root (str "DROP ROLE " login) (str "DROP ROLE " carrier)))))))
 
 (deftest administrative-413-and-503-stay-plain-text
   (with-open [runtime-ds (db/datasource :runtime)]
