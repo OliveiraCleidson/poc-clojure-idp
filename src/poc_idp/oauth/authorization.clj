@@ -12,7 +12,7 @@
             [poc-idp.oauth.intent :as intent]
             [poc-idp.oauth.request :as request])
   (:import [java.security SecureRandom]
-           [java.util Arrays Base64]))
+           [java.util Arrays Base64 UUID]))
 
 (def ^:private random (SecureRandom.))
 (def ^:private local {:outcome :local})
@@ -44,27 +44,42 @@
       {:outcome :intent :intent-id intent-id :cookie cookie :expires-at expires-at}
       (refusal status))))
 
+(defn- silent
+  "prompt=none, com pedido, cliente e destino conferidos: sem intenção, cookie, código ou tela. login-required,
+  consent-required e access-denied voltam ao callback, só com state e iss; o resto é recusa local. Falha da
+  persistência sai como exceção, nunca como falta de acesso."
+  [ds origin realm-id accepted registered session]
+  (let [status (intent/check-silent! ds realm-id accepted registered session)]
+    (if (#{:login-required :consent-required :access-denied} status)
+      (redirect (request/error-location accepted origin realm-id (:client registered) status))
+      (refusal status))))
+
 (defn start!
-  "Recebe o :query-string cru do pedido de autorização. Devolve {:outcome :local}; {:outcome :redirect :location} com o
-  erro, só depois do destino conferido; ou {:outcome :intent :intent-id :cookie :expires-at}. A rota grava o cookie,
-  que é só deste pedido. Recusa da persistência é local, com :reason :limit ou :unavailable."
-  [ds origin realm-id query-string]
-  (if-let [input (request/read-request query-string)]
-    (let [registered (jdbc/with-transaction [tx ds {:isolation :read-committed}]
-                       (client/read-client tx realm-id (:client-id input) (get-in input [:params "resource"])))
-          checked (request/evaluate input origin realm-id (:client registered))
-          checked (if (= :request (:outcome checked))
-                    (request/verify-resource (:request checked) origin realm-id (:client registered)
-                                             (:resource registered))
-                    checked)
-          accepted (:request checked)]
-      (cond
-        (not accepted) checked
-        ;; Todos os escopos pedidos precisam estar permitidos ao cliente nesta API.
-        (not-every? (:scopes registered) (:scopes accepted))
-        (redirect (request/error-location accepted origin realm-id (:client registered) :invalid-scope))
-        :else (open ds realm-id accepted registered)))
-    local))
+  "Recebe o :query-string cru do pedido de autorização e, para prompt=none, o token de session que o navegador enviou.
+  Devolve {:outcome :local}; {:outcome :redirect :location} com o erro, só depois do destino conferido; ou
+  {:outcome :intent :intent-id :cookie :expires-at}. A rota grava o cookie, que é só deste pedido. Recusa da
+  persistência é local, com :reason :limit ou :unavailable."
+  ([ds origin realm-id query-string]
+   (start! ds origin realm-id query-string nil))
+  ([ds origin realm-id query-string session]
+   (if-let [input (request/read-request query-string)]
+     (let [registered (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+                        (client/read-client tx realm-id (:client-id input)
+                                            (request/requested-audience (:params input) realm-id)))
+           checked (request/evaluate input origin realm-id (:client registered))
+           checked (if (= :request (:outcome checked))
+                     (request/verify-resource (:request checked) origin realm-id (:client registered)
+                                              (:resource registered))
+                     checked)
+           accepted (:request checked)]
+       (cond
+         (not accepted) checked
+         ;; Todos os escopos pedidos precisam estar permitidos ao cliente nesta API.
+         (not-every? (:scopes registered) (:scopes accepted))
+         (redirect (request/error-location accepted origin realm-id (:client registered) :invalid-scope))
+         (contains? (:prompt accepted) "none") (silent ds origin realm-id accepted registered session)
+         :else (open ds realm-id accepted registered)))
+     local)))
 
 (defn- stage [outcome fields proof prepared]
   (if (= :ok (:status prepared))
@@ -85,25 +100,45 @@
                (intent/prepare-login! ds realm-id {:intent-id intent-id :cookie cookie :proof proof})))
       (stage :consent consent-fields proof consent))))
 
+(defn- login-hooks
+  "O que vincula a sessão à tentativa reservada: {} quando o pedido não exige autenticação própria, e nil quando a
+  reserva não permite decidir, o que impede o login. Sem código o vínculo entra na transação que cria a sessão; com
+  código, no comando que a publica."
+  [realm-id intent-id {:keys [attempt cookie-hash] :as reservation} code]
+  (cond
+    (not (contains? reservation :attempt)) nil
+    (nil? attempt) {}
+    (not (and (uuid? attempt) (bytes? cookie-hash) (= 32 (alength ^bytes cookie-hash)))) nil
+    (auth/code-sent? code) {:mfa-binding {:intent-id intent-id :cookie-hash cookie-hash :attempt attempt}}
+    :else {:bind! (fn [tx session-hash]
+                    (intent/bind-login-session! tx realm-id intent-id cookie-hash attempt session-hash))}))
+
 (defn login!
   "Gasta a prova de login, confirma e só então confere a senha, fora da trava do realm. Devolve {:outcome :session
   :session token} para a rota gravar e voltar a show!, ou :local. A prova não vale de novo, também com senha errada.
-  Zera a senha em qualquer resultado."
-  [ds realm-id browser email ^chars password]
-  (try
-    (if-not (intent/consume-login-proof! ds realm-id (select-keys browser [:intent-id :cookie :proof]))
-      local
-      (if-let [user (auth/authenticate! ds realm-id email password)]
-        (try
-          {:outcome :session
-           :session (auth/issue-session! ds realm-id (:id user) (:session_epoch user) (:auth_epoch user))}
-          (catch clojure.lang.ExceptionInfo exception
-            (if (#{:realm-unavailable :account-unavailable} (:code (ex-data exception)))
-              (refusal (:code (ex-data exception)))
-              (throw exception))))
-        (refusal :invalid-credentials)))
-    (finally
-      (when password (Arrays/fill password \u0000)))))
+  factor traz :code, :verifier e :clock de auth/login-session!. Quando o pedido exige autenticação própria, a sessão só
+  existe se for vinculada a ele ao ser criada: uma tentativa posterior supera esta. Zera a senha em qualquer resultado."
+  ([ds realm-id browser email password]
+   (login! ds realm-id browser email password (UUID/randomUUID)))
+  ([ds realm-id browser email password correlation]
+   (login! ds realm-id browser email password correlation {}))
+  ([ds realm-id browser email ^chars password correlation {:keys [code] :as factor}]
+   (try
+     (if-let [hooks (when-let [reservation (intent/reserve-login-attempt!
+                                            ds realm-id (select-keys browser [:intent-id :cookie :proof]))]
+                      (login-hooks realm-id (:intent-id browser) reservation code))]
+       (try
+         (if-let [{:keys [session]} (auth/login-session! ds realm-id email password correlation
+                                                         (merge (select-keys factor [:code :verifier :clock]) hooks))]
+           {:outcome :session :session session}
+           (refusal :invalid-credentials))
+         (catch clojure.lang.ExceptionInfo exception
+           (if (#{:realm-unavailable :account-unavailable :login-attempt-superseded} (:code (ex-data exception)))
+             (refusal (:code (ex-data exception)))
+             (throw exception))))
+       local)
+     (finally
+       (when password (Arrays/fill password \u0000))))))
 
 (defn- decided-location
   "Na transação da decisão: grava pela persistência, relê o cadastro e monta o retorno. Lança quando não há destino,

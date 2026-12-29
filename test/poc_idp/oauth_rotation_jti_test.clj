@@ -132,7 +132,9 @@
            :jti (:issuance_id row)
            :issued-at (.toInstant ^Timestamp issued-at)
            :intent-id (:intent_id row)}
-    kind (assoc :issuance-kind kind)))
+    kind (assoc :issuance-kind kind)
+    ;; Só o token de acesso é lido daqui: a evidência é sintética e serve para o assinador aceitar o código.
+    (nil? kind) (assoc :auth-time java.time.Instant/EPOCH :second-factor? false)))
 
 (defn- trigger-collision! [root intent-id]
   (jdbc/execute!

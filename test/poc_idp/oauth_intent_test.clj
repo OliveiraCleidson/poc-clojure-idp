@@ -626,7 +626,14 @@
 ;; gerações, que referenciam o resgate; sem CASCADE.
 (def ^:private revert-statements
   ["SET LOCAL ROLE idp_api_owner"
+   "DROP FUNCTION idp_api.publish_bound_mfa_session(uuid, uuid, uuid, bigint, bigint, bigint, bytea, uuid, bytea, uuid)"
+   "DROP FUNCTION idp_api.check_oauth_silent(uuid, uuid, uuid, uuid, text, text[], bytea, integer)"
+   "DROP FUNCTION idp_api.bind_oauth_login_session(uuid, uuid, bytea, uuid, bytea)"
+   "DROP FUNCTION idp_api.consume_oauth_login_attempt(uuid, uuid, bytea, bytea)"
+   "DROP FUNCTION idp_api.open_oauth_intent_v2(uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea, text[], integer, text[])"
+   "DROP FUNCTION idp_api.oauth_authentication_current(uuid, uuid, bytea, bytea)"
    "DROP FUNCTION idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
+   "DROP FUNCTION idp_api.redeem_oauth_code_v4(uuid, uuid, bytea, text, bytea, text, text, bytea)"
    "DROP FUNCTION idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"
    "DROP FUNCTION idp_api.oauth_refresh_policy(uuid, uuid)"
    "DROP FUNCTION idp_api.decide_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea, boolean, bytea)"
@@ -648,6 +655,7 @@
    "DROP TABLE public.oauth_refresh_generations"
    "DROP TABLE public.oauth_redemptions"
    "DROP TABLE public.oauth_consents"
+   "DROP TABLE public.oauth_intent_controls"
    "DROP TABLE public.oauth_intents"])
 
 (deftest reapplies-keeping-data-refuses-undue-reach-and-reverts
@@ -710,5 +718,5 @@
           (doseq [statement revert-statements]
             (jdbc/execute! tx [statement]))
           (is (= [{:gone true}]
-                 (d/query tx "SELECT to_regclass('public.oauth_intents') IS NULL AND to_regclass('public.oauth_consents') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace AND (proname LIKE '%oauth\\_intent%' OR proname IN ('consume_oauth_login_proof', 'oauth_scope_mark', 'oauth_grant_eligible', 'list_oauth_grants', 'revoke_oauth_grant', 'decide_oauth_consent_v2', 'prepare_oauth_consent_v2', 'decide_oauth_consent_core', 'prepare_oauth_consent_core', 'set_client_refresh', 'oauth_refresh_policy', 'redeem_oauth_code_v3', 'rotate_oauth_refresh'))) AND to_regclass('public.oauth_refresh_generations') IS NULL AND to_regclass('public.oauth_refresh_generations_live_unique') IS NULL AS gone"))))
+                 (d/query tx "SELECT to_regclass('public.oauth_intents') IS NULL AND to_regclass('public.oauth_consents') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace AND (proname LIKE '%oauth\\_intent%' OR proname IN ('consume_oauth_login_proof', 'oauth_scope_mark', 'oauth_grant_eligible', 'list_oauth_grants', 'revoke_oauth_grant', 'decide_oauth_consent_v2', 'prepare_oauth_consent_v2', 'decide_oauth_consent_core', 'prepare_oauth_consent_core', 'set_client_refresh', 'oauth_refresh_policy', 'redeem_oauth_code_v3', 'rotate_oauth_refresh', 'consume_oauth_login_attempt', 'bind_oauth_login_session', 'publish_bound_mfa_session', 'check_oauth_silent', 'oauth_authentication_current'))) AND to_regclass('public.oauth_intent_controls') IS NULL AND to_regclass('public.oauth_refresh_generations') IS NULL AND to_regclass('public.oauth_refresh_generations_live_unique') IS NULL AS gone"))))
         (check "catálogo e dados" (= installed (catalog)))))))

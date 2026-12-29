@@ -112,28 +112,28 @@
     fx))
 
 (defn- redeem-v2
-  "Troca pela entrada nova, numa transação confirmada do runtime. secret-text nil é pedido sem autenticação."
+  "Troca pela entrada do runtime, a V4 sem digest de refresh, que aplica a V2, numa transação confirmada. secret-text
+  nil é pedido sem autenticação."
   [connectable {:keys [realm-id]} {:keys [client-id redirect-uri code resource]} secret-text]
   (jdbc/with-transaction [tx connectable {:isolation :read-committed}]
     (first (d/query tx
-                    (str "SELECT * FROM idp_api.redeem_oauth_code_v2(?::uuid, ?::uuid, ?::bytea, ?::text, ?::bytea, "
-                         "?::text, ?::text)")
+                    (str "SELECT * FROM idp_api.redeem_oauth_code_v4(?::uuid, ?::uuid, ?::bytea, ?::text, ?::bytea, "
+                         "?::text, ?::text, NULL)")
                     realm-id client-id (some-> secret-text it/token-hash) redirect-uri (it/token-hash code) challenge
                     resource))))
 
 (defn- v2 [connectable fx grant secret-text]
   (:redemption_status (redeem-v2 connectable fx grant secret-text)))
 
-(defn- old-status
-  "Troca confirmada pela assinatura antiga, a do servidor anterior, chamada direto no banco: não depende de qual
-  assinatura o caso de uso do resgate usa."
+(defn- old-state
+  "SQLSTATE da assinatura antiga, a do servidor anterior, chamada pelo runtime direto no banco."
   [runtime-ds {:keys [realm-id]} {:keys [client-id redirect-uri code resource]}]
-  (jdbc/with-transaction [tx runtime-ds {:isolation :read-committed}]
-    (:redemption_status
-     (first (d/query tx
-                     (str "SELECT redemption_status FROM idp_api.redeem_oauth_code("
-                          "?::uuid, ?::uuid, ?::text, ?::bytea, ?::text, ?::text)")
-                     realm-id client-id redirect-uri (it/token-hash code) challenge resource)))))
+  (d/sql-state
+   #(jdbc/with-transaction [tx runtime-ds {:isolation :read-committed}]
+      (d/query tx
+               (str "SELECT redemption_status FROM idp_api.redeem_oauth_code("
+                    "?::uuid, ?::uuid, ?::text, ?::bytea, ?::text, ?::text)")
+               realm-id client-id redirect-uri (it/token-hash code) challenge resource))))
 
 (defn- effects
   "O que uma recusa não pode tocar: resgates com revoked_at e versão da linha, auditoria e credenciais do realm."
@@ -166,10 +166,10 @@
     (check "recusas sem efeito" (= before (effects fx)))))
 
 (defn- old-refused-without-effect
-  "A assinatura antiga responde invalid_grant ao confidencial, e nada muda."
+  "A assinatura antiga é negada ao runtime desde o corte, e nada muda."
   [runtime-ds fx grant]
   (let [before (effects fx)]
-    (expect "assinatura antiga" "invalid_grant" (old-status runtime-ds fx grant))
+    (expect "assinatura antiga" "42501" (old-state runtime-ds fx grant))
     (check "assinatura antiga sem efeito" (= before (effects fx)))))
 
 ;; O operador envia o verificador como parâmetro. O runtime já vem protegido pelo bootstrap.
@@ -241,7 +241,7 @@
              (check "a marca não é reescrita" (= after (effects a))))
            (refused-without-effect runtime-ds a grant attempts)))))))
 
-(deftest public-clients-keep-both-entries-and-refuse-a-secret
+(deftest public-clients-redeem-only-by-the-runtime-entry-and-refuse-a-secret
   (safely
    (with-open [admin-ds (db/datasource :admin)
                runtime-ds (db/datasource :runtime)]
@@ -249,7 +249,6 @@
            neighbour (fixture! admin-ds runtime-ds "Público vizinho")
            first-one (issue! runtime-ds fx)
            second-one (issue! runtime-ds fx)
-           third-one (issue! runtime-ds fx)
            with-secret [["público com segredo" fx {} (secret)]]
            unknown [["cliente inexistente" fx {:client-id (UUID/randomUUID)} nil]
                     ["cliente de outro realm" fx {:client-id (:client neighbour)} nil]]]
@@ -263,14 +262,12 @@
          (check "sem revogação" (not (revoked? (:intent-id first-one))))
          (expect "replay" "invalid_grant" (v2 runtime-ds fx (:grant first-one) nil))
          (check "revogado" (revoked? (:intent-id first-one))))
-       (testing "antiga, replay pela nova"
-         (expect "troca" "ok" (old-status runtime-ds fx (:grant second-one)))
-         (expect "replay" "invalid_grant" (v2 runtime-ds fx (:grant second-one) nil))
-         (check "revogado" (revoked? (:intent-id second-one))))
-       (testing "nova, replay pela antiga"
-         (expect "troca" "ok" (v2 runtime-ds fx (:grant third-one) nil))
-         (expect "replay" "invalid_grant" (old-status runtime-ds fx (:grant third-one)))
-         (check "revogado" (revoked? (:intent-id third-one))))))))
+       (testing "a antiga é negada antes do uso, e o código continua trocável"
+         (old-refused-without-effect runtime-ds fx (:grant second-one))
+         (expect "troca" "ok" (v2 runtime-ds fx (:grant second-one) nil)))
+       (testing "a antiga é negada depois do uso, e não revoga"
+         (old-refused-without-effect runtime-ds fx (:grant second-one))
+         (check "sem revogação" (not (revoked? (:intent-id second-one)))))))))
 
 (deftest the-type-is-chosen-at-registration-and-is-final
   (safely
@@ -554,6 +551,8 @@
      (let [uuids (str/join ", " (repeat 2 "gen_random_uuid()"))
            v2-call (str "SELECT * FROM idp_api.redeem_oauth_code_v2(" uuids ", NULL, 'https://a.example.test/cb', "
                         "sha256('a'), 'c', NULL)")
+           entry-call (str "SELECT * FROM idp_api.redeem_oauth_code_v4(" uuids ", NULL, 'https://a.example.test/cb', "
+                           "sha256('a'), 'c', NULL, NULL)")
            core-call (str "SELECT * FROM idp_api.redeem_oauth_code_core(" uuids ", 'https://a.example.test/cb', "
                           "sha256('a'), 'c', NULL)")
            add-call (str "SELECT idp_api.add_oauth_client_credential(" uuids ", gen_random_uuid(), sha256('a'), "
@@ -569,23 +568,23 @@
                          "correlation, created_at, retired_at, retired_actor_role, retired_connection_role, "
                          "retire_correlation FROM public.oauth_client_credentials WHERE FALSE")
            state (fn [connection statement] (d/sql-state #(jdbc/execute! connection [statement])))]
-       (expect "runtime executa a entrada nova" nil (state runtime v2-call))
+       (expect "runtime executa a entrada nova" nil (state runtime entry-call))
        (expect "operador lê o cadastro" nil (state operator metadata))
-       (doseq [statement (concat reads writes [metadata core-call add-call retire-call])]
+       (doseq [statement (concat reads writes [metadata v2-call core-call add-call retire-call])]
          (expect "runtime" "42501" (state runtime statement)))
-       (doseq [statement (concat reads writes [v2-call core-call])]
+       (doseq [statement (concat reads writes [entry-call v2-call core-call])]
          (expect "operador" "42501" (state operator statement)))
        (doseq [connection [mailer recovery]
-               statement (concat reads writes [metadata v2-call core-call add-call retire-call])]
+               statement (concat reads writes [metadata entry-call v2-call core-call add-call retire-call])]
          (expect "emissor" "42501" (state connection statement)))
        (testing "argumentos e isolamento do resgate"
          (expect "nulos" "22023"
-                 (state runtime (str "SELECT * FROM idp_api.redeem_oauth_code_v2(NULL, NULL, NULL, NULL, NULL, NULL, "
-                                     "NULL)")))
+                 (state runtime (str "SELECT * FROM idp_api.redeem_oauth_code_v4(NULL, NULL, NULL, NULL, NULL, NULL, "
+                                     "NULL, NULL)")))
          (expect "verificador curto" "22023"
-                 (state runtime (str/replace v2-call "NULL, 'https" "'\\x00'::bytea, 'https")))
+                 (state runtime (str/replace entry-call "NULL, 'https" "'\\x00'::bytea, 'https")))
          (jdbc/execute! runtime ["SET default_transaction_isolation = 'serializable'"])
-         (expect "serializable" "25000" (state runtime v2-call)))))))
+         (expect "serializable" "25000" (state runtime entry-call)))))))
 
 (def ^:private data-queries
   ["SELECT row_to_json(c)::text AS row FROM application_clients c ORDER BY c.id"

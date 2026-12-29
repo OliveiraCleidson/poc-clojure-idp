@@ -168,7 +168,9 @@
         invalid))))
 
 (defn- id-token-profile
-  "Só as claims locais do ID token de código com openid; claims planas adicionais não mudam o perfil."
+  "Só as claims locais do ID token de código com openid; claims planas adicionais não mudam o perfil. A única lista
+  aceita é o amr que a emissão escreve. amr ausente é o token anterior à claim; presente, inclusive null, precisa ser
+  uma dessas listas. O hint não prova o fator."
   [issuer client-id claims]
   (let [{:strs [iss aud sub nonce iat exp]} claims
         client (when (string? aud) (parse-uuid aud))
@@ -181,7 +183,8 @@
                (string? nonce)
                (not (str/blank? nonce))
                (re-matches logout-nonce-pattern nonce)
-               (every? #(not (coll? %)) (vals claims))
+               (or (not (contains? claims "amr")) (contains? #{["pwd"] ["pwd" "otp"]} (get claims "amr")))
+               (every? #(not (coll? %)) (vals (dissoc claims "amr")))
                (nat-int? iat)
                (nat-int? exp))
       (let [expected (signing/id-claims issuer {:sub subject

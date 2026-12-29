@@ -46,7 +46,7 @@
 
 (def ^:private project-symbol-rules
   [{:root 'poc-idp.server/handler
-    :require '#{poc-idp.auth/authenticate! poc-idp.auth/delegated-get
+    :require '#{poc-idp.auth/authenticate! poc-idp.auth/login-session! poc-idp.auth/delegated-get
                 poc-idp.auth/delegated-list poc-idp.auth/delegated-write!
                 poc-idp.auth/lock-realm!}
     :forbid http-forbidden
@@ -383,10 +383,13 @@
         :when (and (seq? arg) (= 'quote (first arg)))]
     (second arg)))
 
-(defn- default-clause
-  "Ramo padrão do (case args ...): a suíte que roda sem argumentos."
+(defn- empty-args-clause
+  "Valor associado à chave literal [] no case sobre args normalizados."
   [form]
-  (some #(when (and (seq? %) (= '(case args) (take 2 %)) (odd? (count %))) (last %))
+  (some (fn [node]
+          (when (and (seq? node) (= '(case args) (take 2 node)))
+            (some (fn [[key value]] (when (= [] key) value))
+                  (partition 2 (drop 2 node)))))
         (nodes form)))
 
 (defn- test-lists
@@ -397,7 +400,7 @@
         runner #(some-> (second (drop-while (fn [o] (not= "-m" o)) (main-opts %))) symbol)
         read-runner #(some-> (runner %) files forms)]
     [["unidade" (runner :test) (run-tests-args (read-runner :test))]
-     ["integral" (runner :test-integration) (run-tests-args (default-clause (read-runner :test-integration)))]
+     ["integral" (runner :test-integration) (run-tests-args (empty-args-clause (read-runner :test-integration)))]
      ["SMTP" nil (for [alias (keys (:aliases deps))
                        :when (str/starts-with? (name alias) "test-smtp")]
                    (symbol (last (main-opts alias))))]]))
@@ -532,7 +535,7 @@
    "test/poc_idp/test_runner.clj" "(ns poc-idp.test-runner (:require [app.store]) (:import [org.testcontainers.postgresql PostgreSQLContainer]))\n(defn -main [] (PostgreSQLContainer. \"x\"))"
    "test/poc_idp/integration_test.clj" "(ns poc-idp.integration-test)"
    "test/poc_idp/browser_fixture.clj" "(ns poc-idp.browser-fixture)"
-   "src/poc_idp/auth.clj" "(ns poc-idp.auth)\n(defn authenticate! [] :ok)\n(defn delegated-get [] :ok)\n(defn delegated-list [] :ok)\n(defn delegated-write! [] :ok)\n(defn lock-realm! [] :ok)\n(defn operator-write! [] :ok)\n(defn set-user-active! [] :ok)\n(defn provision! [] :ok)"
+   "src/poc_idp/auth.clj" "(ns poc-idp.auth)\n(defn authenticate! [] :ok)\n(defn login-session! [] :ok)\n(defn delegated-get [] :ok)\n(defn delegated-list [] :ok)\n(defn delegated-write! [] :ok)\n(defn lock-realm! [] :ok)\n(defn operator-write! [] :ok)\n(defn set-user-active! [] :ok)\n(defn provision! [] :ok)"
    "src/poc_idp/realms.clj" "(ns poc-idp.realms)\n(defn set-active! [] :ok)"
    "src/poc_idp/migrations.clj" "(ns poc-idp.migrations)\n(defn migrate! [] :ok)"
    "src/poc_idp/server.clj" "(ns poc-idp.server (:require [poc-idp.auth :as auth]))\n(defn start! [] :ok)\n(defn handler [] [(auth/authenticate!) (auth/delegated-get) (auth/delegated-list) (auth/delegated-write!) (auth/lock-realm!)])"})
@@ -543,7 +546,7 @@
   {(str "src/" (source-path namespace-name) ".clj")
    (str "(ns " namespace-name ")\n" (str/join "\n" (map #(str "(defn " % " [] :ok)") fns)))})
 
-(def ^:private handler-auth ["authenticate!" "delegated-get" "delegated-list" "delegated-write!" "lock-realm!"])
+(def ^:private handler-auth ["authenticate!" "login-session!" "delegated-get" "delegated-list" "delegated-write!" "lock-realm!"])
 (def ^:private handler-calls (str/join " " (map #(str "(auth/" % ")") handler-auth)))
 
 (defn- server-fixture
@@ -615,7 +618,7 @@
 
 (defn- registry-fixture
   "Runners e aliases das três listas; cada namespace citado ganha um deftest."
-  [{:keys [unidade integral smtp foco soltos]}]
+  [{:keys [unidade integral smtp foco soltos instalacao]}]
   (let [requires (fn [names] (str/join " " (map #(str "[" % "]") names)))
         run (fn [names] (str "(test/run-tests " (str/join " " (map #(str "'" %) names)) ")"))]
     (into {"deps.edn" (pr-str {:paths ["src"]
@@ -628,13 +631,15 @@
            (str "(ns poc-idp.unit-runner (:require [clojure.test :as test] " (requires unidade) "))\n"
                 "(defn -main [] " (run unidade) ")")
            "test/poc_idp/test_runner.clj"
-           (str "(ns poc-idp.test-runner (:require [clojure.test :as test] " (requires (concat integral foco)) "))\n"
-                "(defn -main [& args] (case args [\"--foco\"] " (run foco) " " (run integral) "))")}
-          (for [n (concat unidade integral smtp foco soltos)]
+           (str "(ns poc-idp.test-runner (:require [clojure.test :as test] " (requires (concat integral foco instalacao)) "))\n"
+                "(defn select-suite [args] (let [args (vec args)] (case args [\"--installation-admin-tests\"] (fn [] " (run instalacao) ") [\"--foco\"] (fn [] " (run foco) ") [] (fn [] " (run (concat integral instalacao)) ") nil)))\n"
+                "(defn -main [& args] (if-let [suite (select-suite args)] (suite) (System/exit 2)))")}
+          (for [n (concat unidade integral smtp foco soltos instalacao)]
             [(str "test/" (source-path n) ".clj")
              (str "(ns " n " (:require [clojure.test :as test]))\n(test/deftest um (test/is true))")]))))
 
-(def ^:private listas {:unidade ["poc-idp.a-test"] :integral ["poc-idp.b-test"] :smtp ["poc-idp.smtp-test"]})
+(def ^:private listas {:unidade ["poc-idp.a-test"] :integral ["poc-idp.b-test"] :smtp ["poc-idp.smtp-test"]
+                       :instalacao ["poc-idp.installation-admin-test"]})
 
 (def fixtures
   "nome -> [arquivos substituídos, regras violadas esperadas]"
@@ -803,10 +808,11 @@
            {"src/poc_idp/server/admin_endpoint.clj"
             "(ns poc-idp.server.admin-endpoint (:require [poc-idp.auth :as auth]))\n(defn handle [{:keys [escrever]}] [(escrever) (auth/delegated-list)])"
             "src/poc_idp/auth.clj"
-            "(ns poc-idp.auth)\n(defn authenticate! [] :ok)\n(defn delegated-get [] :ok)\n(defn delegated-list [] :ok)\n(defn- write-account! [] :ok)\n(defn delegated-write! [] (write-account!))\n(defn lock-realm! [] :ok)"})
+            "(ns poc-idp.auth)\n(defn authenticate! [] :ok)\n(defn login-session! [] :ok)\n(defn delegated-get [] :ok)\n(defn delegated-list [] :ok)\n(defn- write-account! [] :ok)\n(defn delegated-write! [] (write-account!))\n(defn lock-realm! [] :ok)"})
     #{}]
    "http-sem-caminhos-exigidos" [{"src/poc_idp/server.clj" "(ns poc-idp.server)\n(defn handler [] :nada)"}
                                  #{[:simbolo-permitido-ausente "poc-idp.server/handler não alcança poc-idp.auth/authenticate!"]
+                                   [:simbolo-permitido-ausente "poc-idp.server/handler não alcança poc-idp.auth/login-session!"]
                                    [:simbolo-permitido-ausente "poc-idp.server/handler não alcança poc-idp.auth/delegated-get"]
                                    [:simbolo-permitido-ausente "poc-idp.server/handler não alcança poc-idp.auth/delegated-list"]
                                    [:simbolo-permitido-ausente "poc-idp.server/handler não alcança poc-idp.auth/delegated-write!"]

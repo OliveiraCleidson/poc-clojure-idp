@@ -10,6 +10,7 @@
 | `(issuer public-origin realm-id)` | texto de `IDP_PUBLIC_ORIGIN`; UUID do realm | emissor ou `nil` |
 | `(read-form body)` | corpo `application/x-www-form-urlencoded` cru das telas do pedido | `{nome valor}` ou `nil` |
 | `(evaluate input public-origin realm-id client)` | o retorno de `read-request`; origem; UUID do realm emissor; linha do cliente (`:id :realm_id :redirect_uri`) buscada por `(realm, client_id)` | resultado |
+| `(requested-audience params realm-id)` | os `:params` de `read-request`; UUID do realm | a audiência a buscar no cadastro, ou `nil`; [não autoriza](#destino-do-acesso) |
 | `(verify-resource request public-origin realm-id client resource)` | pedido de `evaluate`; linha da API (`:realm_id :audience_uri`) buscada por `(realm, audience_uri)` | resultado |
 | `(error-location intent public-origin realm-id client error)` | `{:client-id :redirect-uri :state}`; cliente relido | URL ou `nil` |
 | `(success-location intent public-origin realm-id client code)` | a mesma intenção; cliente relido; código opaco que o chamador gerou e guardou | URL ou `nil` |
@@ -46,6 +47,16 @@ Só há `Location` quando tudo isto vale: emissor válido; `realm-id` UUID igual
 
 Qualquer falha aí, assim como query ambígua ou malformada, é local e não diz o motivo.
 
+## Destino do acesso
+
+O acesso vai para a API do `resource`. Há um destino padrão: com `scope` exatamente `openid` e **sem** `resource`, o pedido é para o [UserInfo](oauth-userinfo.md) do próprio realm.
+
+- `resource` presente e vazio não é ausência: `read-request` o preserva, e o pedido é `invalid_target`. Outro escopo junto de `openid`, sem `resource`, também. `openid` sozinho com um `resource`, mesmo o do UserInfo, é `invalid_scope`.
+- O pedido validado leva a audiência lógica do realm em `:resource`, `:scopes #{"userinfo:read"}` e `:default-userinfo? true`. `nonce`, PKCE e a `redirect_uri` cadastrada continuam exigidos.
+- `requested-audience` dá a mesma audiência para a consulta inicial e para o pedido validado. A consulta só escolhe o que ler. Quem decide é `verify-resource`, que exige a instância `idp-userinfo`/`internal` do realm, e o caso de uso, que exige `userinfo:read` na versão ativa do vínculo do cliente. Sem a instância, `invalid_target`. Sem o vínculo, `invalid_scope`. Nunca há troca por outra API.
+- A tela de consentimento mostra a audiência, `userinfo:read` e o que o UserInfo informa. Não há refresh token para essa instância.
+- Na troca do código, omitir `resource` mantém a audiência autorizada; outra é `invalid_target`, sem consumir o código.
+
 ## Erros com destino conferido
 
 O `Location` é a URI cadastrada, sem reescrita, mais `error`, `state` e `iss` (só falta `state` quando o navegador não o enviou). Não há `error_description`, `error_uri` nem parâmetro do pedido. Nos valores, espaço vai como `%20`, para voltar igual decodificado como formulário ou como URI.
@@ -53,8 +64,8 @@ O `Location` é a URI cadastrada, sem reescrita, mais `error`, `state` e `iss` (
 | `error` | Quando |
 | --- | --- |
 | `unsupported_response_type` | `response_type` diferente de `code` |
-| `invalid_scope` | `scope` ausente ou inválido, sem escopo de API, ou com nome reservado |
-| `invalid_target` | `resource` ausente ou inválido; API não encontrada ou divergente |
+| `invalid_scope` | `scope` ausente ou inválido, sem escopo de API (salvo no destino padrão), ou com nome reservado |
+| `invalid_target` | `resource` vazio ou inválido, ou ausente fora do [destino padrão](#destino-do-acesso); API não encontrada ou divergente |
 | `invalid_request` | os demais: sem `state` (antes de qualquer outra conferência do pedido), sem `response_type`, PKCE ausente ou diferente de S256, `nonce` fora da regra, controle não suportado |
 | `access_denied` | só por `error-location`, para a recusa decidida depois |
 
@@ -76,8 +87,8 @@ A decodificação é em UTF-8 estrito: byte malformado recusa o pedido; um `U+FF
 | `client_id` | UUID em minúsculas, como a CLI o devolve |
 | `redirect_uri` | obrigatória; até 2048 caracteres; `clients/validate-redirect-uri`; sem `code`, `state`, `iss`, `error`, `error_description`, `error_uri` ou `response` na query |
 | `state` | obrigatório; 1 a 1024 ASCII visíveis ou espaço, não só espaços; devolvido literal, com os espaços das pontas |
-| `resource` | um só; `resources/validate-audience-uri` (HTTPS, sem `?` nem `#`, até 2048) |
-| `scope` | obrigatório; até 2048 caracteres; separado por um espaço; ao menos um escopo de API (`resources/validate-scope`, até 128 bytes) |
+| `resource` | um só; `resources/validate-audience-uri` (HTTPS, sem `?` nem `#`, até 2048); pode faltar só no [destino padrão](#destino-do-acesso) |
+| `scope` | obrigatório; até 2048 caracteres; separado por um espaço; ao menos um escopo de API (`resources/validate-scope`, até 128 bytes), salvo `openid` sozinho no destino padrão |
 | `nonce` | obrigatório com `openid` e proibido sem ele; 1 a 512, na mesma forma e preservação do `state` |
 | `code_challenge` | S256: base64url canônico de 32 bytes (43 caracteres) |
 | `code_challenge_method` | exatamente `S256`; a ausência não vira `plain` |
@@ -88,14 +99,15 @@ A query inteira vai até 8192 caracteres, só ASCII visível, sem `#`, com todo 
 
 ## Extensões
 
-- **Recusadas com `invalid_request` quando têm valor**, porque ignorá-las mudaria o fluxo: `request`, `request_uri`, `registration`, `prompt`, `max_age`, `id_token_hint`, `claims`, `claims_locales`, `acr_values`, `authorization_details`, `dpop_jkt`, `trust_chain`, `response_mode` diferente de `query` e `include_granted_scopes` diferente de `false` (o `true` pede ampliação indireta dos escopos).
+- **Recusadas com `invalid_request` quando têm valor**, porque ignorá-las mudaria o fluxo: `request`, `request_uri`, `registration`, `id_token_hint`, `claims`, `authorization_details`, `dpop_jkt`, `trust_chain`, `response_mode` diferente de `query` e `include_granted_scopes` diferente de `false` (o `true` pede ampliação indireta dos escopos).
+- **Controles OIDC** (`prompt`, `max_age`, `acr_values`, `claims_locales`): só com `openid`; sem ele, `invalid_request`. `prompt` aceita `none`, `login`, `consent` e `select_account`, com `none` sozinho; `max_age` é um inteiro de 0 a 2147483647; `claims_locales` não muda o pedido. O efeito de cada um está na [intenção](oauth-intencao.md#controles-de-autenticação-oidc).
 - **Ignoradas**: qualquer outro nome, inclusive `login_hint`, `display` e `ui_locales`. São descartadas em `read-request`.
 
 `verify-resource` não confere ambiente, escopos da API nem escopos permitidos ao cliente, e `evaluate` não confere realm ativo nem acesso da conta: essas decisões são do chamador.
 
 ## O que o caso de uso faz
 
-1. `start!`: `read-request`; ler cliente, API e escopos permitidos com [`poc-idp.oauth.client/read-client`](recursos-e-escopos.md#leitura-para-o-pedido-de-autorização-v016), passando o `client_id` lido e o `resource` do pedido.
+1. `start!`: `read-request`; ler cliente, API e escopos permitidos com [`poc-idp.oauth.client/read-client`](recursos-e-escopos.md#leitura-para-o-pedido-de-autorização-v016), passando o `client_id` lido e a audiência de `requested-audience`.
 2. `evaluate` com a linha `:client`; aceito o pedido, `verify-resource` com a linha `:resource`. As conferências de `:id` e `:realm_id` sobre essa linha repetem os argumentos da leitura: quem restringe o cliente ao realm é a consulta.
 3. Decidir os escopos contra os `:scopes` lidos; recusados, responder `error-location` com `:invalid-scope`. Aceitos, abrir a [intenção](oauth-intencao.md), ainda sem código.
 4. `decide!`: na aprovação, gerar o código; na transação da decisão, gravar o digest dele e montar `success-location` ou `error-location` com o cliente relido. Nem a query-string nem o `Location` vão ao log.

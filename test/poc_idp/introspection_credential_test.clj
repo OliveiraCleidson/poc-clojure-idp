@@ -265,8 +265,8 @@
   (jdbc/with-transaction [tx runtime-ds {:isolation :read-committed}]
     (:redemption_status
      (first (d/query tx
-                     (str "SELECT redemption_status FROM idp_api.redeem_oauth_code_v2("
-                          "?::uuid, ?::uuid, ?::bytea, ?::text, ?::bytea, ?::text, ?::text)")
+                     (str "SELECT redemption_status FROM idp_api.redeem_oauth_code_v4("
+                          "?::uuid, ?::uuid, ?::bytea, ?::text, ?::bytea, ?::text, ?::text, NULL)")
                      realm-id client (it/token-hash secret-text) redirect (new-digest) challenge audience)))))
 
 (defn- client-add!

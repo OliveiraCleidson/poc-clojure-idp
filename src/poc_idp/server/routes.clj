@@ -21,6 +21,14 @@
 (def ^:private authorization-start-path
   #"/realms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/authorize")
 
+(def ^:private mfa-path
+  #"/realms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/mfa")
+
+(defn mfa-realm
+  "O realm de /realms/<uuid>/mfa, com qualquer método, ou nil."
+  [uri]
+  (some-> (re-matches mfa-path (str uri)) second parse-uuid))
+
 (defn token-realm
   "O realm de um POST /realms/<uuid>/token, ou nil em qualquer outro pedido."
   [{:keys [request-method uri]}]
@@ -101,6 +109,12 @@
              (re-matches #"/realms/([^/]+)/(login|session|logout|logout-all|password|recovery|recovery-consume)" uri)]
     [id action]))
 
+(defn password-login?
+  "O POST do login comum, cujo corpo é lido sem wrap-params."
+  [{:keys [request-method uri]}]
+  (boolean (and (= :post request-method)
+                (= "login" (second (realm-action (str uri)))))))
+
 (defn recovery-action?
   "A ação de realm-action é da recuperação de senha?"
   [action]
@@ -161,6 +175,7 @@
   "A rota lê query e corpo por conta própria, sem wrap-params."
   [{:keys [uri] :as request}]
   (boolean (or (authorization-uri? uri)
+               (mfa-realm uri)
                (grants-route uri)
                (token-realm request)
                (management-route request)
@@ -172,6 +187,7 @@
   "O log do pedido registra csrf_match nulo."
   [{:keys [uri] :as request}]
   (boolean (or (authorization-uri? uri)
+               (mfa-realm uri)
                (grants-route uri)
                (token-realm request)
                (management-route request)

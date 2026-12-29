@@ -19,7 +19,8 @@
                  :status 202)))))
 
 (def ^:private recovery-refusals
-  {:invalid-password [400 "Informe o código e a senha nova."]
+  {:password-policy [400 "A nova senha deve ter ao menos 15 caracteres Unicode e não pode ser comum."]
+   :invalid-password [400 "Informe o código e a senha nova."]
    :recovery-refused [403 "Código inválido ou expirado."]})
 
 (defn- recovery-consume-post

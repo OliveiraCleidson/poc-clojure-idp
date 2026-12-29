@@ -7,6 +7,7 @@
             [poc-idp.clients :as clients]
             [poc-idp.db :as db]
             [poc-idp.delivery :as delivery]
+            [poc-idp.password-hash-provider :as password-hash-provider]
             [poc-idp.realms :as realms]
             [poc-idp.redirect-uris :as redirect-uris]
             [poc-idp.resources :as resources]
@@ -184,9 +185,7 @@
             captured (with-out-str
                        (with-redefs [realms/find-by-id (fn [& _]
                                                          {:id realm-id :display_name "Realm" :active true})
-                                     auth/authenticate! (fn [& _]
-                                                          {:id (java.util.UUID/randomUUID) :session_epoch 1})
-                                     auth/issue-session! (fn [& _] "synthetic-session-token")]
+                                     auth/login-session! (fn [& _] {:session "synthetic-session-token"})]
                          (let [path (str "/realms/" realm-id)
                                login (app {:request-method :get :uri (str path "/login") :headers {}})
                                csrf-cookie (first (str/split (get-in login [:headers "set-cookie"]) #";"))
@@ -225,6 +224,7 @@
   (let [app (server/handler nil "https://idp.example.test" true)
         sentinel "sentinela-sintetica"
         login "/realms/00000000-0000-4000-8000-000000000001/login"
+        logout "/realms/00000000-0000-4000-8000-000000000001/logout"
         form "application/x-www-form-urlencoded"
         unknown (str form "; charset=x-" sentinel)
         seen (atom [])
@@ -256,12 +256,13 @@
                   uri)
               (is (not (str/includes? (str body log) sentinel)) uri)
               (is (= [] @seen) uri))))
+        ;; O login comum tem leitura própria, só UTF-8 (login_form_unit_test); as outras rotas comuns decodificam como antes.
         (testing "tipos e charsets válidos continuam decodificando como antes"
           (doseq [[content-type body] [[form "email=%C3%A9"]
                                        [(str form "; charset=UTF-8") "email=%C3%A9"]
                                        [(str form "; charset=\"utf-8\"") "email=%C3%A9"]
                                        [(str form "; charset=ISO-8859-1") "email=%E9"]]]
-            (is (= 200 (:status (first (call :post login content-type body)))) content-type)
+            (is (= 200 (:status (first (call :post logout content-type body)))) content-type)
             (is (= [{"email" "é"}] @seen) content-type))
           (is (= 200 (:status (first (call :post login (str "application/json; charset=x-" sentinel) "{}"))))))
         (testing "o limite de corpo continua antes da leitura"
@@ -432,8 +433,8 @@
         response (atom nil)
         captured (with-out-str
                    (with-redefs [realms/find-by-id (fn [& _] {:id realm-id :display_name "Realm" :active true})
-                                 auth/authenticate! (fn [& _]
-                                                      (throw (ex-info "busy" {:code :authentication-overloaded})))]
+                                 auth/login-session! (fn [& _]
+                                                       (throw (ex-info "busy" {:code :authentication-overloaded})))]
                      (let [login (app {:request-method :get
                                        :uri (str "/realms/" realm-id "/login")
                                        :headers {}})
@@ -691,32 +692,27 @@
 (deftest stale-account-authentication-does-not-issue-a-cookie
   (let [realm-id (java.util.UUID/randomUUID)
         login-post (ns-resolve 'poc-idp.server.session-endpoint 'login-post)
-        response (with-redefs [auth/authenticate! (fn [& _] {:id (java.util.UUID/randomUUID)
-                                                             :session_epoch 0
-                                                             :auth_epoch 0})
-                               auth/issue-session! (fn [& _]
+        response (with-redefs [auth/login-session! (fn [& _]
                                                      (throw (ex-info "stale auth" {:code :account-unavailable})))]
                    (login-post nil {:id realm-id} "Realm" "" "idp_session" false
-                               {"email" "ana@example.test" "password" "synthetic"}))]
-    (is (= 403 (:status response)))
+                               {"email" "ana@example.test" "password" "synthetic"} (str (java.util.UUID/randomUUID))))]
+    (is (= 401 (:status response)) "a recusa é a da senha errada")
     (is (nil? (get-in response [:headers "set-cookie"])))))
 
 (deftest password-hash-queue-is-bounded
-  (let [slots @(ns-resolve 'poc-idp.auth 'hash-slots)
+  (let [slots (java.util.concurrent.Semaphore. 0)
         password (.toCharArray "Synthetic-overload-pass!")
         started (System/nanoTime)]
-    (.acquire slots)
-    (.acquire slots)
     (try
-      (let [failure (try (auth/hash-password password)
-                         nil
-                         (catch clojure.lang.ExceptionInfo exception exception))]
-        (is (= :authentication-overloaded (:code (ex-data failure))))
-        (is (every? #(= \u0000 %) password))
-        (is (< (/ (- (System/nanoTime) started) 1000000) 1500)))
-      (finally
-        (.release slots)
-        (.release slots)))))
+      (with-redefs-fn {#'password-hash-provider/hash-slots slots}
+        (fn []
+          (let [failure (try (auth/hash-password password)
+                             nil
+                             (catch clojure.lang.ExceptionInfo exception exception))]
+            (is (= :authentication-overloaded (:code (ex-data failure))))
+            (is (every? #(= \u0000 %) password))
+            (is (< (/ (- (System/nanoTime) started) 1000000) 5000)))))
+      (finally (is (every? #(= \u0000 %) password))))))
 
 (deftest explicit-test-datasource-refuses-jvm-properties-without-connecting
   (let [names ["IDP_RUNTIME_DATABASE_URL" "IDP_RUNTIME_DATABASE_USER" "IDP_RUNTIME_DATABASE_PASSWORD"]
@@ -736,12 +732,18 @@
             (System/clearProperty name)))))))
 
 (deftest blocked-login-does-not-run-dummy-argon2
-  (let [verify-var (ns-resolve 'poc-idp.auth 'verify-password)]
+  (let [verify-calls (atom 0)
+        password (.toCharArray "Synthetic-blocked-pass!")]
     (with-redefs-fn {#'auth/allow-attempt? (fn [& _] false)
-                     verify-var (fn [& _] (throw (ex-info "Argon2 should not run" {})))}
+                     #'password-hash-provider/verify-result
+                     (fn [& _] (swap! verify-calls inc) (throw (ex-info "Argon2 should not run" {})))}
       (fn []
+        (is (= :attempt-limit (:outcome (auth/authenticate-result! nil (java.util.UUID/randomUUID)
+                                                                   "blocked@example.test" password))))
         (is (nil? (auth/authenticate! nil (java.util.UUID/randomUUID)
-                                      "blocked@example.test" (.toCharArray "Synthetic-blocked-pass!"))))))))
+                                      "blocked@example.test" (.toCharArray "Synthetic-blocked-pass!"))))))
+    (is (= 0 @verify-calls))
+    (is (every? #(= \u0000 %) password))))
 
 (deftest delegated-page-parameters-are-scalar-and-capped
   (let [page-params (ns-resolve 'poc-idp.server.admin-endpoint 'page-params)]

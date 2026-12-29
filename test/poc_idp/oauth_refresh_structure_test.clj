@@ -47,11 +47,11 @@
     code))
 
 (defn- redeem!
-  "Resgate v3 confirmado: [status indicador-de-refresh]."
+  "Resgate confirmado pela V4 com digest de refresh, que aplica a V3: [status indicador-de-refresh]."
   [runtime-ds {:keys [realm-id client] :as fx} code refresh]
   (jdbc/with-transaction [tx runtime-ds {:isolation :read-committed}]
     (-> (d/query tx
-                 (str "SELECT redemption_status, refresh_created FROM idp_api.redeem_oauth_code_v3("
+                 (str "SELECT redemption_status, refresh_created FROM idp_api.redeem_oauth_code_v4("
                       "?::uuid, ?::uuid, ?::bytea, ?::text, ?::bytea, ?::text, NULL, ?::bytea)")
                  realm-id client (it/token-hash (:secret fx)) redirect (it/token-hash code) challenge
                  (it/token-hash refresh))

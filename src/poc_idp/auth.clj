@@ -1,27 +1,26 @@
 (ns poc-idp.auth
   (:require [clojure.string :as str]
+            [poc-idp.credential :as credential]
+            [poc-idp.password-policy :as password-policy]
+            [poc-idp.password-hash-provider :as password-hash-provider]
             [poc-idp.db :as db]
+            [poc-idp.login-verification :as login-verification]
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs])
-  (:import [de.mkammerer.argon2 Argon2Factory Argon2Factory$Argon2Types]
-           [java.security MessageDigest SecureRandom]
+  (:import [java.security MessageDigest SecureRandom]
            [java.sql Connection]
            [java.util Base64 Locale UUID]
-           [java.util.concurrent Semaphore TimeUnit]
            [javax.sql DataSource]))
 
 (def ^:private random (SecureRandom.))
-(def ^:private hash-slots (Semaphore. 2))
-(def ^:private argon-iterations 3)
-(def ^:private argon-memory-kib 65536)
+
+(declare require-silent-parameters!)
 
 (defn- realms-id [value]
   (if (instance? UUID value)
     value
     (try (UUID/fromString value)
          (catch Exception _ (throw (ex-info "UUID inválido" {:code :invalid-uuid}))))))
-
-(defn- argon [] (Argon2Factory/create Argon2Factory$Argon2Types/ARGON2id))
 
 (defn lock-realm! [tx realm-id]
   (jdbc/execute-one! tx ["SELECT pg_advisory_xact_lock(hashtextextended(?, 0))" (str realm-id)]))
@@ -42,44 +41,28 @@
        (catch clojure.lang.ExceptionInfo _ false)))
 
 (defn hash-password [^chars password]
-  (when (or (nil? password) (zero? (alength password)))
-    (throw (ex-info "Senha vazia" {:code :invalid-password})))
-  (when-not (.tryAcquire hash-slots 250 TimeUnit/MILLISECONDS)
-    (java.util.Arrays/fill password \u0000)
-    (throw (ex-info "Serviço de autenticação ocupado" {:code :authentication-overloaded})))
   (try
-    (let [hasher (argon)]
-      (try (.hash hasher argon-iterations argon-memory-kib 1 password)
-           (finally (.wipeArray hasher password))))
-    (finally (.release hash-slots))))
-
-(defn- verify-password [encoded ^chars password]
-  (when-not (.tryAcquire hash-slots 250 TimeUnit/MILLISECONDS)
-    (java.util.Arrays/fill password \u0000)
-    (throw (ex-info "Serviço de autenticação ocupado" {:code :authentication-overloaded})))
-  (try
-    (let [hasher (argon)]
-      (try
-        (if encoded (.verify hasher encoded password)
-            (do (.hash hasher argon-iterations argon-memory-kib 1 password) false))
-        (finally (.wipeArray hasher password))))
-    (finally (.release hash-slots))))
+    (password-policy/require-valid! password)
+    (password-hash-provider/hash-password password)
+    (finally (credential/wipe! password))))
 
 (defn provision! [ds realm-id email password]
-  (let [realm-id (realms-id realm-id)
-        email (normalize-email email)
-        password-hash (hash-password password)
-        user-id (UUID/randomUUID)]
-    (jdbc/with-transaction [tx ds]
-      (lock-realm! tx realm-id)
-      (when-not (jdbc/execute-one! tx ["SELECT id FROM realms WHERE id = ? AND active = TRUE" realm-id])
-        (throw (ex-info "Realm indisponível" {:code :not-found})))
-      (or (jdbc/execute-one! tx
-                             ["INSERT INTO realm_users (id, realm_id, email, password_hash) VALUES (?, ?, ?, ?) ON CONFLICT (realm_id, email) DO NOTHING RETURNING id"
-                              user-id realm-id email password-hash]
-                             {:builder-fn rs/as-unqualified-lower-maps})
-          (jdbc/execute-one! tx ["SELECT id FROM realm_users WHERE realm_id = ? AND email = ?" realm-id email]
-                             {:builder-fn rs/as-unqualified-lower-maps})))))
+  (try
+    (let [realm-id (realms-id realm-id)
+          email (normalize-email email)
+          password-hash (hash-password password)
+          user-id (UUID/randomUUID)]
+      (jdbc/with-transaction [tx ds]
+        (lock-realm! tx realm-id)
+        (when-not (jdbc/execute-one! tx ["SELECT id FROM realms WHERE id = ? AND active = TRUE" realm-id])
+          (throw (ex-info "Realm indisponível" {:code :not-found})))
+        (or (jdbc/execute-one! tx
+                               ["INSERT INTO realm_users (id, realm_id, email, password_hash) VALUES (?, ?, ?, ?) ON CONFLICT (realm_id, email) DO NOTHING RETURNING id"
+                                user-id realm-id email password-hash]
+                               {:builder-fn rs/as-unqualified-lower-maps})
+            (jdbc/execute-one! tx ["SELECT id FROM realm_users WHERE realm_id = ? AND email = ?" realm-id email]
+                               {:builder-fn rs/as-unqualified-lower-maps}))))
+    (finally (credential/wipe! password))))
 
 (defn allow-attempt? [ds realm-id email]
   (let [row (jdbc/execute-one! ds
@@ -88,30 +71,143 @@
                                {:builder-fn rs/as-unqualified-lower-maps})]
     (<= (:attempts row) 5)))
 
+(defn authenticate-result!
+  "Internal integration result. Login may request a conditional update candidate; account absence and bad password share an outcome."
+  ([ds realm-id email password] (authenticate-result! ds realm-id email password {}))
+  ([ds realm-id email password {:keys [rehash?]}]
+   (try
+     (let [realm-id (realms-id realm-id)]
+       (if-not (valid-email? email)
+         (do (password-hash-provider/verify-result nil password) {:outcome :invalid-credentials})
+         (let [email (normalize-email email)]
+           (if-not (allow-attempt? ds realm-id email)
+             {:outcome :attempt-limit}
+             (let [user (jdbc/execute-one! ds
+                                           ["SELECT u.id, u.realm_id, u.password_hash, u.auth_epoch, r.session_epoch FROM realm_users u JOIN realms r ON r.id = u.realm_id WHERE u.realm_id = ? AND u.email = ? AND u.active = TRUE AND r.active = TRUE"
+                                            realm-id email]
+                                           {:builder-fn rs/as-unqualified-lower-maps})
+                   result (password-hash-provider/verify-result (:password_hash user) password (boolean rehash?))]
+               (if (and user (:valid? result))
+                 (cond-> {:outcome :authenticated :account (dissoc user :password_hash)}
+                   (:password-hash-update result)
+                   (assoc :rehash-context {:realm-id realm-id
+                                           :user-id (:id user)
+                                           :auth-epoch (:auth_epoch user)
+                                           :session-epoch (:session_epoch user)
+                                           :verified-password-hash (:verified-password-hash result)
+                                           :password-hash-update (:password-hash-update result)}))
+                 {:outcome :invalid-credentials}))))))
+     (finally (credential/wipe! password)))))
+
 (defn authenticate! [ds realm-id email password]
-  (let [realm-id (realms-id realm-id)]
-    (try
-      (if-not (valid-email? email)
-        (do (verify-password nil password) nil)
-        (let [email (normalize-email email)]
-          (if-not (allow-attempt? ds realm-id email)
-            nil
-            (let [user (jdbc/execute-one! ds
-                                          ["SELECT u.id, u.password_hash, u.auth_epoch, r.session_epoch FROM realm_users u JOIN realms r ON r.id = u.realm_id WHERE u.realm_id = ? AND u.email = ? AND u.active = TRUE AND r.active = TRUE"
-                                           realm-id email]
-                                          {:builder-fn rs/as-unqualified-lower-maps})
-                  password-valid? (verify-password (:password_hash user) password)]
-              (when (and user password-valid?) user)))))
-      (finally (when password (java.util.Arrays/fill ^chars password \u0000))))))
+  (let [{:keys [account outcome]} (authenticate-result! ds realm-id email password)]
+    (when (= :authenticated outcome) account)))
 
 (defn- digest [^String token]
   (.digest (MessageDigest/getInstance "SHA-256") (.getBytes token "UTF-8")))
 
+(defn- new-session-token []
+  (let [token-bytes (byte-array 32)]
+    (.nextBytes random token-bytes)
+    (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) token-bytes)))
+
+(defn- issue-login-session! [ds account rehash-context correlation bind!]
+  (let [realm-id (:realm_id account)
+        user-id (:id account)
+        token (new-session-token)
+        token-hash (digest token)]
+    (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+      (lock-realm! tx realm-id)
+      (let [realm (jdbc/execute-one! tx ["SELECT session_epoch FROM realms WHERE id = ? AND active = TRUE" realm-id]
+                                     {:builder-fn rs/as-unqualified-lower-maps})
+            current (jdbc/execute-one! tx ["SELECT id, password_hash, auth_epoch FROM realm_users WHERE realm_id = ? AND id = ? AND active = TRUE"
+                                           realm-id user-id]
+                                       {:builder-fn rs/as-unqualified-lower-maps})]
+        (when-not (and realm current
+                       (= (:session_epoch account) (:session_epoch realm))
+                       (= (:auth_epoch account) (:auth_epoch current)))
+          (throw (ex-info "Conta indisponível" {:code :account-unavailable})))
+        (when-not (jdbc/execute-one! tx
+                                     ["INSERT INTO realm_sessions (token_hash, realm_id, user_id, idle_expires_at, absolute_expires_at) VALUES (?, ?, ?, statement_timestamp() + interval '30 minutes', statement_timestamp() + interval '8 hours') RETURNING token_hash"
+                                      token-hash realm-id user-id]
+                                     {:builder-fn rs/as-unqualified-lower-maps})
+          (throw (ex-info "Conta indisponível" {:code :account-unavailable})))
+        ;; Vínculo ao pedido que exige autenticação própria: mesma transação, depois do INSERT e antes do rehash.
+        (when (and bind! (not (bind! tx token-hash)))
+          (throw (ex-info "Tentativa de login superada" {:code :login-attempt-superseded})))
+        ;; A same-epoch PHC change can only be a competing rehash; keep the authenticated login and discard ours.
+        (when (and rehash-context
+                   (= (:verified-password-hash rehash-context) (:password_hash current)))
+          (require-silent-parameters! tx)
+          (let [result (jdbc/execute-one! tx
+                                          ["SELECT rehash_status FROM idp_api.rehash_password_for_login(?::uuid, ?::text, ?::uuid, ?::bigint, ?::text, ?::uuid)"
+                                           realm-id token user-id (:auth_epoch account)
+                                           (:password-hash-update rehash-context) correlation]
+                                          {:builder-fn rs/as-unqualified-lower-maps})]
+            (when-not (= "ok" (:rehash_status result))
+              (throw (ex-info "Sessão indisponível" {:code :account-unavailable})))))))
+    {:account account :session token}))
+
+(defn code-sent?
+  "Há segundo fator a conferir? Ausente ou literalmente vazio é login por senha; qualquer outro valor, inclusive só
+  espaços, é código. Único ponto dessa escolha."
+  [code]
+  (not (contains? #{nil ""} code)))
+
+(defn- binding-valid? [binding]
+  (and (map? binding)
+       (= #{:intent-id :cookie-hash :attempt} (set (keys binding)))
+       (uuid? (:intent-id binding))
+       (bytes? (:cookie-hash binding))
+       (= 32 (alength ^bytes (:cookie-hash binding)))
+       (uuid? (:attempt binding))))
+
+(defn- options-valid?
+  "Com código exige o verificador, recusa a chave :bind! mesmo nil e só aceita :mfa-binding completo. Sem código não há
+  o que publicar vinculado, e a chave :mfa-binding é recusada."
+  [{:keys [code verifier mfa-binding] :as options}]
+  (let [bound? (contains? options :mfa-binding)]
+    (if (code-sent? code)
+      (and (some? verifier)
+           (not (contains? options :bind!))
+           (or (not bound?) (binding-valid? mfa-binding)))
+      (not bound?))))
+
+(defn- issue-factor-session!
+  "Depois da senha: cobra e confere o código no verificador e publica a sessão num só comando. nil é recusa."
+  [{:keys [datasource encryption-key]} account code clock mfa-binding]
+  (when-let [{:keys [credential-id step]} (login-verification/verify-code! datasource encryption-key account code clock)]
+    (let [token (new-session-token)]
+      (when (login-verification/publish-session! datasource account credential-id step (digest token) mfa-binding)
+        {:account account :session token}))))
+
+(defn login-session!
+  "Verifica a senha e abre sessão; o PHC validado fica apenas no contexto interno do rehash opcional. Devolve nil na
+  recusa e zera a senha em qualquer resultado. Opções de composição interna:
+
+  :code        código do segundo fator, conforme code-sent?. Sem :verifier, recusa sem consultar conta nem senha. Com
+               ele, a senha é conferida sem rehash antes de o fator ser cobrado.
+  :verifier    o mapa de poc-idp.mfa-pool/open!. :clock devolve os milissegundos UTC; por padrão, o do sistema.
+  :bind!       só sem código: recebe a transação e o digest da sessão inserida, sob a trava do realm; devolver falso
+               desfaz a sessão, dispensa o rehash e lança :login-attempt-superseded.
+  :mfa-binding só com código: {:intent-id :cookie-hash :attempt}, publicado junto da sessão."
+  ([ds realm-id email password correlation]
+   (login-session! ds realm-id email password correlation {}))
+  ([ds realm-id email password correlation {:keys [code verifier clock bind! mfa-binding] :as options}]
+   (try
+     (when (options-valid? options)
+       (let [factor? (code-sent? code)
+             {:keys [account outcome rehash-context]}
+             (authenticate-result! ds realm-id email password {:rehash? (not factor?)})]
+         (when (= :authenticated outcome)
+           (if factor?
+             (issue-factor-session! verifier account code (or clock #(System/currentTimeMillis)) mfa-binding)
+             (issue-login-session! ds account rehash-context correlation bind!)))))
+     (finally (credential/wipe! password)))))
+
 (defn issue-session! [ds realm-id user-id expected-epoch expected-auth-epoch]
   (let [realm-id (realms-id realm-id)
-        token-bytes (byte-array 32)
-        _ (.nextBytes random token-bytes)
-        token (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) token-bytes)
+        token (new-session-token)
         hash (digest token)]
     (jdbc/with-transaction [tx ds {:isolation :read-committed}]
       (lock-realm! tx realm-id)
@@ -233,7 +329,7 @@
 
 ;; Alcance do delegado: contas comuns do realm. Vale para consulta, página e total.
 (def ^:private managed-accounts
-  "SELECT u.id, u.email, u.active, u.created_at FROM realm_users u WHERE u.realm_id = ? AND NOT EXISTS (SELECT 1 FROM realm_administrators a WHERE a.realm_id = u.realm_id AND a.user_id = u.id)")
+  "SELECT u.id, u.email, u.active, u.created_at FROM realm_users u WHERE u.realm_id = ? AND NOT EXISTS (SELECT 1 FROM realm_administrators a WHERE a.realm_id = u.realm_id AND a.user_id = u.id) AND NOT idp_installation.is_installation_admin(u.realm_id, u.id)")
 
 (defn delegated-get [ds realm-id token target]
   (as-administrator
@@ -334,7 +430,8 @@
   [ds realm-id token ^chars current-password ^chars new-password correlation]
   (try
     (let [realm-id (realms-id realm-id)]
-      (when (or (zero? (alength current-password)) (zero? (alength new-password)))
+      (password-policy/require-valid! new-password)
+      (when (zero? (alength current-password))
         (throw (ex-info "Senha vazia" {:code :invalid-password})))
       (require-session! token)
       (let [{:keys [id email]} (current-session ds realm-id token)
@@ -355,8 +452,8 @@
                 (throw (ex-info "Troca de senha recusada" {:code (keyword (str/replace status "_" "-"))})))
               {:sessions_revoked (:change_sessions_revoked row)})))))
     (finally
-      (java.util.Arrays/fill current-password \u0000)
-      (java.util.Arrays/fill new-password \u0000))))
+      (credential/wipe! current-password)
+      (credential/wipe! new-password))))
 
 ;; --- recuperação de senha -----------------------------------------------------
 
@@ -388,8 +485,7 @@
   (try
     (let [realm-id (realms-id realm-id)
           refused #(ex-info "Código recusado" {:code :recovery-refused})]
-      (when (zero? (alength new-password))
-        (throw (ex-info "Senha vazia" {:code :invalid-password})))
+      (password-policy/require-valid! new-password)
       (when-not (and (re-matches recovery-code-pattern code) (check-recovery! ds realm-id code))
         (throw (refused)))
       (let [new-hash (hash-password new-password)]
@@ -403,7 +499,7 @@
               (throw (refused)))
             {:sessions_revoked (:consume_sessions_revoked row)}))))
     (finally
-      (java.util.Arrays/fill new-password \u0000))))
+      (credential/wipe! new-password))))
 
 ;; --- auditoria ----------------------------------------------------------------
 

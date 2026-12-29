@@ -37,26 +37,47 @@
     (require-silent-parameters! tx)
     (jdbc/execute-one! tx sql-params rows)))
 
+(defn- text-array [values]
+  (when (seq values) (into-array String values)))
+
 (defn open!
   "Grava o pedido aceito pela borda, por 5 minutos, ligado ao cookie opaco único do pedido. request é o :request de
   evaluate e registered o retorno de client/read-client que o sustentou; o banco revalida tudo depois da trava.
+  :prompt, :max-age e :acr-values são gravados junto; acr_values só como preferência, na ordem recebida.
 
   {:status :ok :intent-id uuid :expires-at Instant}, {:status :unavailable} ou {:status :limit}."
   [ds realm-id cookie request registered]
   (if-let [cookie-hash (digest cookie)]
-    (let [{:keys [client-id redirect-uri state openid? nonce code-challenge scopes]} request
-          row (call! ds [(str "SELECT intent_status, intent_id, intent_expires_at FROM idp_api.open_oauth_intent("
-                              "?::uuid, ?::uuid, ?::uuid, ?::uuid, ?::text, ?::text, ?::boolean, ?::text, ?::text, "
-                              "?::text[], ?::bytea)")
-                         realm-id (get-in registered [:client :application_id]) client-id
-                         (get-in registered [:resource :id]) redirect-uri state openid? nonce code-challenge
-                         (into-array String (sort scopes)) cookie-hash])]
+    (let [{:keys [client-id redirect-uri state openid? nonce code-challenge scopes prompt max-age acr-values]} request
+          ;; Só o pedido com controles usa a entrada da V030; os demais seguem na da V017.
+          controls? (boolean (or prompt max-age acr-values))
+          row (call! ds (into [(str "SELECT intent_status, intent_id, intent_expires_at FROM idp_api."
+                                    (if controls? "open_oauth_intent_v2" "open_oauth_intent")
+                                    "(?::uuid, ?::uuid, ?::uuid, ?::uuid, ?::text, ?::text, ?::boolean, ?::text, "
+                                    "?::text, ?::text[], ?::bytea"
+                                    (when controls? ", ?::text[], ?::integer, ?::text[]")
+                                    ")")
+                               realm-id (get-in registered [:client :application_id]) client-id
+                               (get-in registered [:resource :id]) redirect-uri state openid? nonce code-challenge
+                               (into-array String (sort scopes)) cookie-hash]
+                              (when controls? [(text-array (sort prompt)) max-age (text-array acr-values)])))]
       (if (= "ok" (:intent_status row))
         {:status :ok
          :intent-id (:intent_id row)
          :expires-at (.toInstant ^Timestamp (:intent_expires_at row))}
         {:status (status (:intent_status row))}))
     unavailable))
+
+(defn check-silent!
+  "prompt=none: o que falta para atender sem tela o pedido já conferido pela borda, sem gravar intenção, gastar prova
+  nem tocar a sessão. session é o valor do cookie, ou nil. :login-required, :consent-required, :access-denied ou
+  :unavailable."
+  [ds realm-id request registered session]
+  (status (:silent (call! ds [(str "SELECT idp_api.check_oauth_silent(?::uuid, ?::uuid, ?::uuid, ?::uuid, ?::text, "
+                                   "?::text[], ?::bytea, ?::integer) AS silent")
+                              realm-id (get-in registered [:client :application_id]) (:client-id request)
+                              (get-in registered [:resource :id]) (:redirect-uri request)
+                              (into-array String (sort (:scopes request))) (digest session) (:max-age request)]))))
 
 (defn- prepare!
   "Com sessão é o consentimento, que tem função própria e a coluna intent_refresh_enabled a mais."
@@ -119,6 +140,33 @@
      (when (and intent-id cookie-hash proof-hash)
        (:consumed (call! ds ["SELECT idp_api.consume_oauth_login_proof(?::uuid, ?::uuid, ?::bytea, ?::bytea) AS consumed"
                              realm-id intent-id cookie-hash proof-hash]))))))
+
+(defn reserve-login-attempt!
+  "Como consume-login-proof! e, na mesma transação confirmada, reserva a tentativa deste login, que supera qualquer
+  anterior do pedido. nil quando a prova não vale. :attempt é o uuid a vincular à sessão, acompanhado de :cookie-hash, o
+  digest do cookie conferido aqui; ou nil quando o pedido não exige autenticação própria."
+  [ds realm-id {:keys [intent-id cookie proof]}]
+  (let [cookie-hash (digest cookie)
+        proof-hash (digest proof)]
+    (when (and intent-id cookie-hash proof-hash)
+      (let [row (call! ds [(str "SELECT login_consumed, login_attempt "
+                                "FROM idp_api.consume_oauth_login_attempt(?::uuid, ?::uuid, ?::bytea, ?::bytea)")
+                           realm-id intent-id cookie-hash proof-hash])]
+        (when (:login_consumed row)
+          (if-let [attempt (:login_attempt row)]
+            {:attempt attempt :cookie-hash cookie-hash}
+            {:attempt nil}))))))
+
+(defn bind-login-session!
+  "Na transação tx que cria a sessão, depois do último fator: vincula session-hash, o digest dela, ao pedido se a
+  tentativa reservada ainda é a vigente e o pedido vale. cookie-hash é o da reserva. false manda o chamador desfazer a
+  sessão."
+  [^Connection tx realm-id intent-id cookie-hash attempt session-hash]
+  (require-silent-parameters! tx)
+  (boolean
+   (:bound (jdbc/execute-one! tx ["SELECT idp_api.bind_oauth_login_session(?::uuid, ?::uuid, ?::bytea, ?::uuid, ?::bytea) AS bound"
+                                  realm-id intent-id cookie-hash attempt session-hash]
+                              rows))))
 
 (defn- decide!
   "Decide na transação do chamador, sem confirmar. A trava do realm fica com ela até o fim."

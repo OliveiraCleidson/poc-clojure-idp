@@ -37,8 +37,11 @@
    :nonce nonce
    :jti (UUID/fromString "4e5f6071-8293-4eaf-80b1-324c5d6e7f80")
    :issued-at (Instant/parse "2026-01-02T03:04:05.987Z")
-   :intent-id (UUID/fromString "5f607182-93a4-4fb0-91c2-435d6e7f8091")})
+   :intent-id (UUID/fromString "5f607182-93a4-4fb0-91c2-435d6e7f8091")
+   :auth-time (Instant/parse "2026-01-02T01:00:00.654Z")
+   :second-factor? false})
 (def ^:private iat 1767323045)
+(def ^:private auth-time 1767315600)
 
 (def ^:private generated
   (delay (vec (repeatedly 3 #(.generate (RSAKeyGenerator. 2048))))))
@@ -135,11 +138,55 @@
               access))
     (holds (= {"alg" "RS256" "typ" "JWT" "kid" (thumbprint 0)} id-header))
     (holds (= {"iss" issuer "sub" (str (:sub grant)) "aud" (str (:client-id grant)) "iat" iat "exp" (+ iat 300)
-               "nonce" nonce}
+               "nonce" nonce "auth_time" auth-time "acr" "urn:poc-idp:acr:pwd" "amr" ["pwd"]}
               id))
     (testing "tipo e audiência separam os dois tokens"
       (holds (not= (get access-header "typ") (get id-header "typ")))
       (holds (not= (get access "aud") (get id "aud"))))))
+
+(deftest the-id-token-states-the-proven-authentication-and-the-access-token-does-not
+  (let [signing-keys (loaded {(file realm-a) (jwks (private-fields 0))})
+        listed (published signing-keys realm-a)
+        sign (signing/signer signing-keys origin realm-a)
+        issued (fn [overrides]
+                 (let [response (sign (merge grant overrides))]
+                   [(second (opened (get response "access_token") listed))
+                    (second (opened (get response "id_token") listed))]))
+        [password-access password-id] (issued {})
+        [factor-access factor-id] (issued {:second-factor? true})
+        later (second (issued {:issued-at (Instant/parse "2026-01-02T09:00:00Z")}))
+        profile (juxt #(get % "auth_time") #(get % "acr") #(get % "amr"))]
+    (holds (= [auth-time "urn:poc-idp:acr:pwd" ["pwd"]] (profile password-id)))
+    (holds (= [auth-time "urn:poc-idp:acr:pwd-totp" ["pwd" "otp"]] (profile factor-id)))
+    (testing "auth_time é o da autenticação, não o da emissão"
+      (holds (not= (get password-id "auth_time") (get password-id "iat")))
+      (holds (= auth-time (get later "auth_time")))
+      (holds (not= (get password-id "iat") (get later "iat"))))
+    (testing "a prova de fator não muda o token de acesso"
+      (holds (= password-access factor-access))
+      (holds (not-any? #(contains? password-access %) ["auth_time" "acr" "amr"])))))
+
+(deftest a-code-id-token-without-authentication-evidence-is-refused-before-any-signature
+  (let [signing-keys (loaded {(file realm-a) (jwks (private-fields 0))})
+        sign (signing/signer signing-keys origin realm-a)
+        signatures (atom 0)]
+    (with-redefs-fn {(ns-resolve 'poc-idp.oauth.signing 'sign) (fn [& _] (swap! signatures inc) "assinado")}
+      (fn []
+        (doseq [redeemed [(dissoc grant :auth-time)
+                          (dissoc grant :second-factor?)
+                          (dissoc grant :auth-time :second-factor?)
+                          (assoc grant :auth-time nil)
+                          (assoc grant :auth-time auth-time)
+                          (assoc grant :auth-time (str (:auth-time grant)))
+                          (assoc grant :second-factor? nil)
+                          (assoc grant :second-factor? "false")]]
+          (holds (= :grant-not-signable (:code (ex-data (thrown #(sign redeemed)))))))
+        (holds (zero? @signatures))
+        (testing "o OAuth puro e o giro não dependem da evidência"
+          (let [bare (dissoc grant :auth-time :second-factor?)]
+            (holds (map? (sign (assoc bare :openid? false :nonce nil))))
+            (holds (map? (sign (assoc bare :issuance-kind :refresh :nonce nil))))
+            (holds (= 2 @signatures))))))))
 
 (deftest refresh-issuance-signs-only-an-access-token-with-a-distinct-text-jti
   (let [signing-keys (loaded {(file realm-a) (jwks (private-fields 0))})

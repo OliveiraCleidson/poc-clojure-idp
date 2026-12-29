@@ -73,7 +73,7 @@
 
 (defn- install! [root database login]
   (bootstrap! database login)
-  (migrate! database)
+  (migrate! database (url-of database (str "options=-c%20idp.runtime_login%3D" login)))
   (sql! root (str "GRANT USAGE ON SCHEMA public TO " login) (fixture "test/fixtures/grants.sql" database login)))
 
 (defn- people!
@@ -399,6 +399,14 @@
        (catch SQLException exception
          [(.getSQLState exception) (.getMessage exception)])))
 
+(def ^:private legacy-redemption
+  ["idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text)"
+   "idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)"
+   "idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"])
+
+(defn- executes? [root role routine]
+  (:allowed (first (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" role routine))))
+
 (deftest alternative-runtime-login-is-protected-only-after-bootstrap
   (let [database "poc_idp_alt_login_test"
         login "idp_web_alt"
@@ -412,6 +420,14 @@
           (sql! root (str "ALTER DATABASE " database " SET log_statement = 'all'"))
           (let [runtime {:url (url-of database) :user login :password password}
                 {:keys [ana bruno token] :as people} (people! database runtime)]
+            (is (= [{:allowed true}]
+                   (d/query root "SELECT has_schema_privilege(?, 'idp_installation', 'USAGE') AS allowed" login)))
+            (is (= [{:allowed false}]
+                   (d/query root "SELECT has_schema_privilege('idp_runtime', 'idp_installation', 'USAGE') AS allowed")))
+            (is (= [{:allowed true}]
+                   (d/query root "SELECT has_function_privilege(?, 'idp_installation.is_installation_admin(uuid, uuid)', 'EXECUTE') AS allowed" login)))
+            (is (= [{:allowed false}]
+                   (d/query root "SELECT has_function_privilege('idp_runtime', 'idp_installation.is_installation_admin(uuid, uuid)', 'EXECUTE') AS allowed")))
             (assert-protected-connections runtime)
             (with-open [logged-root (d/superuser (url-of database))]
               (with-open [runtime-ds (pool :runtime runtime)]
@@ -424,24 +440,25 @@
                 (is (= [{:allowed true}]
                        (d/query root "SELECT has_function_privilege(?, 'idp_api.accept_invite(uuid, uuid, text, uuid)', 'EXECUTE') AS allowed" login)))
                 (is (= [{:allowed true}]
-                       (d/query root "SELECT has_function_privilege(?, 'idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)', 'EXECUTE') AS allowed" login)))
-                (is (= [{:allowed true}]
                        (d/query root "SELECT has_function_privilege(?, 'idp_api.prepare_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea)', 'EXECUTE') AS allowed" login)))
                 (is (= [{:allowed true}]
                        (d/query root "SELECT has_function_privilege(?, 'idp_api.decide_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea, boolean, bytea)', 'EXECUTE') AS allowed" login)))
-                (doseq [routine ["idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"
-                                 "idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
+                (doseq [routine ["idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
                                  "idp_api.authenticate_oauth_resource(uuid, uuid, bytea)"
                                  "idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid)"
                                  "idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid)"
+                                 "idp_api.redeem_oauth_code_v4(uuid, uuid, bytea, text, bytea, text, text, bytea)"
                                  "idp_api.issue_service_access(uuid, uuid, bytea, text, text, bytea, uuid)"
-                                 "idp_api.manage_application(uuid, uuid, bytea, text, text, uuid, text, uuid, integer, integer, uuid)"]]
+                                 "idp_api.manage_application(uuid, uuid, bytea, text, text, uuid, text, uuid, integer, integer, uuid)"
+                                 "idp_api.read_active_assertion_key(uuid, uuid, text)"]]
                   (is (= [{:allowed true}]
                          (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" login routine))
                       routine)
                   (is (= [{:allowed false}]
                          (d/query root "SELECT has_function_privilege('idp_runtime', ?, 'EXECUTE') AS allowed" routine))
-                      routine)))
+                      routine))
+                (doseq [routine legacy-redemption]
+                  (is (false? (executes? root login routine)) routine)))
               (testing "sem a configuração, os parâmetros de log não bastam para o aceite"
                 (let [[state message] (failure #(migrate! database))]
                   (is (= "42501" state))
@@ -671,16 +688,25 @@
   (let [database "poc_idp_v010_runtime_acl_test"
         no-login "idp_runtime_nologin_synthetic"
         alternate "idp_runtime_alt_synthetic"
+        secret "synthetic-alternate-login"
         accept "idp_api.accept_invite(uuid, uuid, text, uuid)"
         change "idp_api.change_password(uuid, text, uuid, bigint, text, uuid)"
         logout "idp_api.logout_all(uuid, text, uuid)"
-        renewal ["idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"
+        rehash "idp_api.rehash_password_for_login(uuid, text, uuid, bigint, text, uuid)"
+        renewal [rehash
                  "idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
                  "idp_api.authenticate_oauth_resource(uuid, uuid, bytea)"
                  "idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid)"
                  "idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid)"
+                 "idp_api.redeem_oauth_code_v4(uuid, uuid, bytea, text, bytea, text, text, bytea)"
                  "idp_api.issue_service_access(uuid, uuid, bytea, text, text, bytea, uuid)"
-                 "idp_api.manage_application(uuid, uuid, bytea, text, text, uuid, text, uuid, integer, integer, uuid)"]
+                 "idp_api.manage_application(uuid, uuid, bytea, text, text, uuid, text, uuid, integer, integer, uuid)"
+                 "idp_api.read_active_assertion_key(uuid, uuid, text)"
+                 "idp_installation.is_installation_admin(uuid, uuid)"
+                 ;; V030: intenção, tentativa de login e prompt=none.
+                 "idp_api.open_oauth_intent_v2(uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea, text[], integer, text[])"
+                 "idp_api.consume_oauth_login_attempt(uuid, uuid, bytea, bytea)" "idp_api.bind_oauth_login_session(uuid, uuid, bytea, uuid, bytea)"
+                 "idp_api.check_oauth_silent(uuid, uuid, uuid, uuid, text, text[], bytea, integer)"]
         acl-state "SELECT proacl::text AS acl FROM pg_proc WHERE oid = 'idp_api.accept_invite(uuid, uuid, text, uuid)'::regprocedure"
         configured-url (fn [login]
                          (url-of database (str "options=-c%20idp.runtime_login%3D" login)))]
@@ -688,36 +714,25 @@
       (sql! root
             "ALTER ROLE idp_operator LOGIN PASSWORD 'synthetic-operator-login'"
             (str "CREATE ROLE " no-login " NOLOGIN")
-            (str "CREATE ROLE " alternate " LOGIN PASSWORD 'synthetic-alternate-login'")))
+            (str "CREATE ROLE " alternate " LOGIN PASSWORD '" secret "'")))
     (try
       (with-database database
         (fn [root]
           (install! root database "idp_runtime")
-          ;; Trocar o login configurado exige retirar do anterior as funções restritas ao runtime.
-          (sql! root (str "REVOKE EXECUTE ON FUNCTION " accept " FROM idp_runtime")
-                (str "REVOKE EXECUTE ON FUNCTION " change " FROM idp_runtime")
-                (str "REVOKE EXECUTE ON FUNCTION " logout " FROM idp_runtime")
-                "REVOKE EXECUTE ON FUNCTION idp_api.request_password_recovery(uuid, text) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.check_password_recovery(uuid, text) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.consume_password_recovery(uuid, text, text, uuid) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.read_oauth_client(uuid, uuid, text) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.open_oauth_intent(uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.prepare_oauth_intent(uuid, uuid, bytea, bytea, bytea) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.consume_oauth_login_proof(uuid, uuid, bytea, bytea) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.decide_oauth_intent(uuid, uuid, bytea, bytea, bytea, boolean, bytea) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.list_oauth_grants(uuid, bytea) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.revoke_oauth_grant(uuid, bytea, uuid, uuid) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.prepare_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.decide_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea, boolean, bytea) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.authenticate_oauth_resource(uuid, uuid, bytea) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.issue_service_access(uuid, uuid, bytea, text, text, bytea, uuid) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.manage_application(uuid, uuid, bytea, text, text, uuid, text, uuid, integer, integer, uuid) FROM idp_runtime")
+          ;; Trocar o login configurado exige retirar do anterior as funções restritas ao runtime: as três do aceite, da
+          ;; senha e do logout, as anteriores abaixo e tudo o que o alternativo recebe adiante.
+          (apply sql! root
+                 "REVOKE USAGE ON SCHEMA idp_installation FROM idp_runtime"
+                 (for [routine (concat [accept change logout] renewal
+                                       ["idp_api.request_password_recovery(uuid, text)" "idp_api.check_password_recovery(uuid, text)"
+                                        "idp_api.consume_password_recovery(uuid, text, text, uuid)" "idp_api.read_oauth_client(uuid, uuid, text)"
+                                        "idp_api.open_oauth_intent(uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea)" "idp_api.prepare_oauth_intent(uuid, uuid, bytea, bytea, bytea)"
+                                        "idp_api.consume_oauth_login_proof(uuid, uuid, bytea, bytea)" "idp_api.decide_oauth_intent(uuid, uuid, bytea, bytea, bytea, boolean, bytea)"
+                                        "idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text)" "idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)"
+                                        "idp_api.list_oauth_grants(uuid, bytea)" "idp_api.revoke_oauth_grant(uuid, bytea, uuid, uuid)"
+                                        "idp_api.prepare_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea)" "idp_api.decide_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea, boolean, bytea)"
+                                        "idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"])]
+                   (str "REVOKE EXECUTE ON FUNCTION " routine " FROM idp_runtime")))
           (doseq [[label login bootstrap-state migrate-state]
                   [["operador configurado" "idp_operator" "42501" "42501"]
                    ["papel sem login" no-login "42501" "42501"]]]
@@ -741,23 +756,38 @@
               (is (= installed (d/query root acl-state)) "bootstrap preserva ACL válida")
               (is (migrate! database (configured-url alternate)))
               (is (= installed (d/query root acl-state)) "migrate preserva ACL válida")
-              (is (= [{:allowed true}]
-                     (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" alternate accept)))
-              (is (= [{:allowed false}]
-                     (d/query root "SELECT has_function_privilege('idp_runtime', ?, 'EXECUTE') AS allowed" logout)))
-              (is (= [{:allowed false}]
-                     (d/query root "SELECT has_function_privilege('idp_runtime', ?, 'EXECUTE') AS allowed"
-                              "idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)"))
-                  "o login anterior não fica com a troca nova")
-              (doseq [routine renewal]
-                (is (= [{:allowed true}]
-                       (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" alternate routine))
-                    routine)
-                (is (= [{:allowed false}]
-                       (d/query root "SELECT has_function_privilege('idp_runtime', ?, 'EXECUTE') AS allowed" routine))
-                    routine))
-              (is (= [{:allowed false}]
-                     (d/query root "SELECT has_function_privilege(?, 'idp_api.oauth_refresh_policy(uuid, uuid)', 'EXECUTE') AS allowed" alternate))
+              (doseq [[role allowed] [[alternate true] ["idp_runtime" false]]]
+                (is (= [{:allowed allowed}]
+                       (d/query root "SELECT has_schema_privilege(?, 'idp_installation', 'USAGE') AS allowed" role))
+                    role))
+              (doseq [[grant revoke expected]
+                      [["GRANT CREATE ON SCHEMA idp_installation TO idp_api_owner"
+                        "REVOKE CREATE ON SCHEMA idp_installation FROM idp_api_owner"
+                        "ACL inesperada no schema idp_installation"]
+                       ["GRANT EXECUTE ON FUNCTION idp_installation.is_installation_admin(uuid, uuid) TO idp_api_owner WITH GRANT OPTION"
+                        "REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION idp_installation.is_installation_admin(uuid, uuid) FROM idp_api_owner"
+                        "ACL inesperada no predicado de titular"]]]
+                (sql! root grant)
+                (let [[state message] (failure #(migrate! database (configured-url alternate)))]
+                  (is (= "42501" state))
+                  (is (str/includes? (str message) expected)))
+                (sql! root revoke))
+              ;; Na mesma base, a matriz do novo login e uma operação real por conexão dele. A intenção não existe.
+              (sql! root (fixture "test/fixtures/grants.sql" database alternate))
+              (with-open [runtime (pool :runtime {:url (url-of database) :user alternate :password secret})]
+                (is (= [{:login alternate :usage_ok true :login_consumed false :login_attempt nil}]
+                       (d/query runtime (str "SELECT session_user::text AS login, "
+                                             "has_schema_privilege('idp_api', 'USAGE') AS usage_ok, "
+                                             "login_consumed, login_attempt FROM idp_api.consume_oauth_login_attempt("
+                                             "gen_random_uuid(), gen_random_uuid(), "
+                                             "decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'))")))))
+              (doseq [routine (concat [accept change logout] renewal)]
+                (is (true? (executes? root alternate routine)) routine)
+                (is (false? (executes? root "idp_runtime" routine)) routine))
+              (doseq [routine legacy-redemption
+                      role ["idp_runtime" alternate]]
+                (is (false? (executes? root role routine)) (str role ", " routine)))
+              (is (false? (executes? root alternate "idp_api.oauth_refresh_policy(uuid, uuid)"))
                   "a política continua só do dono")))))
       (finally
         (with-open [root (d/superuser)]

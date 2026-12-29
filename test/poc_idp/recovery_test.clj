@@ -13,6 +13,7 @@
             [poc-idp.delegation-test :as d]
             [poc-idp.integration-test :as it]
             [poc-idp.migrations :as migrations]
+            [poc-idp.password-hash-provider :as password-hash-provider]
             [poc-idp.protection-test :as protection]
             [poc-idp.realms :as realms]
             [poc-idp.server :as server])
@@ -20,7 +21,8 @@
            [java.net URLEncoder]
            [java.security SecureRandom]
            [java.sql Connection]
-           [java.util Base64 UUID]))
+           [java.util Base64 UUID]
+           [java.util.concurrent CountDownLatch TimeUnit]))
 
 (defn holds
   "Confere sem levar os valores comparados ao relatório."
@@ -901,3 +903,68 @@
       (finally
         (with-open [superuser (d/superuser)]
           (jdbc/execute! superuser [(str "DROP DATABASE " database " WITH (FORCE)")]))))))
+
+(deftest recovery-winning-after-password-verification-discards-login-rehash
+  (with-open [admin-ds (db/datasource :admin)
+              runtime-ds (db/datasource :runtime)
+              issuer (d/connect "RECOVERY")]
+    (let [realm (:id (realms/create! admin-ds (str "Recuperação rehash " (UUID/randomUUID))))
+          weak {:version 19 :iterations 1 :memory-kib 1024 :parallelism 1}
+          account (with-redefs-fn {#'poc-idp.password-hash-provider/parameters weak}
+                    #(d/account! admin-ds realm "rehash-recovery"))
+          prior-token (d/login runtime-ds account)
+          prior-session (auth/session-user runtime-ds realm prior-token)
+          {:keys [code]} (issue! runtime-ds issuer account)
+          entered (CountDownLatch. 1)
+          release (CountDownLatch. 1)
+          candidate? (atom false)
+          verify password-hash-provider/verify-result
+          login auth/login-session!
+          safe-login (fn [& args]
+                       (try (if (login (first args) (second args) (nth args 2) (nth args 3) (last args))
+                              :session :refused)
+                            (catch clojure.lang.ExceptionInfo error
+                              (if (= :account-unavailable (:code (ex-data error)))
+                                :stale-generation
+                                (throw error)))))
+          safe-verify (fn [& args]
+                        (let [result (apply verify args)]
+                          (when (and (:password-hash-update result)
+                                     (compare-and-set! candidate? false true))
+                            (.countDown entered)
+                            (when-not (.await release 30 TimeUnit/SECONDS)
+                              (throw (ex-info "barreira de recuperação não liberada" {:code :test-timeout}))))
+                          result))
+          outcome (with-redefs [password-hash-provider/verify-result safe-verify]
+                    (let [pending (future (safe-login runtime-ds realm (:email account)
+                                                      (.toCharArray ^String (:password account)) (UUID/randomUUID)))]
+                      (try
+                        (let [reached? (.await entered 30 TimeUnit/SECONDS)]
+                          (when-not reached? (.countDown release))
+                          (when reached?
+                            (auth/recover-password! runtime-ds realm code
+                                                    (.toCharArray "Synthetic-recovery-wins-2026") (UUID/randomUUID)))
+                          (.countDown release)
+                          {:reached? reached? :result (deref pending 30000 :timeout)})
+                        (finally
+                          (.countDown release)
+                          (when (= :timeout (deref pending 30000 :timeout))
+                            (future-cancel pending))))))
+          saved-hash (:password_hash (first (it/independent-query
+                                             "SELECT password_hash FROM realm_users WHERE realm_id = ? AND id = ?"
+                                             realm (:id account))))
+          winner (password-hash-provider/verify-result saved-hash
+                                                       (.toCharArray "Synthetic-recovery-wins-2026"))
+          events (:total (first (root! "SELECT count(*) AS total FROM user_admin_events WHERE realm_id = ? AND user_id = ? AND action = 'rehash_password'"
+                                       realm (:id account))))
+          sessions (:total (first (root! "SELECT count(*) AS total FROM realm_sessions WHERE realm_id = ? AND user_id = ?"
+                                         realm (:id account))))]
+      (is (true? (:reached? outcome)) "a verificação e o candidato foram observados antes da recuperação")
+      (is (= :stale-generation (:result outcome)) "somente a recusa esperada da geração é reduzida")
+      (is (true? (:valid? winner)) "a credencial gravada pela recuperação continua válida")
+      (is (some? prior-session) "a sessão anterior era válida antes da disputa")
+      (is (nil? (auth/session-user runtime-ds realm prior-token)) "a recuperação vencedora revoga a sessão anterior")
+      (is (zero? sessions) "V014 remove todas as sessões da conta no realm")
+      (is (zero? events) "a tentativa obsoleta não registra rehash")
+      (is (= 1 (count (recovery-events account))))
+      (is (= 1 (:sessions_revoked (first (recovery-events account))))))))

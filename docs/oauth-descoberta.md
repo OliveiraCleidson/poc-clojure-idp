@@ -4,7 +4,7 @@
 
 ## Contrato
 
-`(response ds signing-keys public-origin realm-id endpoint & [end-session?])` devolve uma resposta Ring. `realm-id` é o UUID da rota, `public-origin` o texto de `IDP_PUBLIC_ORIGIN` e `signing-keys` o que [`signing/load-keys`](oauth-assinatura.md#carga) devolveu, ou `nil`. `end-session?` verdadeiro acrescenta `end_session_endpoint` aos metadados; não muda o JWKS, os cabeçalhos nem as recusas.
+`(response ds signing-keys public-origin realm-id endpoint & [end-session? assertion?])` devolve uma resposta Ring. `realm-id` é o UUID da rota, `public-origin` o texto de `IDP_PUBLIC_ORIGIN` e `signing-keys` o que [`signing/load-keys`](oauth-assinatura.md#carga) devolveu, ou `nil`. `end-session?` verdadeiro acrescenta `end_session_endpoint` aos metadados e `assertion?` acrescenta `private_key_jwt` à autenticação de token; nenhum dos dois muda o JWKS, os cabeçalhos nem as recusas.
 
 | `endpoint` | Rota | Cabeçalhos do `200` |
 | --- | --- | --- |
@@ -30,7 +30,8 @@ Com `issuer` = `<IDP_PUBLIC_ORIGIN>/realms/<uuid>`:
 | `response_types_supported`, `response_modes_supported` | `["code"]`, `["query"]` |
 | `grant_types_supported` | `["authorization_code", "refresh_token", "client_credentials"]` |
 | `code_challenge_methods_supported` | `["S256"]` |
-| `token_endpoint_auth_methods_supported` | `["none", "client_secret_basic"]` |
+| `token_endpoint_auth_methods_supported` | `["none", "client_secret_basic"]`; com o [emissor de asserção](gestao-servico.md#emissor-no-banco) ligado, também `private_key_jwt` |
+| `token_endpoint_auth_signing_alg_values_supported` | `["RS256"]`, só com o emissor de asserção ligado; sem ele o campo não existe |
 | `introspection_endpoint_auth_methods_supported` | `["client_secret_basic"]` |
 | `subject_types_supported` | `["public"]` |
 | `id_token_signing_alg_values_supported` | `["RS256"]` |
@@ -38,7 +39,7 @@ Com `issuer` = `<IDP_PUBLIC_ORIGIN>/realms/<uuid>`:
 | `authorization_response_iss_parameter_supported` | `true` |
 | `request_parameter_supported`, `request_uri_parameter_supported` | `false` |
 
-Os escopos das APIs são cadastrados por cliente e não são listados. Só o `end_session_endpoint` depende da chave do logout; os demais campos saem em todo `200`. Não há registro dinâmico nem endpoint de revogação. **O IdP não é um provedor OpenID Connect completo nem certificado.**
+Os escopos das APIs são cadastrados por cliente e não são listados. O `end_session_endpoint` depende da chave do logout, e `private_key_jwt` com o algoritmo de assinatura dependem do emissor de asserção; os demais campos saem em todo `200`. Não há registro dinâmico nem endpoint de revogação. **O IdP não é um provedor OpenID Connect completo nem certificado.**
 
 ### O que o anúncio não dispensa
 
@@ -61,7 +62,7 @@ Um verificador que ignore `max-age` e guarde o JWKS por mais tempo precisa de es
 
 ## Ligação no servidor
 
-`discovery-route`, em `server/routes.clj`, reconhece só `GET` nos dois caminhos, com o UUID do realm em minúsculas, e `server.clj` chama `response` com o `ds`, as `signing-keys` e a origem do `handler`. Com a chave do logout, passa também `end-session?`, e as rotas do logout passam a responder. Outro método, caminho com barra final ou UUID em outra forma segue para o 404 de sempre. As chaves são as lidas na subida: sem `IDP_SIGNING_KEYS_DIR`, os dois respondem 404 sem consultar o banco.
+`discovery-route`, em `server/routes.clj`, reconhece só `GET` nos dois caminhos, com o UUID do realm em minúsculas, e `server.clj` chama `response` com o `ds`, as `signing-keys` e a origem do `handler`. Com a chave do logout, passa também `end-session?`, e as rotas do logout passam a responder. Com o pool do emissor de asserção, distinto do `ds`, passa também `assertion?`: é a mesma condição em que a rota de token aceita a asserção. Outro método, caminho com barra final ou UUID em outra forma segue para o 404 de sempre. As chaves são as lidas na subida: sem `IDP_SIGNING_KEYS_DIR`, os dois respondem 404 sem consultar o banco.
 
 `discovery_route_test.clj` confere a ligação pelo handler, sem HTTP real e sem banco: com o handler de descoberta real, chave sintética e a leitura do realm substituída, segue o `jwks_uri` anunciado até o `200` do JWKS do mesmo realm e confere que só o `end_session_endpoint` depende da chave do logout. `oauth_userinfo_route_test.clj` e `oauth_introspection_route_test.clj`, com o banco, conferem o mapa inteiro contra o emissor da configuração e usam os caminhos anunciados nos fluxos pelo handler. `oauth_logout_route_test.clj` confere o mapa com `end_session_endpoint` e segue o caminho anunciado. `oauth_emission_test.clj` repete o caminho com o banco e confere com essas chaves os tokens emitidos.
 

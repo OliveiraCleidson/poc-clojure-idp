@@ -30,14 +30,27 @@
                     lower-root
                     (re-matches #"application/x-www-form-urlencoded(?:\s*;\s*charset\s*=\s*(?:utf-8|\"utf-8\"))?"))))
 
+(defn read-fields
+  "O corpo do formulário, lido uma vez por read-form, ou nil. O tipo é do chamador conferir."
+  [request]
+  ;; ISO-8859-1 entrega os bytes como vieram; o UTF-8 é decodificado, estrito, por read-form.
+  (some-> (:body request) (slurp :encoding "ISO-8859-1") oauth-request/read-form))
+
+(defn fields-exactly?
+  "fields tem todos os nomes esperados e, além deles, só os opcionais?"
+  [fields expected optional]
+  (= expected (set (remove optional (keys fields)))))
+
 (defn exact-form
-  "Os campos exatos do POST de uma tela do pedido, ou nil. Origin, query e tipo são conferidos antes de o corpo ser
-  lido. Estas rotas não passam por wrap-params, cujo codec descarta o par mal codificado."
-  [same-origin? origin request expected-fields]
-  (when (and (same-origin? origin (header request "origin"))
-             (nil? (:query-string request))
-             (utf8-form-type? request))
-    ;; ISO-8859-1 entrega os bytes como vieram; o UTF-8 é decodificado, estrito, por read-form.
-    (let [fields (some-> (:body request) (slurp :encoding "ISO-8859-1") oauth-request/read-form)]
-      (when (= expected-fields (set (keys fields)))
-        fields))))
+  "Os campos exatos do POST de uma tela do pedido, mais os opcionais que vierem, ou nil. Origin, query e tipo são
+  conferidos antes de o corpo ser lido. Estas rotas não passam por wrap-params, cujo codec descarta o par mal
+  codificado."
+  ([same-origin? origin request expected-fields]
+   (exact-form same-origin? origin request expected-fields #{}))
+  ([same-origin? origin request expected-fields optional-fields]
+   (when (and (same-origin? origin (header request "origin"))
+              (nil? (:query-string request))
+              (utf8-form-type? request))
+     (let [fields (read-fields request)]
+       (when (fields-exactly? fields expected-fields optional-fields)
+         fields)))))

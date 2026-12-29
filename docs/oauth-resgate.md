@@ -2,7 +2,7 @@
 
 A V018 e o adaptador `poc-idp.oauth.redemption` trocam, uma única vez, o código da [decisão](oauth-intencao.md) pelos dados que um assinador precisará. A prova do código é o PKCE S256; o [cliente confidencial](oauth-confidencial.md) (V020) precisa além disso do segredo dele.
 
-As [rotas do pedido](oauth-intencao.md#rotas) entregam o código e o [endpoint de token](oauth-token.md) chama o resgate; o CORS e a assinatura ficam fora dele. O runtime não ganha acesso a tabela: só `EXECUTE` nas entradas do resgate. O adaptador usa `idp_api.redeem_oauth_code_v2` no pedido sem autenticação. No autenticado, `redeem-with-refresh!` usa `idp_api.redeem_oauth_code_v3`, que aplica a V2 e, quando a política autoriza, cria a primeira geração do [refresh token](oauth-renovacao.md). `idp_api.redeem_oauth_code` fica para o servidor anterior.
+As [rotas do pedido](oauth-intencao.md#rotas) entregam o código e o [endpoint de token](oauth-token.md) chama o resgate; o CORS e a assinatura ficam fora dele. O runtime não ganha acesso a tabela: só `EXECUTE` na entrada do resgate. O adaptador chama `idp_api.redeem_oauth_code_v4` (V030). Sem autenticação ela usa `idp_api.redeem_oauth_code_v2`; com ela, `idp_api.redeem_oauth_code_v3`, que aplica a V2 e, quando a política autoriza, cria a primeira geração do [refresh token](oauth-renovacao.md). Com `openid` e resgate aceito, a V4 devolve na mesma chamada o instante da autenticação da sessão aprovada e se ela registra segundo fator, para o [ID token](oauth-assinatura.md#tokens); sem o vínculo exato o comando falha (`55000`) e o resgate é desfeito. Desde a V030 a V4 é a única entrada do runtime, também no OAuth sem OIDC; `idp_api.redeem_oauth_code`, `_v2` e `_v3` ficam só com o dono ([corte](#corte-das-entradas-antigas-v030)).
 
 ## Contrato
 
@@ -57,7 +57,22 @@ Só revoga quem repete a prova de uso: mesmo realm, cliente, código, `redirect_
 
 ## Privilégios
 
-A tabela é do migrador. Nenhum serviço nem `PUBLIC` a acessa; o dono da API lê `intent_id`, `issuance_id` e `revoked_at` (e, pela V019, `redeemed_at`), insere `intent_id`, `realm_id` e `redeemed_at` e altera só `revoked_at`. Para o resgate ele passa a ler também `nonce` e `code_challenge` da intenção e, do consentimento, `intent_id`, `realm_id`, `user_id`, `session_hash`, `access_mark`, `scope_mark`, `code_hash` e `code_expires_at`. A fronteira da V006 (repetida no `api-bootstrap.sql`), a matriz `grants.sql` e as conferências de ACL da V017 e da V018 recusam alcance indevido; no PostgreSQL 17 ou superior, também `MAINTAIN`.
+A tabela é do migrador. Nenhum serviço nem `PUBLIC` a acessa; o dono da API lê `intent_id`, `issuance_id` e `revoked_at` (e, pela V019, `redeemed_at`), insere `intent_id`, `realm_id` e `redeemed_at` e altera só `revoked_at`. Para o resgate ele passa a ler também `nonce` e `code_challenge` da intenção e, do consentimento, `intent_id`, `realm_id`, `user_id`, `session_hash`, `access_mark`, `scope_mark`, `code_hash` e `code_expires_at`. Pela V030 ele lê também `created_at` e `mfa_credential_id` da sessão. A fronteira da V006 (repetida no `api-bootstrap.sql`), a matriz `grants.sql` e as conferências de ACL da V017 e da V018 recusam alcance indevido; no PostgreSQL 17 ou superior, também `MAINTAIN`.
+
+## Corte das entradas antigas (V030)
+
+Antes da V030 a matriz concede V1, V2 e V3 ao runtime, e bootstrap, `migrate` e matriz continuam aceitando essa origem. O `migrate` que instala a V4 retira, na mesma transação, o `EXECUTE` das três do login configurado em `idp.runtime_login` (`idp_runtime` na falta dele). Dali em diante a fronteira e a matriz recusam qualquer concessão delas além do dono, direta, por papel ou por `PUBLIC`. Se a V4 ou a leitura do fator faltar depois disso, a matriz recusa a instalação pela metade (`55000`) em vez de reabrir as três. `rotate_oauth_refresh` não muda.
+
+Não há convivência de versões na troca do código: o servidor anterior perde o resgate quando o `migrate` confirma, e o atual só resgata depois da matriz. Ordem:
+
+1. Retirar o tráfego do `POST /token` de todos os processos, ou parar os servidores web, e drenar as trocas em andamento.
+2. Aplicar, da mesma versão, o bootstrap, o `migrate` com o login configurado e a matriz.
+3. Conferir a prontidão e o inventário do `ops-check.sh`.
+4. Subir somente binários que chamam a V4 e reabrir.
+
+Um `migrate` recusado não muda nada, e o servidor anterior continua servindo.
+
+**Recuo.** Só de binário, para uma versão que também chame a V4, preservando esquema, matriz e migrador. Binário anterior à V4 não tem recuo suportado sobre banco com a V030: ele chama entradas que o runtime não executa. Não regrave a concessão à mão; a fronteira e a matriz a recusam.
 
 ## Implantação e reversão
 

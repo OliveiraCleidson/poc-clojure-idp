@@ -2,7 +2,7 @@
 
 `POST /realms/<uuid>/token` troca um código de autorização por token, com PKCE S256, para o cliente público e para o [confidencial](oauth-confidencial.md), que se autentica por `client_secret_basic`. A mesma rota [gira o refresh token](#giro-do-refresh-token) do confidencial. `poc-idp.server.token-endpoint` lê o pedido, decide CORS e traduz o resultado. Quem resgata o código e monta a resposta é `poc-idp.oauth.exchange/exchange!`; quem assina é o `issue!` de `poc-idp.oauth.signing/signer`.
 
-**Estado.** Conferido por testes sobre o handler Ring e o PostgreSQL, do `authorize` ao token (`oauth_emission_test.clj`, foco `--oauth-emission-tests`); o confidencial, do código ao token (`oauth_confidential_token_test.clj`, foco `--oauth-confidential-token-tests`). O giro do refresh token entrou com a V022. A revisão atual vai até a V026: aplique o bootstrap, o `migrate` e a matriz desta revisão, [nesta ordem](oauth-userinfo.md#instalação-e-reaplicação). A subida não confere o esquema, e a falta do que uma rota usa só aparece na chamada dela. Quem vem da V021 segue também o [corte da V021 para a V022](oauth-renovacao.md#corte-da-v021-para-a-v022), escrito antes das migrações seguintes. As referências de teste deste parágrafo não cobrem o giro. A [jornada local](../demos/README.md) usa HTTPS, sem navegador. Sem `IDP_SIGNING_KEYS_DIR`, a troca de código responde 503 sem consumi-lo. A [emissão de serviço](gestao-servico.md#token) usa um token opaco e independe do assinador.
+**Estado.** Conferido por testes sobre o handler Ring e o PostgreSQL, do `authorize` ao token (`oauth_emission_test.clj`, foco `--oauth-emission-tests`); o confidencial, do código ao token (`oauth_confidential_token_test.clj`, foco `--oauth-confidential-token-tests`). O giro do refresh token entrou com a V022. A revisão atual vai até a V032: aplique o bootstrap, o `migrate` e a matriz desta revisão, [nesta ordem](oauth-userinfo.md#instalação-e-reaplicação). A subida não confere o esquema, e a falta do que uma rota usa só aparece na chamada dela. Quem vem da V021 segue também o [corte da V021 para a V022](oauth-renovacao.md#corte-da-v021-para-a-v022), escrito antes das migrações seguintes. As referências de teste deste parágrafo não cobrem o giro. A [jornada local](../demos/README.md) usa HTTPS, sem navegador. Sem `IDP_SIGNING_KEYS_DIR`, a troca de código responde 503 sem consumi-lo. A [emissão de serviço](gestao-servico.md#token) usa um token opaco e independe do assinador.
 
 ## Configuração
 
@@ -25,14 +25,14 @@ A recusa é a mesma em todos os casos e não registra caminho, conteúdo, `:reas
 | `Authorization` ausente, ou `Basic` legível e sem `Origin` | 401 `invalid_client` ou 400 `invalid_request` ([perfil](#cabeçalho-authorization)) |
 | sem query string, nem vazia | 400 `invalid_request` |
 | `application/x-www-form-urlencoded`, sem charset ou com UTF-8 | 400 `invalid_request` |
-| corpo de até 8192 bytes, lido uma vez | 413 `invalid_request` |
+| corpo de até 8192 bytes, o formulário inteiro (inclusive a asserção), lido uma vez | 413 `invalid_request` |
 | percent-encoding e UTF-8 válidos, nenhum nome repetido, conhecido ou não | 400 `invalid_request` |
 
 Trecho vazio (`&` no começo, no fim ou dobrado) é ignorado e nome sem `=` tem valor vazio; o nome repetido é conferido já decodificado, antes de vazios e desconhecidos saírem. Essa leitura é só de `/token`: os formulários das telas do `authorize` continuam exigindo `nome=valor` em todo trecho. Parâmetro vazio vale como omitido (RFC 6749 §3.2), inclusive `client_secret`. Um desconhecido presente uma vez é ignorado. As conferências seguem a ordem da tabela; depois vêm a origem (abaixo) e os campos:
 
 | Campo | Regra | Recusa (400) |
 | --- | --- | --- |
-| `client_secret`, `client_assertion`, `client_assertion_type` | ausentes | sem `Basic`: `invalid_client`; com `Basic`: `invalid_request` |
+| `client_secret`, `client_assertion`, `client_assertion_type` | ausentes, salvo os dois de asserção em `client_credentials` pela [autenticação por chave](gestao-servico.md#pedido-com-asserção) | sem `Basic`: `invalid_client`; com `Basic`: `invalid_request` |
 | `grant_type` | `authorization_code`, `refresh_token` pelas regras do [giro](#giro-do-refresh-token) ou `client_credentials` pelas regras de [serviço](gestao-servico.md#token) | ausente: `invalid_request`; outro: `unsupported_grant_type` |
 | `client_id` | sem `Basic`: UUID em minúsculas, como no `authorize`; com `Basic`: ausente ou igual ao dele | `invalid_request` |
 | `redirect_uri` | literal, a troca compara | `invalid_request` se ausente |
@@ -132,7 +132,7 @@ O que escapa da aplicação chega ao Jetty, cuja página padrão (11.0.21) traz 
 | --- | --- |
 | `(routes/token-realm request)`, em `server/routes.clj` | UUID de um `POST /realms/<uuid minúsculo>/token`, senão `nil` |
 | `(token-endpoint/handle deps realm-id request correlation)` | resposta Ring, sem `x-correlation-id`, que o servidor acrescenta |
-| `deps` | `:ds :origin :signer-for :exchange! :same-origin? :form-type? :max-body-bytes` |
+| `deps` | `:ds :origin :signer-for :exchange! :same-origin? :form-type? :max-body-bytes`; com a asserção ligada, também `:assertion-ds` |
 | `(signer-for realm-id)` | o `issue!` do realm, ou `nil` sem chave configurada |
 | `(exchange! ds realm-id grant issue!)` | `{:status :ok :body json}`, `{:status :invalid-grant}`, `{:status :invalid-target}`, `{:status :invalid-scope}` ou `{:status :invalid-client}` |
 | `grant` | `{:client-id UUID :redirect-uri :code :code-verifier :resource}`; `:resource` `nil` se ausente; com `Basic`, também `:secret-hash` (32 bytes). No giro, `{:grant-type :refresh-token :refresh-token :resource :scope :correlation :client-id :secret-hash}` |

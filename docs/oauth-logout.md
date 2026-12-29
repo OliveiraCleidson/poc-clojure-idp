@@ -51,7 +51,7 @@ O sucesso é 303 para o caminho de confirmação, sem levar nada do pedido.
 
 ### O `id_token_hint`
 
-O hint é um ID token emitido por este emissor para o fluxo de código com `openid`. É conferido só localmente: assinatura RS256 com uma chave do conjunto atual do realm, `typ` `JWT`, emissor, `aud` e `sub` como UUID canônico, `nonce` de 1 a 512 caracteres ASCII visíveis ou espaços, e não só espaços, `iat`, `exp` e as claims como a emissão as escreve. Claims adicionais só passam se forem valores simples, nunca lista ou objeto.
+O hint é um ID token emitido por este emissor para o fluxo de código com `openid`. É conferido só localmente: assinatura RS256 com uma chave do conjunto atual do realm, `typ` `JWT`, emissor, `aud` e `sub` como UUID canônico, `nonce` de 1 a 512 caracteres ASCII visíveis ou espaços, e não só espaços, `iat`, `exp` e as claims como a emissão as escreve. Claims adicionais só passam se forem valores simples, nunca lista ou objeto. A exceção é o `amr`: ausente, como nos tokens anteriores à claim, ou exatamente `["pwd"]` ou `["pwd","otp"]`; `null` é recusado. O hint não prova o fator usado.
 
 O prazo do token **não** é conferido: um ID token vencido continua servindo de indício. Depois que a chave que o assinou sai do conjunto, ele é recusado. O hint não escolhe sessão, não autoriza e não dispensa a confirmação.
 

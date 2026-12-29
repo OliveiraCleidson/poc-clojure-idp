@@ -8,6 +8,7 @@
             [poc-idp.auth :as auth]
             [poc-idp.db :as db]
             [poc-idp.migrations :as migrations]
+            [poc-idp.password-hash-provider :as password-hash-provider]
             [poc-idp.realms :as realms]
             [poc-idp.server :as server]
             [poc-idp.test-support :as test-support])
@@ -93,6 +94,20 @@
 
 (defn token-hash [token]
   (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes ^String token "UTF-8")))
+
+(def session-grants
+  "O que a matriz dá ao runtime em realm_sessions, retirando antes a concessão ampla."
+  ["REVOKE INSERT, UPDATE ON realm_sessions FROM idp_runtime"
+   "GRANT SELECT, DELETE ON realm_sessions TO idp_runtime"
+   "GRANT INSERT (token_hash, realm_id, user_id, idle_expires_at, absolute_expires_at), UPDATE (last_seen_at, idle_expires_at) ON realm_sessions TO idp_runtime"])
+
+(defn expire-session!
+  "Fixture do superusuário, limitada a um prazo de uma sessão: a web já não consegue vencê-la."
+  [column token]
+  (let [sql (case column
+              :idle "UPDATE realm_sessions SET idle_expires_at = statement_timestamp() - interval '1 second' WHERE token_hash = ?"
+              :absolute "UPDATE realm_sessions SET absolute_expires_at = statement_timestamp() - interval '1 second' WHERE token_hash = ?")]
+    (independent-query sql (token-hash token))))
 
 (defn- blocked-by? [ds waiter-pid holder-pid]
   (some? (:pid (jdbc/execute-one! ds
@@ -386,6 +401,7 @@
         (jdbc/execute! connection ["ALTER SCHEMA public OWNER TO idp_migrator"])
         (jdbc/execute! connection ["GRANT USAGE ON SCHEMA public TO idp_runtime"])
         (jdbc/execute! connection ["GRANT SELECT ON realms, realm_users TO idp_runtime"])
+        ;; Base antiga: a matriz anterior à V029 dava INSERT e UPDATE de tabela.
         (jdbc/execute! connection ["GRANT SELECT, INSERT, UPDATE, DELETE ON realm_sessions TO idp_runtime"])
         (jdbc/execute! connection ["GRANT SELECT, INSERT, UPDATE ON login_attempts TO idp_runtime"])
         (let [realm-a (UUID/randomUUID)
@@ -424,6 +440,17 @@
                      (jdbc/execute-one! connection
                                         ["SELECT active, auth_epoch FROM realm_users WHERE id = ?" user-id]
                                         {:builder-fn rs/as-unqualified-lower-maps})))
+              (is (= 503 (:status ((server/handler runtime-ds "http://127.0.0.1:8080" false)
+                                   {:request-method :get :uri "/api/health/ready" :headers {}})))
+                  "a concessão ampla antiga retira a prontidão")
+              ;; A prontidão também exige a entrada de resgate (V030), que só a matriz concede.
+              (doseq [statement (concat session-grants ["GRANT USAGE ON SCHEMA idp_api TO idp_runtime"])]
+                (jdbc/execute! connection [statement]))
+              (is (= 503 (:status ((server/handler runtime-ds "http://127.0.0.1:8080" false)
+                                   {:request-method :get :uri "/api/health/ready" :headers {}})))
+                  "sessão e USAGE sem o EXECUTE da V4 não dão prontidão")
+              (jdbc/execute! connection [(str "GRANT EXECUTE ON FUNCTION idp_api.redeem_oauth_code_v4"
+                                              "(uuid, uuid, bytea, text, bytea, text, text, bytea) TO idp_runtime")])
               (is (= 200 (:status ((server/handler runtime-ds "http://127.0.0.1:8080" false)
                                    {:request-method :get :uri "/api/health/ready" :headers {}}))))
               (is (= 2 (:constraints (jdbc/execute-one! connection
@@ -573,14 +600,14 @@
   (is (= :database-schema (db/failure-kind (java.sql.SQLException. "relation missing" "42P01")))))
 
 (deftest absent-user-still-runs-password-verification
-  (let [verify-var (ns-resolve 'poc-idp.auth 'verify-password)
-        verified (atom [])
+  (let [verified (atom [])
         realm-id (UUID/randomUUID)]
     (with-redefs-fn {#'auth/allow-attempt? (fn [& _] true)
                      #'jdbc/execute-one! (fn [_ sql & _]
                                            (when (= "present@example.test" (nth sql 2 nil))
                                              {:id (UUID/randomUUID) :password_hash "encoded" :session_epoch 0}))
-                     verify-var (fn [encoded _] (swap! verified conj encoded) false)}
+                     #'password-hash-provider/verify-result
+                     (fn [encoded _ _] (swap! verified conj encoded) {:valid? false})}
       (fn []
         (auth/authenticate! nil realm-id "missing@example.test" (.toCharArray "Synthetic-password!"))
         (auth/authenticate! nil realm-id "present@example.test" (.toCharArray "Synthetic-password!"))))
@@ -640,15 +667,26 @@
             "falta de permissão essencial deve retirar prontidão")
         (finally
           (jdbc/execute! migration-ds ["GRANT SELECT, INSERT, UPDATE ON login_attempts TO idp_runtime"])))
-      (doseq [[privilege table grant] [["INSERT" "realm_sessions" "INSERT, UPDATE, DELETE"]
-                                       ["UPDATE" "realm_sessions" "INSERT, UPDATE, DELETE"]
-                                       ["DELETE" "realm_sessions" "INSERT, UPDATE, DELETE"]
-                                       ["INSERT" "login_attempts" "SELECT, INSERT, UPDATE"]
+      (doseq [[privilege table grant] [["INSERT" "login_attempts" "SELECT, INSERT, UPDATE"]
                                        ["UPDATE" "login_attempts" "SELECT, INSERT, UPDATE"]]]
         (jdbc/execute! migration-ds [(str "REVOKE " privilege " ON " table " FROM idp_runtime")])
         (is (= 503 (:status (app {:request-method :get :uri "/api/health/ready" :headers {}})))
             (str "prontidão requer " privilege " em " table))
         (jdbc/execute! migration-ds [(str "GRANT " grant " ON " table " TO idp_runtime")]))
+      (doseq [change ["REVOKE INSERT ON realm_sessions FROM idp_runtime"
+                      "REVOKE UPDATE ON realm_sessions FROM idp_runtime"
+                      "REVOKE DELETE ON realm_sessions FROM idp_runtime"
+                      "GRANT INSERT ON realm_sessions TO idp_runtime"
+                      "GRANT UPDATE ON realm_sessions TO idp_runtime"
+                      "GRANT INSERT (mfa_credential_id) ON realm_sessions TO idp_runtime"
+                      "GRANT UPDATE (absolute_expires_at) ON realm_sessions TO idp_runtime"]]
+        (jdbc/execute! migration-ds [change])
+        (try
+          (is (= 503 (:status (app {:request-method :get :uri "/api/health/ready" :headers {}}))) change)
+          (finally
+            (doseq [statement session-grants]
+              (jdbc/execute! migration-ds [statement]))))
+        (is (= 200 (:status (app {:request-method :get :uri "/api/health/ready" :headers {}}))) change))
       (jdbc/execute! migration-ds ["REVOKE SELECT ON login_attempts FROM idp_runtime"])
       (is (= 503 (:status (app {:request-method :get :uri "/api/health/ready" :headers {}})))
           "prontidão requer leitura de login_attempts")
@@ -661,6 +699,7 @@
 
 (deftest session-expiration-covers-idle-absolute-and-lock-queue
   (with-open [admin-ds (db/datasource :admin)
+              migration-ds (db/datasource :migration)
               runtime-ds (db/datasource :runtime)]
     (let [realm (get-in (cli "realm" "create" (str "Expiry " (UUID/randomUUID))) [:json "data"])
           realm-id (UUID/fromString (get realm "id"))
@@ -671,9 +710,9 @@
           idle-token (issue)
           absolute-token (issue)
           queued-token (issue)]
-      (jdbc/execute! runtime-ds ["UPDATE realm_sessions SET idle_expires_at = statement_timestamp() - interval '1 second' WHERE token_hash = ?" (token-hash idle-token)])
+      (expire-session! :idle idle-token)
       (is (nil? (auth/session-user runtime-ds realm-id idle-token)) "expiração ociosa revoga a sessão")
-      (jdbc/execute! runtime-ds ["UPDATE realm_sessions SET absolute_expires_at = statement_timestamp() - interval '1 second' WHERE token_hash = ?" (token-hash absolute-token)])
+      (expire-session! :absolute absolute-token)
       (is (nil? (auth/session-user runtime-ds realm-id absolute-token)) "expiração absoluta revoga apesar de haver atividade")
       (let [locked (CountDownLatch. 1)
             release (CountDownLatch. 1)
@@ -685,7 +724,8 @@
             original-lock auth/lock-realm!
             holder (Thread. #(deliver holder-result
                                       (try
-                                        (jdbc/with-transaction [tx runtime-ds]
+                                        ;; O dono da tabela encurta o prazo; quem lê é o runtime.
+                                        (jdbc/with-transaction [tx migration-ds]
                                           (reset! holder-pid (:pid (jdbc/execute-one! tx ["SELECT pg_backend_pid() AS pid"]
                                                                                       {:builder-fn rs/as-unqualified-lower-maps})))
                                           (auth/lock-realm! tx realm-id)
@@ -936,12 +976,12 @@
       (is (string? (get-in oversized [:headers "x-correlation-id"])))
       (is (= 401 (:status query-password))))))
 
-(deftest stale-login-epoch-is-forbidden-without-session-cookie
+(deftest stale-login-epoch-is-refused-like-a-wrong-password
   (let [login-post (ns-resolve 'poc-idp.server.session-endpoint 'login-post)
-        response (with-redefs [auth/authenticate! (fn [& _] {:id (UUID/randomUUID) :session_epoch 2})
-                               auth/issue-session! (fn [& _] (throw (ex-info "Realm indisponível" {:code :realm-unavailable})))]
+        response (with-redefs [auth/login-session! (fn [& _]
+                                                     (throw (ex-info "Realm indisponível" {:code :realm-unavailable})))]
                    (login-post nil {:id (UUID/randomUUID)} "Realm sintético"
                                "/realms/id/" "idp_session_test" false
-                               {"email" "race@example.test" "password" "synthetic"}))]
-    (is (= 403 (:status response)))
+                               {"email" "race@example.test" "password" "synthetic"} (str (UUID/randomUUID))))]
+    (is (= 401 (:status response)) "a recusa é a da senha errada")
     (is (nil? (get-in response [:headers "set-cookie"])))))

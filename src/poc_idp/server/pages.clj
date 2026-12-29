@@ -9,6 +9,10 @@
   (str "<!doctype html><html lang=\"pt-BR\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>IdP local</title><style>" page-style "</style>"
        (when script? "<script src=\"/assets/login.js\" defer></script>") "<body>" body "</body></html>"))
 
+(def second-factor-field
+  "Campo opcional do código do segundo fator, nos dois logins. Nunca leva valor de volta à tela."
+  "<label>Código de verificação (opcional)<input name=\"totp\" type=\"text\" inputmode=\"numeric\" autocomplete=\"one-time-code\"></label>")
+
 (defn html [body]
   {:status 200 :headers {"content-type" "text/html; charset=utf-8" "cache-control" "no-store" "x-content-type-options" "nosniff" "referrer-policy" "no-referrer" "content-security-policy" "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}
    :body (html-document body true)})

@@ -3,6 +3,9 @@
             [clojure.test :as test]
             [poc-idp.access-test]
             [poc-idp.application-test]
+            [poc-idp.assertion-integration-test]
+            [poc-idp.assertion-persistence-test]
+            [poc-idp.assertion-pool-db-test]
             [poc-idp.client-credential-test]
             [poc-idp.client-refresh-test]
             [poc-idp.client-test]
@@ -11,8 +14,16 @@
             [poc-idp.delivery-test]
             [poc-idp.grants-route-db-test]
             [poc-idp.integration-test]
+            [poc-idp.installation-admin-test]
             [poc-idp.invitation-test]
+            [poc-idp.mfa-enrollment-integration-test]
+            [poc-idp.mfa-enrollment-test]
+            [poc-idp.mfa-factor-test]
+            [poc-idp.mfa-login-integration-test]
+            [poc-idp.mfa-pool-test]
             [poc-idp.introspection-credential-test]
+            [poc-idp.oauth-authentication-evidence-test]
+            [poc-idp.oauth-redemption-cut-test]
             [poc-idp.oauth-introspection-test]
             [poc-idp.oauth-introspection-concurrency-test]
             [poc-idp.migrations :as migrations]
@@ -45,6 +56,7 @@
             [poc-idp.resource-test]
             [poc-idp.sdk-http-proof :as sdk-http-proof]
             [poc-idp.service-test]
+            [poc-idp.session-guard-test]
             [poc-idp.demo-proof :as demo-proof]
             [poc-idp.token-jetty-test]
             [poc-idp.oauth-introspection-route-test]
@@ -57,12 +69,20 @@
 
 (def ^:private environment-datasource db/datasource)
 
-(defn- test-datasource [purpose]
+(defn- fixture-config [purpose]
   (let [prefix (str "IDP_" (str/upper-case (name purpose)) "_DATABASE")]
-    (environment-datasource purpose
-                            {:url (System/getProperty (str prefix "_URL"))
-                             :user (System/getProperty (str prefix "_USER"))
-                             :password (System/getProperty (str prefix "_PASSWORD"))})))
+    {:url (System/getProperty (str prefix "_URL"))
+     :user (System/getProperty (str prefix "_USER"))
+     :password (System/getProperty (str prefix "_PASSWORD"))}))
+
+(defn- test-datasource
+  ([purpose]
+   (environment-datasource purpose (fixture-config purpose)))
+  ;; open! passa a configuração explícita; aqui só a própria fixture sintética chega ao banco.
+  ([purpose explicit-config]
+   (when-not (= (fixture-config purpose) explicit-config)
+     (throw (ex-info "Configuração explícita fora da fixture" {:code :configuration})))
+   (environment-datasource purpose explicit-config)))
 
 (defn- execute-sql! [url user password statements]
   (with-open [connection (DriverManager/getConnection url user password)]
@@ -79,7 +99,9 @@
                :operator ["idp_cli_operator" "synthetic-cli-operator-only"]
                :runtime ["idp_runtime" "synthetic-runtime-only"]
                :mailer ["idp_mailer_login" "synthetic-mailer-only"]
-               :recovery ["idp_recovery_login" "synthetic-recovery-only"]}]
+               :recovery ["idp_recovery_login" "synthetic-recovery-only"]
+               :mfa ["idp_mfa_login" "synthetic-mfa-only"]
+               :assertion ["idp_assertion_login" "synthetic-assertion-only"]}]
     (doseq [[role [username role-password]] roles]
       (System/setProperty (str "IDP_" (str/upper-case (name role)) "_DATABASE_URL") url)
       (System/setProperty (str "IDP_" (str/upper-case (name role)) "_DATABASE_USER") username)
@@ -95,6 +117,8 @@
                    "CREATE ROLE idp_runtime LOGIN PASSWORD 'synthetic-runtime-only'"
                    "CREATE ROLE idp_mailer_login LOGIN PASSWORD 'synthetic-mailer-only'"
                    "CREATE ROLE idp_recovery_login LOGIN PASSWORD 'synthetic-recovery-only'"
+                   "CREATE ROLE idp_mfa_login LOGIN PASSWORD 'synthetic-mfa-only'"
+                   "CREATE ROLE idp_assertion_login LOGIN PASSWORD 'synthetic-assertion-only'"
                    "ALTER ROLE idp_migrator SET lock_timeout = '7s'"
                    "ALTER ROLE idp_migrator SET statement_timeout = '9s'"
                    "ALTER ROLE idp_admin SET lock_timeout = '11s'"
@@ -110,7 +134,13 @@
                                      "ALTER ROLE idp_mailer_login IN DATABASE poc_idp_local_test SET log_parameter_max_length_on_error = 0"
                                      "GRANT idp_recovery_issuer TO idp_recovery_login"
                                      "ALTER ROLE idp_recovery_login IN DATABASE poc_idp_local_test SET log_parameter_max_length = 0"
-                                     "ALTER ROLE idp_recovery_login IN DATABASE poc_idp_local_test SET log_parameter_max_length_on_error = 0"])
+                                     "ALTER ROLE idp_recovery_login IN DATABASE poc_idp_local_test SET log_parameter_max_length_on_error = 0"
+                                     "GRANT idp_mfa_verifier TO idp_mfa_login"
+                                     "ALTER ROLE idp_mfa_login IN DATABASE poc_idp_local_test SET log_parameter_max_length = 0"
+                                     "ALTER ROLE idp_mfa_login IN DATABASE poc_idp_local_test SET log_parameter_max_length_on_error = 0"
+                                     "GRANT idp_assertion_issuer TO idp_assertion_login"
+                                     "ALTER ROLE idp_assertion_login IN DATABASE poc_idp_local_test SET log_parameter_max_length = 0"
+                                     "ALTER ROLE idp_assertion_login IN DATABASE poc_idp_local_test SET log_parameter_max_length_on_error = 0"])
     (let [migration-ds (test-datasource :migration)]
       (try (migrations/migrate! migration-ds)
            (finally (db/close! migration-ds))))
@@ -183,141 +213,168 @@
         (test/do-report summary)
         summary))))
 
+(defn- run-assertion-integration-tests
+  "Janela focal do marco 2.1: conferência da abertura, jornada pela rota, reaplicação sobre base populada e a matriz
+  efetiva de privilégios, cada prova uma vez, com um só total."
+  []
+  (let [namespaces (test/run-tests 'poc-idp.assertion-pool-db-test 'poc-idp.assertion-integration-test
+                                   'poc-idp.assertion-persistence-test)
+        matrix (binding [test/*report-counters* (ref test/*initial-report-counters*)]
+                 (test/test-vars [#'poc-idp.delegation-test/effective-database-privileges-allow-only-the-function
+                                  #'protection-test/alternative-runtime-login-is-protected-only-after-bootstrap])
+                 @test/*report-counters*)
+        total (merge-with + (dissoc namespaces :type) matrix)]
+    (println "Focal 2.1:" total)
+    total))
+
+(defn select-suite [args]
+  (let [args (vec args)]
+    (case args
+      ["--upgrade-tests-reversed"] (fn [] (run-upgrade-tests-reversed))
+      ["--t4-isolation-tests"] (fn [] (run-t4-isolation-tests))
+      ["--ses03-tests"] (fn [] (run-ses03-tests))
+      ["--resource-tests"] (fn [] (test/run-tests 'poc-idp.resource-test))
+      ["--demo-tests"] (fn [] (demo-proof/run-proof))
+      ["--service-tests"] (fn [] (test/run-tests 'poc-idp.service-test))
+      ["--assertion-persistence-tests"] (fn [] (test/run-tests 'poc-idp.assertion-persistence-test))
+      ["--assertion-integration-tests"] (fn [] (run-assertion-integration-tests))
+      ["--password-rehash-tests"] (fn []
+                                    (let [summary (ref {:test 0 :pass 0 :fail 0 :error 0})]
+                                      (binding [test/*report-counters* summary]
+                                        (test/test-vars [#'poc-idp.password-test/login-rehash-is-audited-once-and-password-change-wins-after-verification
+                                                         #'poc-idp.password-test/rehash-function-reapplies-with-only-runtime-execute
+                                                         #'poc-idp.recovery-test/recovery-winning-after-password-verification-discards-login-rehash
+                                                         #'poc-idp.oauth-routes-test/unavailable-account-after-consumed-login-proof-stays-local]))
+                                      (let [result @summary]
+                                        (println "Password rehash focal:" result)
+                                        (when-not (= 4 (:test result))
+                                          (throw (ex-info "contagem inesperada no seletor focal de rehash" {:code :test-count})))
+                                        result)))
+      ["--sdk-http-tests"] (fn [] (sdk-http-proof/run-proof))
+      ["--oauth-introspection-credential-cli-tests"] (fn [] (test/run-tests 'poc-idp.introspection-credential-test))
+      ["--oauth-introspection-tests"] (fn [] (test/run-tests 'poc-idp.oauth-introspection-test))
+      ["--oauth-introspection-concurrency-tests"] (fn [] (test/run-tests 'poc-idp.oauth-introspection-concurrency-test))
+      ["--oauth-introspection-route-tests"] (fn [] (test/run-tests 'poc-idp.oauth-introspection-route-test))
+      ["--oauth-introspection-jetty-tests"] (fn [] (test/run-tests 'poc-idp.oauth-introspection-jetty-test))
+      ["--oauth-userinfo-jetty-tests"] (fn [] (test/run-tests 'poc-idp.oauth-userinfo-jetty-test))
+      ["--oauth-userinfo-route-tests"] (fn [] (test/run-tests 'poc-idp.oauth-userinfo-route-test))
+      ["--oauth-userinfo-guard-tests"] (fn [] (test/run-tests 'poc-idp.oauth-userinfo-guard-test))
+      ["--oauth-logout-session-tests"] (fn [] (test/run-tests 'poc-idp.oauth-logout-session-test))
+      ["--oauth-logout-jetty-tests"] (fn [] (test/run-tests 'poc-idp.oauth-logout-jetty-test))
+      ["--oauth-logout-route-tests"] (fn [] (test/run-tests 'poc-idp.oauth-logout-route-test))
+      ["--oauth-client-tests"] (fn [] (test/run-tests 'poc-idp.oauth-client-test))
+      ["--oauth-intent-tests"] (fn [] (test/run-tests 'poc-idp.oauth-intent-test))
+      ["--oauth-authorization-tests"] (fn [] (test/run-tests 'poc-idp.oauth-authorization-test))
+      ["--oauth-redemption-tests"] (fn [] (test/run-tests 'poc-idp.oauth-redemption-test))
+      ["--oauth-grant-tests"] (fn [] (test/run-tests 'poc-idp.oauth-grants-test))
+      ["--oauth-exchange-tests"] (fn [] (test/run-tests 'poc-idp.oauth-exchange-test))
+      ["--oauth-exchange-signing-tests"] (fn [] (test/run-tests 'poc-idp.oauth-exchange-signing-test))
+      ["--oauth-authentication-evidence-tests"]
+      (fn [] (test/run-tests 'poc-idp.oauth-authentication-evidence-test))
+      ["--oauth-redemption-cut-tests"] (fn [] (test/run-tests 'poc-idp.oauth-redemption-cut-test))
+      ["--oauth-route-tests"] (fn [] (test/run-tests 'poc-idp.oauth-routes-test))
+      ["--oauth-discovery-tests"] (fn [] (test/run-tests 'poc-idp.oauth-discovery-db-test))
+      ["--oauth-emission-tests"] (fn [] (test/run-tests 'poc-idp.oauth-emission-test))
+      ["--oauth-confidential-token-tests"] (fn [] (test/run-tests 'poc-idp.oauth-confidential-token-test))
+      ["--oauth-grants-route-tests"] (fn [] (test/run-tests 'poc-idp.grants-route-db-test))
+      ["--oauth-jetty-tests"] (fn [] (test/run-tests 'poc-idp.token-jetty-test))
+      ["--oauth-confidential-tests"] (fn [] (test/run-tests 'poc-idp.oauth-confidential-test))
+      ["--oauth-confidential-cli-tests"] (fn [] (test/run-tests 'poc-idp.client-credential-test))
+      ["--oauth-refresh-policy-tests"] (fn [] (test/run-tests 'poc-idp.oauth-refresh-policy-test))
+      ["--oauth-refresh-structure-tests"] (fn [] (test/run-tests 'poc-idp.oauth-refresh-structure-test))
+      ["--oauth-rotation-route-tests"] (fn [] (test/run-tests 'poc-idp.oauth-rotation-route-test))
+      ["--oauth-refresh-rotation-tests"] (fn [] (test/run-tests 'poc-idp.oauth-refresh-rotation-test))
+      ["--oauth-rotation-jti-tests"] (fn [] (test/run-tests 'poc-idp.oauth-rotation-jti-test))
+      ["--oauth-refresh-cli-tests"] (fn [] (test/run-tests 'poc-idp.client-refresh-test))
+      ["--recovery-tests"] (fn [] (test/run-tests 'poc-idp.recovery-test
+                                                  'poc-idp.recovery-authority-test
+                                                  'poc-idp.recovery-delivery-test))
+      ["--v010-runtime-login-acl"] (fn [] (let [summary (ref {:test 0 :pass 0 :fail 0 :error 0})]
+                                            (binding [test/*report-counters* summary]
+                                              (test/test-vars [#'protection-test/accept-invite-acl-allows-only-a-configured-login
+                                                               #'protection-test/bootstrap-and-migration-check-the-same-boundary]))
+                                            (println "Focal V010:" @summary)
+                                            @summary))
+      ["--session-guard-tests"] (fn [] (test/run-tests 'poc-idp.session-guard-test))
+      ["--mfa-factor-tests"] (fn [] (test/run-tests 'poc-idp.session-guard-test 'poc-idp.mfa-factor-test))
+      ["--mfa-enrollment-tests"] (fn [] (test/run-tests 'poc-idp.mfa-enrollment-test))
+      ["--mfa-enrollment-adapter-tests"] (fn [] (test/run-tests 'poc-idp.mfa-enrollment-integration-test))
+      ["--mfa-pool-tests"] (fn [] (test/run-tests 'poc-idp.mfa-pool-test))
+      ["--mfa-login-tests"] (fn [] (test/run-tests 'poc-idp.mfa-login-integration-test))
+      ["--installation-admin-tests"] (fn [] (test/run-tests 'poc-idp.installation-admin-test))
+      [] (fn [] (test/run-tests 'poc-idp.integration-test 'poc-idp.operator-account-test
+                                'poc-idp.delegation-test 'poc-idp.protection-test
+                                'poc-idp.application-test 'poc-idp.client-test
+                                'poc-idp.client-credential-test
+                                'poc-idp.access-test 'poc-idp.invitation-test
+                                'poc-idp.password-test 'poc-idp.delivery-test
+                                'poc-idp.recovery-test
+                                'poc-idp.recovery-authority-test
+                                'poc-idp.recovery-delivery-test
+                                'poc-idp.resource-test
+                                'poc-idp.oauth-client-test
+                                'poc-idp.oauth-intent-test
+                                'poc-idp.oauth-authorization-test
+                                'poc-idp.oauth-redemption-test
+                                'poc-idp.oauth-grants-test
+                                'poc-idp.oauth-exchange-test
+                                'poc-idp.oauth-exchange-signing-test
+                                'poc-idp.oauth-authentication-evidence-test
+                                'poc-idp.oauth-redemption-cut-test
+                                'poc-idp.oauth-routes-test
+                                'poc-idp.oauth-discovery-db-test
+                                'poc-idp.oauth-emission-test
+                                'poc-idp.oauth-confidential-token-test
+                                'poc-idp.grants-route-db-test
+                                'poc-idp.token-jetty-test
+                                'poc-idp.oauth-confidential-test
+                                'poc-idp.client-refresh-test
+                                'poc-idp.oauth-refresh-policy-test
+                                'poc-idp.oauth-refresh-structure-test
+                                'poc-idp.oauth-rotation-route-test
+                                'poc-idp.oauth-refresh-rotation-test
+                                'poc-idp.oauth-rotation-jti-test
+                                'poc-idp.introspection-credential-test
+                                'poc-idp.oauth-introspection-test
+                                'poc-idp.oauth-introspection-concurrency-test
+                                'poc-idp.oauth-introspection-route-test
+                                'poc-idp.oauth-introspection-jetty-test
+                                'poc-idp.oauth-userinfo-jetty-test
+                                'poc-idp.oauth-userinfo-route-test
+                                'poc-idp.service-test
+                                'poc-idp.mfa-factor-test
+                                'poc-idp.mfa-enrollment-test
+                                'poc-idp.mfa-enrollment-integration-test
+                                'poc-idp.mfa-login-integration-test
+                                'poc-idp.mfa-pool-test
+                                'poc-idp.session-guard-test
+                                'poc-idp.assertion-persistence-test
+                                'poc-idp.assertion-pool-db-test
+                                'poc-idp.assertion-integration-test
+                                'poc-idp.oauth-userinfo-guard-test
+                                'poc-idp.oauth-logout-session-test
+                                'poc-idp.oauth-logout-jetty-test
+                                'poc-idp.oauth-logout-route-test
+                                'poc-idp.installation-admin-test))
+      nil)))
+
 (defn -main [& args]
-  (let [container (doto (PostgreSQLContainer. "postgres:17.6")
-                    (.withDatabaseName "poc_idp_local_test"))
-        failed? (try
-                  (.start container)
-                  (configure-container! container)
-                  (reset! protection-test/server-log #(.getLogs container))
-                  (let [{:keys [fail error]} (with-redefs [db/datasource test-datasource]
-                                               (case args
-                                                 ["--upgrade-tests-reversed"] (run-upgrade-tests-reversed)
-                                                 ["--t4-isolation-tests"] (run-t4-isolation-tests)
-                                                 ["--ses03-tests"] (run-ses03-tests)
-                                                 ["--resource-tests"] (test/run-tests 'poc-idp.resource-test)
-                                                 ["--demo-tests"] (demo-proof/run-proof)
-                                                 ["--service-tests"] (test/run-tests 'poc-idp.service-test)
-                                                 ["--sdk-http-tests"] (sdk-http-proof/run-proof)
-                                                 ["--oauth-introspection-credential-cli-tests"]
-                                                 (test/run-tests 'poc-idp.introspection-credential-test)
-                                                 ["--oauth-introspection-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-introspection-test)
-                                                 ["--oauth-introspection-concurrency-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-introspection-concurrency-test)
-                                                 ["--oauth-introspection-route-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-introspection-route-test)
-                                                 ["--oauth-introspection-jetty-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-introspection-jetty-test)
-                                                 ["--oauth-userinfo-jetty-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-userinfo-jetty-test)
-                                                 ["--oauth-userinfo-route-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-userinfo-route-test)
-                                                 ["--oauth-userinfo-guard-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-userinfo-guard-test)
-                                                 ["--oauth-logout-session-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-logout-session-test)
-                                                 ["--oauth-logout-jetty-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-logout-jetty-test)
-                                                 ["--oauth-logout-route-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-logout-route-test)
-                                                 ["--oauth-client-tests"] (test/run-tests 'poc-idp.oauth-client-test)
-                                                 ["--oauth-intent-tests"] (test/run-tests 'poc-idp.oauth-intent-test)
-                                                 ["--oauth-authorization-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-authorization-test)
-                                                 ["--oauth-redemption-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-redemption-test)
-                                                 ["--oauth-grant-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-grants-test)
-                                                 ["--oauth-exchange-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-exchange-test)
-                                                 ["--oauth-exchange-signing-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-exchange-signing-test)
-                                                 ["--oauth-route-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-routes-test)
-                                                 ["--oauth-discovery-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-discovery-db-test)
-                                                 ["--oauth-emission-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-emission-test)
-                                                 ["--oauth-confidential-token-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-confidential-token-test)
-                                                 ["--oauth-grants-route-tests"]
-                                                 (test/run-tests 'poc-idp.grants-route-db-test)
-                                                 ["--oauth-jetty-tests"]
-                                                 (test/run-tests 'poc-idp.token-jetty-test)
-                                                 ["--oauth-confidential-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-confidential-test)
-                                                 ["--oauth-confidential-cli-tests"]
-                                                 (test/run-tests 'poc-idp.client-credential-test)
-                                                 ["--oauth-refresh-policy-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-refresh-policy-test)
-                                                 ["--oauth-refresh-structure-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-refresh-structure-test)
-                                                 ["--oauth-rotation-route-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-rotation-route-test)
-                                                 ["--oauth-refresh-rotation-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-refresh-rotation-test)
-                                                 ["--oauth-rotation-jti-tests"]
-                                                 (test/run-tests 'poc-idp.oauth-rotation-jti-test)
-                                                 ["--oauth-refresh-cli-tests"]
-                                                 (test/run-tests 'poc-idp.client-refresh-test)
-                                                 ["--recovery-tests"] (test/run-tests 'poc-idp.recovery-test
-                                                                                      'poc-idp.recovery-authority-test
-                                                                                      'poc-idp.recovery-delivery-test)
-                                                 ["--v010-runtime-login-acl"]
-                                                 (let [summary (ref {:test 0 :pass 0 :fail 0 :error 0})]
-                                                   (binding [test/*report-counters* summary]
-                                                     (test/test-vars [#'protection-test/accept-invite-acl-allows-only-a-configured-login
-                                                                      #'protection-test/bootstrap-and-migration-check-the-same-boundary]))
-                                                   (println "Focal V010:" @summary)
-                                                   @summary)
-                                                 (test/run-tests 'poc-idp.integration-test 'poc-idp.operator-account-test
-                                                                 'poc-idp.delegation-test 'poc-idp.protection-test
-                                                                 'poc-idp.application-test 'poc-idp.client-test
-                                                                 'poc-idp.client-credential-test
-                                                                 'poc-idp.access-test 'poc-idp.invitation-test
-                                                                 'poc-idp.password-test 'poc-idp.delivery-test
-                                                                 'poc-idp.recovery-test
-                                                                 'poc-idp.recovery-authority-test
-                                                                 'poc-idp.recovery-delivery-test
-                                                                 'poc-idp.resource-test
-                                                                 'poc-idp.oauth-client-test
-                                                                 'poc-idp.oauth-intent-test
-                                                                 'poc-idp.oauth-authorization-test
-                                                                 'poc-idp.oauth-redemption-test
-                                                                 'poc-idp.oauth-grants-test
-                                                                 'poc-idp.oauth-exchange-test
-                                                                 'poc-idp.oauth-exchange-signing-test
-                                                                 'poc-idp.oauth-routes-test
-                                                                 'poc-idp.oauth-discovery-db-test
-                                                                 'poc-idp.oauth-emission-test
-                                                                 'poc-idp.oauth-confidential-token-test
-                                                                 'poc-idp.grants-route-db-test
-                                                                 'poc-idp.token-jetty-test
-                                                                 'poc-idp.oauth-confidential-test
-                                                                 'poc-idp.client-refresh-test
-                                                                 'poc-idp.oauth-refresh-policy-test
-                                                                 'poc-idp.oauth-refresh-structure-test
-                                                                 'poc-idp.oauth-rotation-route-test
-                                                                 'poc-idp.oauth-refresh-rotation-test
-                                                                 'poc-idp.oauth-rotation-jti-test
-                                                                 'poc-idp.introspection-credential-test
-                                                                 'poc-idp.oauth-introspection-test
-                                                                 'poc-idp.oauth-introspection-concurrency-test
-                                                                 'poc-idp.oauth-introspection-route-test
-                                                                 'poc-idp.oauth-introspection-jetty-test
-                                                                 'poc-idp.oauth-userinfo-jetty-test
-                                                                 'poc-idp.oauth-userinfo-route-test
-                                                                 'poc-idp.service-test
-                                                                 'poc-idp.oauth-userinfo-guard-test
-                                                                 'poc-idp.oauth-logout-session-test
-                                                                 'poc-idp.oauth-logout-jetty-test
-                                                                 'poc-idp.oauth-logout-route-test)))]
-                    (pos? (+ fail error)))
-                  (finally
-                    (try
-                      (when (.isRunning container)
-                        (.stop container))
-                      (finally (shutdown-agents)))))]
-    (when failed?
-      (System/exit 1))))
+  (let [suite (select-suite args)]
+    (if-not suite
+      (do (binding [*out* *err*] (println "Unknown integration test selector")) (System/exit 2))
+      (let [container (doto (PostgreSQLContainer. "postgres:17.6")
+                        (.withDatabaseName "poc_idp_local_test"))
+            failed? (try
+                      (.start container)
+                      (configure-container! container)
+                      (reset! protection-test/server-log #(.getLogs container))
+                      (let [{:keys [fail error]} (with-redefs [db/datasource test-datasource]
+                                                   (suite))]
+                        (pos? (+ fail error)))
+                      (finally
+                        (try
+                          (when (.isRunning container)
+                            (.stop container))
+                          (finally (shutdown-agents)))))]
+        (when failed?
+          (System/exit 1))))))

@@ -209,11 +209,11 @@
 ;; --- autorização e troca ----------------------------------------------------
 
 (defn- authorization-query
-  "A query do pedido. Sem nonce, o parâmetro não vai."
+  "A query do pedido. Sem nonce ou sem audiência, o parâmetro não vai."
   [{:keys [client audience]} {:keys [scopes state nonce verifier]}]
   (str "response_type=code&client_id=" client "&redirect_uri=" (encoded redirect) "&state=" state
        "&code_challenge=" (request/s256-challenge verifier) "&code_challenge_method=S256"
-       "&resource=" (encoded audience) "&scope=" (str/join "+" (map encoded scopes))
+       (when audience (str "&resource=" (encoded audience))) "&scope=" (str/join "+" (map encoded scopes))
        (when nonce (str "&nonce=" nonce))))
 
 (defn- redirect-pairs
@@ -236,28 +236,31 @@
                         :headers {"host" host "cookie" (str "idp_session_" realm "=" session)}}))
 
 (defn- authorize!
-  "Pedido openid mais o escopo do consumidor, consentimento e aprovação na mesma sessão, pelas rotas."
-  [{:keys [realm session handler] :as world} consumer]
-  (let [own (assoc (fresh) :scopes ["openid" (:scope consumer)])
-        started (start! world (authorization-query consumer own))
-        intent-path (str (get-in started [:headers "location"]))
-        intent-id (second (re-matches #"/realms/[0-9a-f-]+/authorize/([0-9a-f-]+)" intent-path))
-        cookie (second (re-find #"(?:^|; )idp_oauth=([^;]+)" (str (get-in started [:headers "set-cookie"]))))
-        cookies (str "idp_oauth=" cookie "; idp_session_" realm "=" session)
-        screen (send! world handler {:request-method :get :uri intent-path :headers {"host" host "cookie" cookies}})
-        page (str (:body screen))
-        proof (second (re-find #"name=\"proof\" value=\"([^\"]+)\"" page))
-        _ (check "a sessão existente leva direto ao consentimento, sem pedir senha"
-                 (and intent-id cookie proof (str/includes? page "name=\"decision\"")
-                      (not (str/includes? page "type=\"password\""))))
-        decided (send! world handler {:request-method :post :uri (str intent-path "/decision")
-                                      :headers {"host" host "origin" origin "content-type" form-type "cookie" cookies}
-                                      :body (form {"decision" "allow" "proof" proof})})
-        location (str (get-in decided [:headers "location"]))
-        code (second (re-find #"[?&]code=([^&]+)" location))]
-    (check "aprovação devolve o código com o state do pedido"
-           (and (= 303 (:status decided)) code (str/includes? location (str "state=" (:state own)))))
-    (assoc own :intent-id (parse-uuid intent-id) :code code)))
+  "Pedido dos escopos (sem eles, openid mais o do consumidor), consentimento e aprovação na mesma sessão, pelas rotas.
+  Devolve também a tela apresentada, em :page."
+  ([world consumer]
+   (authorize! world consumer ["openid" (:scope consumer)]))
+  ([{:keys [realm session handler] :as world} consumer scopes]
+   (let [own (assoc (fresh) :scopes scopes)
+         started (start! world (authorization-query consumer own))
+         intent-path (str (get-in started [:headers "location"]))
+         intent-id (second (re-matches #"/realms/[0-9a-f-]+/authorize/([0-9a-f-]+)" intent-path))
+         cookie (second (re-find #"(?:^|; )idp_oauth=([^;]+)" (str (get-in started [:headers "set-cookie"]))))
+         cookies (str "idp_oauth=" cookie "; idp_session_" realm "=" session)
+         screen (send! world handler {:request-method :get :uri intent-path :headers {"host" host "cookie" cookies}})
+         page (str (:body screen))
+         proof (second (re-find #"name=\"proof\" value=\"([^\"]+)\"" page))
+         _ (check "a sessão existente leva direto ao consentimento, sem pedir senha"
+                  (and intent-id cookie proof (str/includes? page "name=\"decision\"")
+                       (not (str/includes? page "type=\"password\""))))
+         decided (send! world handler {:request-method :post :uri (str intent-path "/decision")
+                                       :headers {"host" host "origin" origin "content-type" form-type "cookie" cookies}
+                                       :body (form {"decision" "allow" "proof" proof})})
+         location (str (get-in decided [:headers "location"]))
+         code (second (re-find #"[?&]code=([^&]+)" location))]
+     (check "aprovação devolve o código com o state do pedido"
+            (and (= 303 (:status decided)) code (str/includes? location (str "state=" (:state own)))))
+     (assoc own :intent-id (parse-uuid intent-id) :code code :page page))))
 
 (defn- validated
   "Consumidor: as claims do ID token se tipo, algoritmo, assinatura por chave do jwks_uri, emissor, audiência, nonce
@@ -274,14 +277,20 @@
                    (< (quot (System/currentTimeMillis) 1000) exp))
           found)))))
 
+(defn- token!
+  "POST /token do código, com o Basic do consumidor. extra são campos a mais do formulário."
+  [{:keys [handler paths] :as world} consumer {:keys [code verifier]} extra]
+  (send! world handler {:request-method :post :uri (:token paths)
+                        :headers {"content-type" form-type "authorization" (:authorization consumer)}
+                        :body (form (merge {"grant_type" "authorization_code" "redirect_uri" redirect
+                                            "code" code "code_verifier" verifier}
+                                           extra))}))
+
 (defn- grant!
   "Uma autorização e a troca dela por POST /token. Devolve os tokens e as claims validadas do ID token."
-  [{:keys [issuer handler paths] :as world} consumer]
-  (let [{:keys [intent-id code verifier nonce state]} (authorize! world consumer)
-        response (send! world handler {:request-method :post :uri (:token paths)
-                                       :headers {"content-type" form-type "authorization" (:authorization consumer)}
-                                       :body (form {"grant_type" "authorization_code" "redirect_uri" redirect
-                                                    "code" code "code_verifier" verifier})})
+  [{:keys [issuer paths] :as world} consumer]
+  (let [{:keys [intent-id code verifier nonce state] :as authorized} (authorize! world consumer)
+        response (token! world consumer authorized {})
         body (when (= 200 (:status response)) (json/read-str (:body response)))
         jwks (public-document world (:jwks paths))
         identity-claims (when-let [id-token (get body "id_token")]
@@ -422,6 +431,59 @@
        (check "o UserInfo anunciado, usado acima, é o do issuer confiável"
               (= (str issuer "/userinfo") (get discovery "userinfo_endpoint")))
        (check "nada sensível nos logs" (silent? world (sensitive world api-grant own)))))))
+
+(deftest openid-alone-grants-userinfo-to-a-client-that-also-reads-another-api
+  (in-scenario
+   (fn [admin-ds runtime-ds _root directory]
+     (let [{:keys [profile notes realm realm-id issuer handler paths] :as world} (world! admin-ds runtime-ds directory)
+           {:keys [application client]} profile
+           link! (fn [resource scopes]
+                   (resources/set-client-scopes! admin-ds realm application client resource scopes))
+           _ (link! (:resource notes) [(:scope notes)])
+           undirected (dissoc profile :audience)
+           own (authorize! world undirected ["openid"])
+           page (:page own)
+           elsewhere (token! world profile own {"resource" (:audience notes)})
+           unconsumed (issuance-of (:intent-id own))
+           redeemed (token! world profile own {})
+           body (when (= 200 (:status redeemed)) (json/read-str (:body redeemed)))
+           access (get body "access_token")
+           id-token (get body "id_token")
+           jwks (public-document world (:jwks paths))
+           id-claims (when id-token
+                       (validated jwks {:issuer issuer :client client :nonce (:nonce own)} id-token))
+           sub (get id-claims "sub")]
+       (check "o consentimento mostra o destino, o sentido do UserInfo e userinfo:read"
+              (every? #(str/includes? page %)
+                      [(str "<dt>Audiência</dt><dd>" (:audience profile) "</dd>") "<li>userinfo:read</li>"
+                       "O destino deste acesso é o UserInfo deste realm"]))
+       (check "o consentimento não traz a outra API nem anuncia renovação"
+              (not-any? #(str/includes? page %) [(:audience notes) (:scope notes) "renovar"]))
+       (check "outra audiência na troca: 400 invalid_target, sem consumir o código"
+              (and (= [400 "invalid_target"]
+                      [(:status elsewhere) (get (json/read-str (:body elsewhere)) "error")])
+                   (nil? unconsumed)))
+       (check "sem resource na troca: openid e userinfo:read, sem renovação"
+              (and access
+                   (= #{"openid" "userinfo:read"} (set (str/split (str (get body "scope")) #" ")))
+                   (not (contains? body "refresh_token"))))
+       (check "o acesso é do cliente, para o UserInfo do realm e só com userinfo:read"
+              (= [(:audience profile) "userinfo:read" client] (mapv (claims access) ["aud" "scope" "client_id"])))
+       (check "o UserInfo devolve o sub do ID token validado"
+              (and sub (= (subject-answer sub) (userinfo world handler :get access))))
+
+       (link! (:resource profile) [])
+       (let [asked (assoc (fresh) :scopes ["openid"])
+             before (intents realm-id)
+             refused (start! world (authorization-query undirected asked))
+             location (str (get-in refused [:headers "location"]))]
+         (check "sem vínculo com o UserInfo: invalid_scope, sem cair na outra API"
+                (and (= 303 (:status refused))
+                     (= [["error" "invalid_scope"] ["iss" issuer] ["state" (:state asked)]]
+                        (sort-by first (redirect-pairs location)))))
+         (check "sem vínculo com o UserInfo: nenhuma intenção" (= before (intents realm-id))))
+       (check "nada sensível nos logs"
+              (silent? world (sensitive world (assoc own :access access :id-token id-token))))))))
 
 (deftest userinfo-refuses-other-tokens-and-realm-and-separates-503-from-401
   (in-scenario

@@ -101,7 +101,8 @@ As recusas sem efeito não ficam registradas no banco. O log HTTP não traz toke
 
 | Função | Quem executa |
 | --- | --- |
-| `idp_api.redeem_oauth_code_v3` | runtime, pela matriz |
+| `idp_api.redeem_oauth_code_v4` | runtime, pela matriz; é a que a troca chama |
+| `idp_api.redeem_oauth_code_v3` | só o dono desde o [corte da V030](oauth-resgate.md#corte-das-entradas-antigas-v030); a V4 a aplica quando há digest de refresh |
 | `idp_api.rotate_oauth_refresh` | runtime, pela matriz |
 | `idp_api.oauth_refresh_policy` | nenhum serviço |
 

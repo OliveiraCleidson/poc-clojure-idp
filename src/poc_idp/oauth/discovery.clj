@@ -21,8 +21,9 @@
 (defn metadata
   "Os metadados do emissor (RFC 8414 e OpenID Connect Discovery 1.0): só o que este perfil atende. Os falsos e as
   listas curtas substituem padrões da especificação que anunciariam mais. end-session? verdadeiro acrescenta o
-  end_session_endpoint, só para quando o servidor atende o logout (OAuth-14)."
-  [issuer & [end-session?]]
+  end_session_endpoint, só para quando o servidor atende o logout (OAuth-14). assertion? verdadeiro acrescenta
+  private_key_jwt à rota de token, nunca à de introspecção, só para quando essa rota o aceita."
+  [issuer & [end-session? assertion?]]
   (cond-> {"issuer" issuer
            "authorization_endpoint" (str issuer "/authorize")
            "token_endpoint" (str issuer "/token")
@@ -41,16 +42,18 @@
            "authorization_response_iss_parameter_supported" true
            "request_parameter_supported" false
            "request_uri_parameter_supported" false}
-    end-session? (assoc "end_session_endpoint" (str issuer "/end-session"))))
+    end-session? (assoc "end_session_endpoint" (str issuer "/end-session"))
+    assertion? (-> (update "token_endpoint_auth_methods_supported" conj "private_key_jwt")
+                   (assoc "token_endpoint_auth_signing_alg_values_supported" ["RS256"]))))
 
 (defn published
   "A resposta 200 de um realm que pode ser publicado. CORS aberto e sem credenciais, porque o conteúdo é público."
-  [endpoint issuer jwks & [end-session?]]
+  [endpoint issuer jwks & [end-session? assertion?]]
   {:status 200
    :headers {"content-type" "application/json"
              "cache-control" (if (= :jwks endpoint) "public, max-age=60" "no-store")
              "access-control-allow-origin" "*"}
-   :body (json/write-str (if (= :jwks endpoint) jwks (metadata issuer end-session?)))})
+   :body (json/write-str (if (= :jwks endpoint) jwks (metadata issuer end-session? assertion?)))})
 
 (defn- realm
   "A linha do realm, nil sem ela ou ::unavailable se o banco falhar. Da falha só a categoria vai ao log."
@@ -69,8 +72,8 @@
   signing/load-keys devolveu, ou nil.
 
   200 só para realm ativo, com chave carregada e origem HTTPS. Banco indisponível é 503; todo o resto é o mesmo 404,
-  sem consultar o banco quando a configuração já basta para recusar. end-session? segue para metadata."
-  [ds signing-keys public-origin realm-id endpoint & [end-session?]]
+  sem consultar o banco quando a configuração já basta para recusar. end-session? e assertion? seguem para metadata."
+  [ds signing-keys public-origin realm-id endpoint & [end-session? assertion?]]
   (let [issuer (request/issuer public-origin realm-id)
         jwks (signing/public-jwks signing-keys realm-id)]
     (if-not (and issuer jwks (#{:discovery :jwks} endpoint))
@@ -78,5 +81,5 @@
       (let [row (realm ds realm-id)]
         (cond
           (= ::unavailable row) unavailable
-          (:active row) (published endpoint issuer jwks end-session?)
+          (:active row) (published endpoint issuer jwks end-session? assertion?)
           :else not-found)))))

@@ -6,6 +6,7 @@
   (:require [clojure.data.json :as json]
             [poc-idp.db :as db]
             [poc-idp.oauth.client :as client]
+            [poc-idp.oauth.client-assertion-exchange :as assertion-exchange]
             [poc-idp.oauth.request :as oauth-request]
             [poc-idp.server.basic :as server-basic]
             [poc-idp.services :as services])
@@ -19,7 +20,7 @@
 (def ^:private authorization-pattern #"(?i)(basic|bearer) +([A-Za-z0-9._~+/-]+=*)")
 (def ^:private challenges {"basic" "Basic realm=\"poc-idp\"" "bearer" "Bearer realm=\"poc-idp\""})
 
-;; client_secret_post e client_assertion não são aceitos: credencial no corpo é sempre recusada.
+;; client_secret_post continua recusado; assertions só entram no ramo dedicado de client_credentials.
 (def ^:private credential-fields ["client_secret" "client_assertion" "client_assertion_type"])
 
 ;; --- respostas --------------------------------------------------------------
@@ -108,8 +109,8 @@
     (refused 400 "invalid_request" nil)
     (if-let [text (body-text request max-body-bytes)]
       ;; O leitor recusa o ambíguo antes de qualquer campo vazio ou desconhecido ser posto de lado.
-      (if-let [fields (oauth-request/read-token-form text)]
-        {:fields fields}
+      (if-let [details (oauth-request/read-token-form-details text)]
+        details
         (refused 400 "invalid_request" nil))
       (refused 413 "invalid_request" nil))))
 
@@ -197,6 +198,17 @@
           "invalid_client" (challenged "basic" nil)
           (refused 400 error nil))))))
 
+(defn- assertion-service-token [deps realm-id fields present correlation]
+  (let [{:keys [status body]} (assertion-exchange/issue! deps realm-id fields present correlation)]
+    (case status
+      :ok (reply 200 (json/write-str body) nil)
+      :invalid-client (refused 400 "invalid_client" nil)
+      :invalid-request (refused 400 "invalid_request" nil)
+      :invalid-target (refused 400 "invalid_target" nil)
+      :invalid-scope (refused 400 "invalid_scope" nil)
+      :unavailable (refused 503 "temporarily_unavailable" nil)
+      (refused 503 "temporarily_unavailable" nil))))
+
 (defn- answer-refresh
   "O giro: só com client_secret_basic. authentication já recusou o Basic com Origin."
   [deps realm-id fields basic correlation]
@@ -227,12 +239,15 @@
   "Responde um pedido em que routes/token-realm deu realm-id. deps:
 
   :ds :origin (IDP_PUBLIC_ORIGIN)
+  :assertion-ds     DataSource privilegiado, separado de :ds; nil desabilita client_assertion
   :signer-for     (fn [realm-id]) -> issue! do realm, ou nil sem chave configurada
   :exchange!      (fn [ds realm-id grant issue!]) -> {:status :ok :body json} | {:status :invalid-grant}
                   | {:status :invalid-target} | {:status :invalid-scope} | {:status :invalid-client}
   :same-origin?   (fn [uri-cadastrada origin-recebida])
   :form-type?     (fn [request]) -> urlencoded em UTF-8
   :max-body-bytes limite do corpo
+
+  :assertion-clock (fn [] Instant) opcional para relógio sintético nos testes da assertion
 
   correlation é o texto do UUID que o servidor deu ao pedido; o giro o leva como UUID."
   [deps realm-id request correlation]
@@ -242,13 +257,20 @@
      (let [{:keys [basic] :as identified} (authentication request)]
        (if (:status identified)
          identified
-         (let [{:keys [fields] :as outcome} (read-fields deps request)
+         (let [{:keys [fields present] :as outcome} (read-fields deps request)
                sent (get-in request [:headers "origin"])]
            (cond
              (not fields) outcome
              (= "client_credentials" (fields "grant_type"))
-             (if sent (refused 400 "invalid_request" nil)
-                 (service-token deps realm-id fields basic correlation))
+             (if (contains? (:headers request) "origin")
+               (refused 400 "invalid_request" nil)
+               (if (and (not basic)
+                        (or (contains? present "client_assertion")
+                            (contains? present "client_assertion_type")))
+                 (assertion-service-token deps realm-id fields present correlation)
+                 (if (some present ["client_assertion" "client_assertion_type"])
+                   (refused 400 "invalid_request" nil)
+                   (service-token deps realm-id fields basic correlation))))
              (refresh? fields) (if sent
                                  (refused 400 "invalid_request" nil)
                                  (answer-refresh deps realm-id fields basic correlation))

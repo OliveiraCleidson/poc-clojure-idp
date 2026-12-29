@@ -3,12 +3,16 @@
             [clojure.string :as str]
             [poc-idp.access :as access]
             [poc-idp.applications :as applications]
+            [poc-idp.assertion-pool :as assertion-pool]
             [poc-idp.auth :as auth]
             [poc-idp.clients :as clients]
             [poc-idp.db :as db]
             [poc-idp.delivery :as delivery]
             [poc-idp.introspection-credentials :as introspection]
+            [poc-idp.installation :as installation]
             [poc-idp.migrations :as migrations]
+            [poc-idp.mfa-operator :as mfa-operator]
+            [poc-idp.mfa-pool :as mfa-pool]
             [poc-idp.realms :as realms]
             [poc-idp.resources :as resources]
             [poc-idp.server :as server]
@@ -19,8 +23,14 @@
 
 (def usage "Uso:
   clojure -M -m poc-idp.cli migrate
+  clojure -M -m poc-idp.cli master initialize <realm-uuid> <console-app-uuid> <client-uuid> <callback-exato> <user-uuid>
+  clojure -M -m poc-idp.cli master revoke <master-uuid>
+  clojure -M -m poc-idp.cli master recover <master-uuid> <user-uuid>
+  clojure -M -m poc-idp.cli mfa authorize <realm-uuid> <user-uuid> <enrollment|replacement> <arquivo-novo>
+  clojure -M -m poc-idp.cli mfa policy <realm|master> <uuid> <require|relax>
   clojure -M -m poc-idp.cli service create <realm> <app> <escopos>
   clojure -M -m poc-idp.cli service rotate <realm> <service> <arquivo-novo>
+  clojure -M -m poc-idp.cli service add-key <realm> <service> <arquivo-jwk-publico>
   clojure -M -m poc-idp.cli service revoke <realm> <service> <credencial>
   clojure -M -m poc-idp.cli service suspend <realm> <service>
   clojure -M -m poc-idp.cli service history <realm> <service>
@@ -68,6 +78,7 @@
   clojure -M -m poc-idp.cli mailer run
   clojure -M -m poc-idp.cli serve
 
+mfa policy recebe o UUID do realm ou, em master, o da instalação. relax desliga só a política indicada.
 Todo client set-scopes desliga a renovação do vínculo, mesmo repetindo o conjunto.
 client set-refresh grava a política. Mantenha off até toda a frota ser compatível.
 A renovação exige nova habilitação e novo consentimento.
@@ -106,6 +117,33 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
 (defn- validate-command! [args]
   (case (first args)
     "service" (services/validate! (rest args))
+    "mfa" (if (= "policy" (second args))
+            (let [[_ _ scope target requirement] args]
+              (when-not (and (= 5 (count args))
+                             (mfa-operator/policy-scopes scope)
+                             (contains? mfa-operator/policy-requirements requirement))
+                (throw (ex-info "Uso inválido" {:code :usage})))
+              ;; UUID/fromString completa grupos curtos: a política só aceita o alvo escrito por inteiro.
+              (when-not (= (str/lower-case target) (str (realms/parse-id target)))
+                (throw (ex-info "UUID inválido" {:code :invalid-uuid}))))
+            (let [[_ operation realm-id user-id purpose] args]
+              (when-not (and (= "authorize" operation) (= 6 (count args)) (mfa-operator/purposes purpose))
+                (throw (ex-info "Uso inválido" {:code :usage})))
+              ;; O quinto argumento é um caminho, conferido na operação.
+              (realms/parse-id realm-id)
+              (realms/parse-id user-id)))
+    "master" (let [[_ operation & values] args]
+               (case operation
+                 "initialize" (if (= 5 (count values))
+                                (do (run! realms/parse-id (take 3 values))
+                                    (clients/validate-redirect-uri (nth values 3))
+                                    (realms/parse-id (nth values 4)))
+                                (throw (ex-info "Uso inválido" {:code :usage})))
+                 "revoke" (if (= 1 (count values)) (realms/parse-id (first values))
+                              (throw (ex-info "Uso inválido" {:code :usage})))
+                 "recover" (if (= 2 (count values)) (run! realms/parse-id values)
+                               (throw (ex-info "Uso inválido" {:code :usage})))
+                 (throw (ex-info "Uso inválido" {:code :usage}))))
     "migrate" (when-not (= 1 (count args)) (throw (ex-info "Uso inválido" {:code :usage})))
     "realm" (let [[_ operation & values] args]
               (case operation
@@ -246,15 +284,37 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
                           (finally (db/close! recovery-ds))))
       :else invitations)))
 
+(declare emit!)
+
+;; No comando mfa o resultado e o erro levam a correlação gravada: falha no fechamento não toma o lugar deles.
+(defn- close-keeping-outcome! [ds]
+  (try
+    (db/close! ds)
+    (catch Throwable _
+      (try (binding [*out* *err*] (emit! "warn" "pool_close_failed" {"pool" "admin"}))
+           (catch Throwable _ nil)))))
+
 (defn execute [args]
   (validate-command! args)
   (let [mailer (when (= "mailer" (first args)) (mailer-settings))
         purpose (case (first args) "migrate" :migration "mailer" :mailer :admin)
         ds (db/datasource purpose)]
     (try
-      (when (#{"user" "app" "client" "resource" "access" "delivery" "service"} (first args)) (db/require-operator! ds))
+      (when (#{"user" "app" "client" "resource" "access" "delivery" "service" "master" "mfa"} (first args)) (db/require-operator! ds))
       (case (first args)
         "service" (services/operate! ds (rest args))
+        "mfa" (if (= "policy" (second args))
+                (let [[_ _ scope target requirement] args]
+                  (mfa-operator/set-login-policy! ds scope (realms/parse-id target)
+                                                  (mfa-operator/policy-requirements requirement)))
+                (let [[_ _ realm-id user-id purpose file] args]
+                  (mfa-operator/authorize! ds (realms/parse-id realm-id) (realms/parse-id user-id) purpose file)))
+        "master" (let [[_ operation & values] args]
+                   (case operation
+                     "initialize" (let [[realm application client redirect target] values]
+                                    (installation/initialize! ds realm application client redirect target))
+                     "revoke" (installation/revoke! ds (first values))
+                     "recover" (installation/recover! ds (first values) (second values))))
         "migrate" (if (= 1 (count args)) (migrations/migrate! ds) (throw (ex-info "Uso inválido" {:code :usage})))
         "realm" (let [[_ operation & values] args]
                   (case operation
@@ -318,12 +378,16 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
                        "retry" (delivery/retry! ds realm-id delivery-id)))
         "mailer" (run-mailer! ds mailer)
         (throw (ex-info "Uso inválido" {:code :usage})))
-      (finally (db/close! ds)))))
+      (finally
+        (if (= "mfa" (first args))
+          (close-keeping-outcome! ds)
+          (db/close! ds))))))
 
 (defn- error-info [exception]
   (let [code (or (:code (ex-data exception)) (db/failure-kind exception))]
     (case code
       :configuration {:code "configuration_error" :message "Confira a configuração e use um terminal para provisionar contas." :exit 5}
+      :mfa-authority {:code "mfa_authority_error" :message "A autoridade do verificador MFA não pôde ser conferida; o servidor não subiu." :exit 5}
       :invalid-uuid {:code "invalid_uuid" :message "UUID inválido." :exit 3}
       :invalid-name {:code "invalid_name" :message "O nome deve ser uma string não vazia." :exit 3}
       :invalid-email {:code "invalid_email" :message "E-mail inválido." :exit 3}
@@ -344,6 +408,7 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
       :realm-unavailable {:code "realm_unavailable" :message "Realm desativado durante a autenticação." :exit 4}
       :account-unavailable {:code "account_unavailable" :message "Conta suspensa ou autenticação obsoleta." :exit 4}
       :operator-required {:code "operator_required" :message "A role SQL não tem autoridade operacional." :exit 4}
+      :installation-rejected {:code "installation_mandate_rejected" :message "A transição do mandato de instalação foi recusada; consulte a trilha administrativa." :exit 4}
       :database-credentials {:code "database_credentials_error" :message "As credenciais do banco foram recusadas." :exit 5}
       :database-permission {:code "database_permission_error" :message "O papel do banco não tem as permissões necessárias." :exit 5}
       :database-access-policy {:code "database_access_policy_error" :message "A política do banco recusou a conexão." :exit 5}
@@ -351,6 +416,7 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
       :database-tls {:code "database_tls_error" :message "A validação TLS do banco falhou." :exit 5}
       :database-schema {:code "database_schema_error" :message "O schema do banco é incompatível ou não está migrado." :exit 5}
       :database-unavailable {:code "database_unavailable" :message "O banco está indisponível." :exit 5}
+      :password-policy {:code "password_policy" :message "A nova senha deve ter ao menos 15 caracteres Unicode e não pode ser comum." :exit 3}
       :invalid-password {:code "invalid_password" :message "As senhas não coincidem." :exit 3}
       :not-found {:code "not_found" :message "Realm não encontrado ou inativo." :exit 4}
       ;; O mesmo código público, sem atribuir a ausência ao realm.
@@ -359,6 +425,9 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
       :unsafe-operator-logging {:code "unsafe_database_logging" :message "Desative o log de parâmetros para o login do operador. Nenhuma credencial foi criada." :exit 5}
       :unconfirmed-record {:code "unconfirmed_record" :message "A releitura não confirmou a gravação. Nada foi alterado." :exit 5}
       :credential-limit {:code "credential_limit" :message "O cliente já tem duas credenciais vigentes; retire uma antes. Nada foi alterado." :exit 4}
+      :assertion-key {:code "invalid_key" :message "O arquivo deve ter até 8192 bytes com um JWK público RSA de 2048 bits ou mais e somente kty, use, alg, kid, n e e, sem repetição. Nada foi alterado." :exit 3}
+      :assertion-key-exists {:code "key_id_in_use" :message "Este serviço já teve uma chave com o mesmo kid; use outro. Nada foi alterado." :exit 4}
+      :assertion-authority {:code "assertion_authority_error" :message (str "Os logins do banco não isolam a emissão por asserção como exigido. O servidor não subiu. Motivo: " (some-> (:reason (ex-data exception)) name) ".") :exit 5}
       :secret-destination {:code "secret_destination_error" :message "Destino recusado: use um arquivo novo num diretório seu, modo 0700, sem link no caminho, sem ACL que conceda acesso a outros e com ancestrais que só você ou o root possam trocar. Nada foi alterado." :exit 3}
       :secret-file-exists {:code "secret_file_exists" :message "O arquivo do segredo já existe e não foi alterado. Nenhuma credencial foi criada; use um caminho novo." :exit 4}
       :secret-delivery-failed {:code "secret_delivery_error" :message "Falha ao gravar o segredo. Nenhuma credencial foi criada; se o arquivo ficou no destino, descarte-o." :exit 5}
@@ -370,6 +439,16 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
       :introspection-credential-limit {:code "credential_limit" :message "A API já tem duas credenciais de introspecção vigentes; retire uma antes. Nada foi alterado." :exit 4}
       :introspection-add-unknown {:code "commit_unknown" :message (str "Commit sem confirmação da credencial " (:credential (ex-data exception)) ". Guarde o arquivo e rode resource list-introspection-credentials: o ID na lista confirma o registro, e o segredo só vale com retired_at vazio. Sem o ID, descarte o arquivo.") :exit 5}
       :introspection-retire-unknown {:code "commit_unknown" :message (str "Commit sem confirmação da retirada da credencial " (:credential (ex-data exception)) ". Rode resource list-introspection-credentials: com retired_at preenchido a retirada vale; vazio, repita resource retire-introspection-credential.") :exit 5}
+      :mfa-account-unavailable {:code "account_unavailable" :message "Conta ou realm indisponível para o segundo fator. Nenhuma autorização foi emitida." :exit 4}
+      :mfa-purpose-mismatch {:code "purpose_mismatch" :message "A finalidade não corresponde à conta: enrollment é para conta sem fator e replacement para conta com fator. Nenhuma autorização foi emitida." :exit 4}
+      :mfa-unsafe-logging {:code "unsafe_database_logging" :message "Desative o log de parâmetros para o login do operador. Nenhuma autorização foi emitida." :exit 5}
+      :mfa-authorization-unknown {:code "commit_unknown" :message "Sem confirmação da autorização: ela pode ter sido emitida, e nenhum token foi gravado. Antes de nova emissão, procure a correlação deste envelope em user events; emitir outra invalida a anterior e a inscrição pendente." :exit 5}
+      :mfa-delivery-collision {:code "secret_delivery_error" :message "A autorização foi emitida e o token não foi entregue: o arquivo passou a existir durante a operação e não foi alterado. Ele não é deste comando; não o apague. Confira a correlação em user events; nova emissão é decisão explícita, em caminho novo, e invalida esta e a inscrição pendente." :exit 5}
+      :mfa-delivery-failed {:code "secret_delivery_error" :message "A autorização foi emitida e a entrega do token falhou. Se este comando deixou arquivo no destino, ele pode estar incompleto: não o use e descarte só esse. Confira a correlação em user events; nova emissão é decisão explícita e invalida esta e a inscrição pendente." :exit 5}
+      :mfa-policy-rejected {:code "mfa_policy_rejected" :message "Política recusada; a regra não mudou. Confira o UUID do escopo e, para exigir, se há conta ativa com fator confirmado (no master, o titular do mandato)." :exit 4}
+      :mfa-policy-not-executed {:code "mfa_policy_error" :message "O banco não executou a política por argumento ou isolamento recusado. Nada foi alterado." :exit 5}
+      :mfa-policy-lock-unavailable {:code "mfa_policy_lock_unavailable" :message "O banco não obteve a trava a tempo e a política não foi aplicada. O comando não repete; executar de novo é uma decisão sua." :exit 5}
+      :mfa-policy-unknown {:code "commit_unknown" :message "Sem confirmação da política: a mudança pode ter sido gravada e sessões podem ter sido removidas. O comando não repete. Procure a correlação deste envelope na coluna correlation de idp_installation.login_policy_events e confira escopo, alvo e decisão; sem registro ou com mais de uma leitura possível, o resultado segue desconhecido." :exit 5}
       :delivery-not-found {:code "delivery_not_found" :message "Entrega não encontrada no realm." :exit 4}
       :delivery-not-failed {:code "delivery_not_failed" :message "Só uma entrega com falha pode ser reprocessada." :exit 4}
       :delivery-exhausted {:code "delivery_exhausted" :message "Sem tentativas restantes; emita um novo convite." :exit 4}
@@ -386,21 +465,54 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
                          "correlation" (str (UUID/randomUUID))}
                         values))))
 
+;; Só a operação mfa põe correlação e estado na falha; os demais comandos seguem com o envelope de antes.
+(defn- failure-report [exception]
+  (let [{:keys [code message exit]} (error-info exception)
+        {:keys [operation-correlation state expires-at]} (ex-data exception)]
+    {:exit exit
+     :values (cond-> {"ok" false "error" {"code" code "message" message}}
+               operation-correlation
+               (assoc "correlation" (str operation-correlation)
+                      "data" (json-value (cond-> {:state state} expires-at (assoc :expires_at expires-at)))))}))
+
+;; A abertura segue a ordem de dependência; falhas tentam fechar em ordem inversa sem ocultar a falha original.
+(defn- close-serving-pool! [[kind value]]
+  (try
+    (case kind
+      :mfa (mfa-pool/close! value)
+      (:assertion :runtime) (db/close! value))
+    (catch Throwable _
+      (try (emit! "warn" "pool_close_failed" {"pool" (name kind)}) (catch Throwable _ nil)))))
+
+(defn- start-serving! []
+  (let [runtime (db/datasource :runtime)
+        opened (atom [[:runtime runtime]])]
+    (try
+      (let [assertion (assertion-pool/open! runtime)]
+        (when assertion (swap! opened conj [:assertion assertion]))
+        (let [verifier (mfa-pool/open! runtime assertion)]
+          (when verifier (swap! opened conj [:mfa verifier]))
+          {:instance (server/start! runtime assertion verifier)
+           :pools @opened}))
+      (catch Throwable failure
+        (doseq [pool (reverse @opened)] (close-serving-pool! pool))
+        (throw failure)))))
+
+(defn- stop-serving! [{:keys [instance pools]}]
+  (server/begin-draining!)
+  (try
+    (server/stop! instance)
+    (catch Throwable _
+      (try (emit! "warn" "server_drain_deadline" {"deadline_ms" 5000}) (catch Throwable _ nil)))
+    (finally
+      (doseq [pool (reverse pools)] (close-serving-pool! pool)))))
+
 (defn -main [& args]
   (try
     (if (= ["serve"] args)
-      (let [ds (db/datasource :runtime)
-            instance (server/start! ds)]
+      (let [{:keys [instance] :as serving} (start-serving!)]
         (emit! "info" "server_started" {})
-        (.addShutdownHook (Runtime/getRuntime)
-                          (Thread. (fn []
-                                     (server/begin-draining!)
-                                     (try
-                                       (server/stop! instance)
-                                       (catch Exception _
-                                         (emit! "warn" "server_drain_deadline" {"deadline_ms" 5000}))
-                                       (finally
-                                         (db/close! ds))))))
+        (.addShutdownHook (Runtime/getRuntime) (Thread. #(stop-serving! serving)))
         (server/join! instance))
       (let [data (json-value (execute args))]
         (emit! "info" "command_complete"
@@ -408,14 +520,14 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
                  ;; Só a escrita publica no envelope a correlação gravada; consulta tem a própria.
                  (or (and (= "user" (first args)) (account-writes (second args)))
                      (and (= "service" (first args)) (get data "correlation"))
-                     (contains? #{["app" "create"] ["client" "create"] ["client" "create-confidential"] ["client" "add-credential"] ["client" "retire-credential"] ["client" "set-scopes"] ["resource" "create"] ["resource" "add-scope"] ["resource" "add-introspection-credential"] ["resource" "retire-introspection-credential"] ["access" "grant"] ["access" "revoke"] ["access" "invite"] ["delivery" "retry"]}
+                     (contains? #{["mfa" "authorize"] ["mfa" "policy"] ["app" "create"] ["client" "create"] ["client" "create-confidential"] ["client" "add-credential"] ["client" "retire-credential"] ["client" "set-scopes"] ["resource" "create"] ["resource" "add-scope"] ["resource" "add-introspection-credential"] ["resource" "retire-introspection-credential"] ["access" "grant"] ["access" "revoke"] ["access" "invite"] ["delivery" "retry"] ["master" "initialize"] ["master" "revoke"] ["master" "recover"]}
                                 (vec (take 2 args))))
                  (assoc "correlation" (get data "correlation"))
                  ;; Repetir a política vigente não grava nada e não traz correlação.
                  (and (= ["client" "set-refresh"] (take 2 args)) (get data "correlation"))
                  (assoc "correlation" (get data "correlation"))))))
     (catch Exception exception
-      (let [{:keys [code message exit]} (error-info exception)]
+      (let [{:keys [exit values]} (failure-report exception)]
         (binding [*out* *err*]
-          (emit! "error" "command_failed" {"ok" false "error" {"code" code "message" message}}))
+          (emit! "error" "command_failed" values))
         (System/exit exit)))))

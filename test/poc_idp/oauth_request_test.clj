@@ -626,3 +626,146 @@ b" "a	b" "ç" 42 :x]]
                                [(str challenge "=") verifier]
                                [(str (subs challenge 0 42) "N") verifier]]]
       (is (false? (request/valid-code-verifier? stored received)) (pr-str [stored received])))))
+
+;; --- OIDC: destino padrão do UserInfo ---------------------------------------
+
+(def ^:private userinfo (str "https://userinfo.invalid/realms/" realm-id))
+
+(def ^:private openid-only
+  (-> oidc (dissoc "resource") (assoc "scope" "openid")))
+
+(def ^:private defaulted
+  (assoc validated :resource userinfo :scopes #{"userinfo:read"} :openid? true :nonce nonce :default-userinfo? true))
+
+(deftest openid-alone-without-resource-targets-the-realm-userinfo
+  (is (= {:outcome :request :request defaulted} (evaluated (query openid-only) redirect-uri)))
+  (is (= defaulted (result (reverse (seq openid-only)))) "a ordem não importa")
+  (testing "a audiência é a do realm do emissor"
+    (let [other (UUID/randomUUID)
+          outcome (request/evaluate (request/read-request (query openid-only)) origin other
+                                    (assoc client :realm_id other))]
+      (is (= (str "https://userinfo.invalid/realms/" other) (get-in outcome [:request :resource]))))))
+
+(deftest only-a-truly-absent-resource-defaults
+  (testing "presente sem valor, com ou sem \"=\", continua sendo resource"
+    (doseq [extra ["&resource=" "&resource" (str "&" (encoded-name "resource") "=")]
+            :let [text (str (query openid-only) extra)]]
+      (is (= "" (get-in (request/read-request text) [:params "resource"])) extra)
+      (is (= "invalid_target" (error-in redirect-uri (:location (evaluated text redirect-uri)))) extra)))
+  (testing "os outros vazios continuam omitidos"
+    (is (= {:client-id client-id :params (assoc openid-only "resource" "")}
+           (request/read-request (query (assoc openid-only "resource" "" "prompt" "" "max_age" "" "acr_values" ""
+                                               "claims_locales" "" "response_mode" ""))))))
+  (testing "inválido"
+    (doseq [value [" " "http://api.example.test" "urn:api:orders" (str userinfo " ") (str userinfo "?")]]
+      (is (= "invalid_target" (result (assoc openid-only "resource" value))) (pr-str value))))
+  (testing "repetido é local, vazio ou não"
+    (doseq [text [(str (query openid-only) "&resource=&resource=")
+                  (str (query openid-only) "&resource&resource=" (encode resource))
+                  (str (query (assoc openid-only "resource" resource)) "&" (encoded-name "resource") "=")]]
+      (is (= local (evaluated text redirect-uri)) text)))
+  (testing "openid sozinho com recurso explícito não basta, nem o do UserInfo"
+    (doseq [value [resource userinfo]]
+      (is (= "invalid_scope" (result (assoc openid-only "resource" value))) value))))
+
+(deftest the-default-needs-the-literal-openid-scope
+  (doseq [scope ["openid userinfo:read" "userinfo:read openid" "openid orders:read" "openid openid" "openid profile"
+                 "openid offline_access" "userinfo:read" "orders:read" " openid" "openid " "OpenID" "" nil]
+          :let [params (if scope (assoc openid-only "scope" scope) (dissoc openid-only "scope"))]]
+    (is (= "invalid_target" (result params)) (pr-str scope))))
+
+(deftest the-default-keeps-protocol-and-callback-checks
+  (doseq [[code params]
+          [["invalid_request" (dissoc openid-only "nonce")]
+           ["invalid_request" (assoc openid-only "nonce" "")]
+           ["invalid_request" (assoc openid-only "nonce" "   ")]
+           ["invalid_request" (assoc openid-only "nonce" "ç")]
+           ["invalid_request" (assoc openid-only "nonce" (padded 513))]
+           ["invalid_request" (dissoc openid-only "code_challenge")]
+           ["invalid_request" (assoc openid-only "code_challenge_method" "plain")]
+           ["unsupported_response_type" (assoc openid-only "response_type" "code id_token")]
+           ["invalid_request" (assoc openid-only "response_mode" "fragment")]
+           ["invalid_request" (assoc openid-only "claims" "{\"id_token\":{\"acr\":{\"essential\":true}}}")]
+           ["invalid_request" (assoc openid-only "request_uri" "https://x.example.test/r")]]]
+    (is (= code (result params)) (pr-str code (keys params))))
+  (testing "callback"
+    (is (= local (evaluated (query openid-only) "https://app.example.test/cb")))
+    (is (= :local (result (dissoc openid-only "redirect_uri"))))
+    (is (= :local (result (assoc openid-only "state" "ç"))))
+    (is (= {:outcome :redirect :location (str redirect-uri "&error=invalid_request" iss)}
+           (evaluated (query (dissoc openid-only "state")) redirect-uri)))))
+
+(deftest the-default-still-needs-the-exact-userinfo-registration
+  (let [row {:realm_id realm-id :audience_uri userinfo :resource_key "idp-userinfo" :environment "internal"}
+        check (fn [row] (request/verify-resource defaulted origin realm-id client row))]
+    (is (= {:outcome :request :request defaulted} (check row)))
+    (doseq [other [nil
+                   api
+                   (assoc api :audience_uri userinfo)
+                   (assoc row :resource_key "orders")
+                   (assoc row :environment "production")
+                   (assoc row :audience_uri resource)
+                   (assoc row :realm_id (UUID/randomUUID))]]
+      (is (= "invalid_target" (error-in redirect-uri (:location (check other)))) (pr-str other)))))
+
+;; --- OIDC: controles do pedido ----------------------------------------------
+
+(deftest oidc-controls-enter-the-request-only-when-present
+  (let [accepted (result oidc)]
+    (is (not-any? #(contains? accepted %) [:prompt :max-age :acr-values :default-userinfo?]))
+    (testing "prompt é um conjunto, e valor repetido é um só, como no escopo"
+      (doseq [[sent expected] [["none" #{"none"}] ["login" #{"login"}] ["consent" #{"consent"}]
+                               ["select_account" #{"select_account"}] ["login login" #{"login"}]
+                               ["select_account consent login" #{"login" "consent" "select_account"}]
+                               [(str/join " " (repeat 341 "login")) #{"login"}]]]
+        (is (= (assoc accepted :prompt expected) (result (assoc oidc "prompt" sent))) sent)))
+    (testing "max_age em segundos"
+      (doseq [[sent expected] [["0" 0] ["60" 60] ["007" 7] ["2147483647" 2147483647]]]
+        (is (= (assoc accepted :max-age expected) (result (assoc oidc "max_age" sent))) sent)))
+    (testing "acr_values na ordem de preferência"
+      (let [outcome (result (assoc oidc "acr_values" "urn:b 2 a"))]
+        (is (= (assoc accepted :acr-values ["urn:b" "2" "a"]) outcome))
+        (is (vector? (:acr-values outcome))))
+      (is (= [(repeated 2048)] (:acr-values (result (assoc oidc "acr_values" (repeated 2048)))))))
+    (testing "idioma e tela ficam nos locais, sem erro e sem campo"
+      (doseq [[name value] [["display" "popup"] ["display" "inexistente"] ["ui_locales" "xx-XX fr"]
+                            ["claims_locales" "xx-XX"] ["claims_locales" "  "]]]
+        (is (= accepted (result (assoc oidc name value))) name)))
+    (testing "também no destino padrão"
+      (is (= (assoc defaulted :prompt #{"none"} :max-age 0 :acr-values ["1"])
+             (result (assoc openid-only "prompt" "none" "max_age" "0" "acr_values" "1")))))))
+
+(deftest malformed-oidc-controls-are-refused
+  (doseq [[name values]
+          [["prompt" ["none login" "login none" "none consent select_account" "create" "None" "login  consent" " login"
+                      "login " "login,consent" "   " (str/join " " (repeat 342 "login"))]]
+           ["max_age" ["-1" "+1" "1.5" "1e3" " 1" "1 " "abc" "\u0661" "2147483648" "9999999999" "99999999999999999999"
+                       "00000000001"]]
+           ["acr_values" [" " " a" "a " "a  b" "a\tb" "a\nb" "ç" (repeated 2049)]]]
+          value values
+          params [oidc openid-only]]
+    (is (= "invalid_request" (result (assoc params name value))) (pr-str [name value])))
+  (testing "o valor recusado não volta no Location"
+    (doseq [name ["prompt" "max_age" "acr_values"]
+            :let [{:keys [location]} (evaluated (query (assoc oidc name "sentinela  x")) redirect-uri)]]
+      (is (not (str/includes? location "sentinela")) name)))
+  (testing "sem openid os controles continuam recusados"
+    (doseq [[name value] [["prompt" "none"] ["prompt" "login"] ["max_age" "0"] ["acr_values" "1"]
+                          ["claims_locales" "pt-BR"] ["claims_locales" "  "]]
+            params [base (dissoc oidc "scope") (assoc oidc "scope" "OpenID orders:read")]]
+      (is (= "invalid_request" (result (assoc params name value))) (pr-str [name value]))))
+  (testing "parâmetro repetido é local"
+    (doseq [name ["prompt" "max_age" "acr_values" "claims_locales" "display" "ui_locales"]
+            extra [(str name "=1&" name "=1") (str name "=&" (encoded-name name) "=1")]]
+      (is (= local (evaluated (str (query oidc) "&" extra) redirect-uri)) extra))))
+
+(deftest interaction-errors-return-only-code-state-and-iss
+  (doseq [[error code] [[:login-required "login_required"]
+                        [:consent-required "consent_required"]
+                        [:account-selection-required "account_selection_required"]
+                        [:access-denied "access_denied"]]]
+    (is (= (str redirect-uri "&error=" code "&state=S%20t%26a%3Dt%25e%2B%23" iss)
+           (request/error-location defaulted origin realm-id client error)))
+    (is (nil? (request/error-location (dissoc defaulted :state) origin realm-id client error)))
+    (is (nil? (request/error-location defaulted origin realm-id (client-for "https://app.example.test/cb") error)))
+    (is (nil? (request/error-location defaulted "http://idp.example.test" realm-id client error)))))

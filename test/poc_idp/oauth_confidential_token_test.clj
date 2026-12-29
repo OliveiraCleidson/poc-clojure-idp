@@ -287,9 +287,10 @@
               (doseq [result [refused accepted]]
                 ;; Controles: a saída foi capturada e o banco registrou o comando do resgate.
                 (check "linha do pedido capturada" (str/includes? (:log result) "http_request"))
-                (check "comando no log do banco" (str/includes? (:server result) "redeem_oauth_code_v3"))
+                (check "comando no log do banco" (str/includes? (:server result) "redeem_oauth_code_v4"))
                 (absent result))))
-          (is (= #{:status :sub :client-id :audience :scopes :openid? :nonce :jti :issued-at :intent-id :realm-id}
+          (is (= #{:status :sub :client-id :audience :scopes :openid? :nonce :jti :issued-at :intent-id :realm-id
+                   :auth-time :second-factor?}
                  (set (mapcat keys @signed))))
           (check "o assinador não recebe a credencial"
                  (not-any? #(str/includes? (pr-str @signed) %) (traces (:client fx) (:secret fx)))))
@@ -300,7 +301,7 @@
             (check "motivo" (str/includes? (:log result) "unsafe_database_logging"))
             (check "nenhum comando de resgate ou de giro saiu"
                    (not-any? #(str/includes? (:server result) %)
-                             ["redeem_oauth_code_v2" "redeem_oauth_code_v3" "rotate_oauth_refresh"]))
+                             ["redeem_oauth_code_v4" "rotate_oauth_refresh"]))
             (absent result)))
         (finally
           (sql! root (str role "RESET log_statement"))

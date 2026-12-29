@@ -12,10 +12,14 @@ DECLARE
     v_owner oid := (SELECT oid FROM pg_roles WHERE rolname = 'idp_api_owner');
     v_runtime text := COALESCE(NULLIF(current_setting('idp.runtime_login', true), ''), 'idp_runtime');
     v_schema oid := to_regnamespace('idp_api');
+    v_install_schema oid := to_regnamespace('idp_installation');
+    v_install_pred oid := to_regprocedure('idp_installation.is_installation_admin(uuid, uuid)');
     v_database oid := (SELECT oid FROM pg_database WHERE datname = current_database());
     v_grantees name[];
     v_mailers name[];
     v_issuers name[];
+    v_verifiers name[];
+    v_asserters name[];
     -- 'final' é a repetição que o migrate faz depois de criar os objetos, na mesma transação.
     v_stage text := COALESCE(current_setting('poc_idp.boundary_stage', true), '');
     v_queue oid := to_regclass('public.invitation_deliveries');
@@ -24,6 +28,13 @@ DECLARE
     v_clients oid := to_regclass('public.application_clients');
     -- MAINTAIN existe desde o PostgreSQL 17. No 16 fica nulo, has_table_privilege devolve nulo e o nome não é enviado.
     v_maintain text := CASE WHEN current_setting('server_version_num')::int >= 170000 THEN 'MAINTAIN' END;
+    -- Corte do resgate legado (V030): com a V4, ou com a leitura do fator que só a V030 dá ao dono, V1, V2 e V3 são só
+    -- do dono. Sem as duas é a origem histórica, em que o runtime ainda resgata por elas.
+    v_cut boolean := EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = to_regnamespace('idp_api')
+                                      AND proname = 'redeem_oauth_code_v4')
+        OR EXISTS (SELECT 1 FROM pg_attribute a
+                    WHERE a.attrelid = to_regclass('public.realm_sessions') AND a.attname = 'mfa_credential_id'
+                      AND NOT a.attisdropped AND has_column_privilege(v_owner, a.attrelid, a.attnum, 'SELECT'));
     v_found text;
 BEGIN
     -- Podem usar a API: o operador, o login efetivo e os logins que o DBA já deixou sem log de parâmetros aqui.
@@ -37,6 +48,12 @@ BEGIN
     -- O emissor da recuperação (V014) tem papel próprio: a credencial dele é autoridade de emissão de senha.
     SELECT COALESCE(array_agg(r.rolname), ARRAY[]::name[]) INTO v_issuers
       FROM pg_roles r WHERE NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_recovery_issuer'), 'MEMBER');
+    -- O verificador humano (V029) tem login próprio: só pede o desafio e publica a sessão forte.
+    SELECT COALESCE(array_agg(r.rolname), ARRAY[]::name[]) INTO v_verifiers
+      FROM pg_roles r WHERE NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_mfa_verifier'), 'MEMBER');
+    -- Emissor por asserção (V031): o papel e quem o recebe. Só emitem; não somam outra autoridade.
+    SELECT COALESCE(array_agg(r.rolname), ARRAY[]::name[]) INTO v_asserters
+      FROM pg_roles r WHERE NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_assertion_issuer'), 'MEMBER');
 
     -- Funções legítimas são as de assinatura exata; a lista pode ser vazia e nunca contém NULL.
     -- No aceite de convite, na troca e na recuperação de senha só o runtime configurado executa; parâmetro de log
@@ -45,19 +62,30 @@ BEGIN
         SELECT p.oid, p.proname::text,
                CASE WHEN p.proname = 'account_write'
                         THEN ARRAY(SELECT g FROM unnest(v_grantees) AS g
-                                    WHERE g <> ALL (v_mailers) AND g <> ALL (v_issuers))
+                                    WHERE g <> ALL (v_mailers) AND g <> ALL (v_issuers)
+                                      AND g <> ALL (v_verifiers) AND g <> ALL (v_asserters))
+                    WHEN p.proname IN ('mfa_challenge', 'publish_mfa_session', 'begin_mfa_enrollment',
+                                       'mfa_enrollment_challenge', 'confirm_mfa_enrollment',
+                                       'redeem_mfa_recovery_code', 'publish_bound_mfa_session')
+                        THEN ARRAY['idp_mfa_verifier']::name[]
                     WHEN p.proname IN ('claim_invitation_delivery', 'finish_invitation_delivery')
                         THEN ARRAY['idp_mailer']::name[]
                     WHEN p.proname IN ('claim_password_recovery', 'prepare_password_recovery',
                                        'finish_password_recovery')
                         THEN ARRAY['idp_recovery_issuer']::name[]
+                    WHEN p.proname = 'issue_assertion_service_access'
+                        THEN ARRAY['idp_assertion_issuer']::name[]
                     WHEN p.proname IN ('retry_invitation_delivery', 'add_oauth_client_credential',
                                        'retire_oauth_client_credential', 'set_client_refresh',
-                                       'add_oauth_introspection_credential', 'retire_oauth_introspection_credential')
+                                       'add_oauth_introspection_credential', 'retire_oauth_introspection_credential',
+                                       'authorize_mfa_enrollment')
                         THEN ARRAY['idp_operator']::name[]
                     WHEN p.proname IN ('oauth_scope_mark', 'oauth_grant_eligible', 'redeem_oauth_code_core',
                                        'prepare_oauth_consent_core', 'decide_oauth_consent_core',
-                                       'oauth_refresh_policy')
+                                       'oauth_refresh_policy', 'oauth_authentication_current',
+                                       'mfa_enrollment_authorization_required', 'mfa_enrollment_pending', 'mfa_step_valid')
+                        THEN ARRAY[]::name[]
+                    WHEN v_cut AND p.proname IN ('redeem_oauth_code', 'redeem_oauth_code_v2', 'redeem_oauth_code_v3')
                         THEN ARRAY[]::name[]
                     ELSE ARRAY(SELECT r.rolname FROM pg_roles r
                                WHERE r.rolname::text = v_runtime AND r.rolcanlogin AND r.rolname <> 'idp_operator') END
@@ -66,6 +94,8 @@ BEGIN
            AND (p.proname::text, oidvectortypes(p.proargtypes)) IN
                (('account_write', 'uuid, uuid, text, text, uuid'), ('accept_invite', 'uuid, uuid, text, uuid'),
                 ('change_password', 'uuid, text, uuid, bigint, text, uuid'),
+                ('rehash_password_for_login', 'uuid, text, uuid, bigint, text, uuid'),
+                ('mfa_step_valid', 'bigint'),
                 ('logout_all', 'uuid, text, uuid'), ('claim_invitation_delivery', ''),
                 ('finish_invitation_delivery', 'uuid, uuid, text, text, integer'),
                 ('retry_invitation_delivery', 'uuid, uuid, uuid'),
@@ -98,9 +128,32 @@ BEGIN
                 ('retire_oauth_introspection_credential', 'uuid, uuid, uuid, uuid'),
                 ('authenticate_oauth_resource', 'uuid, uuid, bytea'),
                 ('introspect_oauth_access', 'uuid, uuid, bytea, text, uuid'),
+                ('oauth_authentication_current', 'uuid, uuid, bytea, bytea'),
+                ('open_oauth_intent_v2',
+                 'uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea, text[], integer, text[]'),
+                ('consume_oauth_login_attempt', 'uuid, uuid, bytea, bytea'),
+                ('bind_oauth_login_session', 'uuid, uuid, bytea, uuid, bytea'),
+                ('check_oauth_silent', 'uuid, uuid, uuid, uuid, text, text[], bytea, integer'),
                 ('read_oauth_userinfo', 'uuid, uuid, uuid, uuid'),
+                ('redeem_oauth_code_v4', 'uuid, uuid, bytea, text, bytea, text, text, bytea'),
                 ('issue_service_access', 'uuid, uuid, bytea, text, text, bytea, uuid'),
-                ('manage_application', 'uuid, uuid, bytea, text, text, uuid, text, uuid, integer, integer, uuid'))
+                ('manage_application', 'uuid, uuid, bytea, text, text, uuid, text, uuid, integer, integer, uuid'),
+                ('read_active_assertion_key', 'uuid, uuid, text'),
+                ('issue_assertion_service_access',
+                 'uuid, uuid, uuid, bytea, text, text, timestamp with time zone, timestamp with time zone, '
+                 'timestamp with time zone, bytea, uuid'),
+                ('mfa_challenge', 'uuid, uuid, bigint, bigint'),
+                ('publish_mfa_session', 'uuid, uuid, uuid, bigint, bigint, bigint, bytea'),
+                ('authorize_mfa_enrollment', 'uuid, uuid, text, bytea, uuid'),
+                ('begin_mfa_enrollment',
+                 'uuid, uuid, bigint, bigint, uuid, smallint, bytea, bytea, bytea, bytea'),
+                ('mfa_enrollment_challenge', 'uuid, uuid, uuid, bytea'),
+                ('confirm_mfa_enrollment', 'uuid, uuid, uuid, bytea, bigint, bytea[], uuid'),
+                ('mfa_enrollment_authorization_required', 'uuid, uuid'),
+                ('mfa_enrollment_pending', 'uuid, uuid, uuid, bytea'),
+                ('redeem_mfa_recovery_code', 'uuid, uuid, bigint, bigint, bytea, bytea, uuid'),
+                ('publish_bound_mfa_session',
+                 'uuid, uuid, uuid, bigint, bigint, bigint, bytea, uuid, bytea, uuid'))
     ),
     allowed(item) AS (
         SELECT format('%s.%s:%s', t, c, 'SELECT') FROM (VALUES
@@ -114,7 +167,10 @@ BEGIN
             ('invitation_deliveries', ARRAY['delivery_id', 'invitation_id', 'realm_id', 'application_id', 'user_id',
                                             'status', 'attempts', 'max_attempts', 'next_attempt_at', 'attempt_id',
                                             'lease_expires_at', 'last_attempt_at']),
-            ('realm_sessions', ARRAY['token_hash', 'realm_id', 'user_id', 'idle_expires_at', 'absolute_expires_at']),
+            ('realm_sessions', ARRAY['token_hash', 'realm_id', 'user_id', 'idle_expires_at', 'absolute_expires_at',
+                                     'created_at', 'mfa_credential_id']),
+            ('oauth_intent_controls', ARRAY['intent_id', 'realm_id', 'fresh_required', 'max_age', 'attempt_id',
+                                            'session_hash']),
             ('realm_administrators', ARRAY['realm_id', 'user_id']),
             ('application_invitations', ARRAY['id', 'realm_id', 'application_id', 'user_id', 'access_mark', 'expires_at', 'cancelled_at']),
             ('application_access_events', ARRAY['id', 'realm_id', 'application_id', 'user_id', 'action', 'invitation_id']),
@@ -136,11 +192,45 @@ BEGIN
                                      'code_hash', 'code_expires_at', 'refresh_authorized']),
             ('oauth_redemptions', ARRAY['intent_id', 'issuance_id', 'revoked_at', 'redeemed_at']),
             ('oauth_refresh_generations', ARRAY['intent_id', 'generation', 'digest', 'used_at', 'issuance_id',
-                                                'issued_at']))
+                                                'issued_at']),
+            ('mfa_factors', ARRAY['realm_id', 'user_id', 'credential_id', 'cipher_version', 'nonce', 'ciphertext',
+                                  'last_step', 'attempts', 'window_started_at', 'recovery_attempts',
+                                  'recovery_window_started_at']),
+            ('mfa_recovery_codes', ARRAY['realm_id', 'user_id', 'credential_id', 'digest']),
+            ('mfa_enrollment_authorizations', ARRAY['realm_id', 'user_id', 'digest', 'purpose', 'auth_epoch',
+                                                    'session_epoch', 'previous_credential', 'attempts', 'expires_at']),
+            ('mfa_enrollments', ARRAY['realm_id', 'user_id', 'attempt_id', 'proof_digest', 'authorization_digest',
+                                      'purpose', 'auth_epoch', 'session_epoch', 'previous_credential',
+                                      'credential_id', 'cipher_version', 'nonce', 'ciphertext', 'expires_at',
+                                      'attempts', 'window_started_at']))
             AS s(t, cs), unnest(cs) AS c
+        UNION ALL SELECT 'mfa_enrollment_authorizations.' || c || ':INSERT'
+          FROM unnest(ARRAY['realm_id', 'user_id', 'digest', 'purpose', 'auth_epoch', 'session_epoch',
+                            'previous_credential', 'expires_at']) AS c
+        UNION ALL SELECT 'mfa_enrollment_authorizations.attempts:UPDATE'
+        UNION ALL SELECT 'mfa_enrollments.' || c || ':INSERT'
+          FROM unnest(ARRAY['realm_id', 'user_id', 'attempt_id', 'proof_digest', 'authorization_digest', 'purpose',
+                            'auth_epoch', 'session_epoch', 'previous_credential', 'credential_id', 'cipher_version',
+                            'nonce', 'ciphertext', 'expires_at']) AS c
+        UNION ALL SELECT 'mfa_enrollments.' || c || ':UPDATE'
+          FROM unnest(ARRAY['attempt_id', 'proof_digest', 'authorization_digest', 'purpose', 'auth_epoch',
+                            'session_epoch', 'previous_credential', 'credential_id', 'cipher_version', 'nonce',
+                            'ciphertext', 'expires_at', 'attempts', 'window_started_at']) AS c
+        UNION ALL SELECT 'mfa_factors.' || c || ':INSERT'
+          FROM unnest(ARRAY['realm_id', 'user_id', 'credential_id', 'cipher_version', 'nonce', 'ciphertext',
+                            'last_step']) AS c
+        UNION ALL SELECT 'mfa_recovery_codes.' || c || ':INSERT'
+          FROM unnest(ARRAY['realm_id', 'user_id', 'credential_id', 'digest']) AS c
+        UNION ALL SELECT 'mfa_factors.' || c || ':UPDATE'
+          FROM unnest(ARRAY['last_step', 'attempts', 'window_started_at', 'recovery_attempts',
+                            'recovery_window_started_at']) AS c
+        UNION ALL SELECT 'realm_sessions.' || c || ':INSERT'
+          FROM unnest(ARRAY['token_hash', 'realm_id', 'user_id', 'mfa_credential_id', 'idle_expires_at',
+                            'absolute_expires_at']) AS c
         UNION ALL SELECT unnest(ARRAY['service_identities:SELECT', 'service_credentials:SELECT',
             'service_credentials.last_used_at:UPDATE','service_tokens:SELECT','service_tokens:INSERT',
-            'service_tokens:DELETE','service_events:SELECT','service_events:INSERT'])
+            'service_tokens:DELETE','service_events:SELECT','service_events:INSERT',
+            'service_assertion_uses:SELECT','service_assertion_uses:INSERT','service_assertion_uses:DELETE'])
         UNION ALL SELECT 'applications.name:UPDATE'
         UNION ALL SELECT 'application_invitations.cancelled_at:UPDATE'
         UNION ALL SELECT 'application_invitations.' || c || ':INSERT'
@@ -168,6 +258,10 @@ BEGIN
         UNION ALL SELECT 'oauth_intents.' || c || ':UPDATE'
           FROM unnest(ARRAY['step', 'proof_hash', 'session_hash', 'user_id', 'decision', 'decided_at',
                             'presented_scope_mark']) AS c
+        UNION ALL SELECT 'oauth_intent_controls.' || c || ':INSERT'
+          FROM unnest(ARRAY['intent_id', 'realm_id', 'prompt', 'max_age', 'acr_values']) AS c
+        UNION ALL SELECT 'oauth_intent_controls.' || c || ':UPDATE'
+          FROM unnest(ARRAY['attempt_id', 'session_hash']) AS c
         UNION ALL SELECT 'oauth_consents.' || c || ':INSERT'
           FROM unnest(ARRAY['intent_id', 'realm_id', 'user_id', 'session_hash', 'access_mark', 'scope_mark',
                             'code_hash', 'code_expires_at', 'approved_at', 'refresh_authorized']) AS c
@@ -198,7 +292,8 @@ BEGIN
           FROM unnest(ARRAY['retired_at', 'retired_actor_role', 'retired_connection_role', 'retire_correlation']) AS c
         UNION ALL SELECT unnest(ARRAY['realm_sessions:DELETE', 'realm_administrators:INSERT',
                                       'realm_administrators:DELETE', 'user_admin_events:INSERT',
-                                      'oauth_intents:DELETE'])
+                                      'oauth_intents:DELETE', 'mfa_factors:DELETE', 'mfa_enrollments:DELETE',
+                                      'mfa_enrollment_authorizations:DELETE', 'mfa_recovery_codes:DELETE'])
     ),
     idp_tables AS (
         SELECT c.oid, c.relname FROM pg_class c
@@ -211,7 +306,8 @@ BEGIN
                              'oauth_intents', 'oauth_consents', 'oauth_redemptions', 'oauth_grant_revocations',
                              'oauth_client_credentials', 'oauth_refresh_generations',
                              'oauth_introspection_credentials', 'service_identities', 'service_credentials',
-                             'service_tokens', 'service_events')
+                             'service_tokens', 'service_events', 'service_assertion_uses', 'oauth_intent_controls',
+                             'mfa_factors', 'mfa_enrollments', 'mfa_enrollment_authorizations', 'mfa_recovery_codes')
     ),
     -- Serviço: os logins da API, o provisionador e quem os recebe por vínculo. Superusuários e o migrador são a
     -- manutenção confiável.
@@ -220,7 +316,8 @@ BEGIN
          WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
            AND EXISTS (SELECT 1 FROM pg_roles g
                         WHERE (g.rolname = ANY (v_grantees)
-                               OR g.rolname IN ('idp_admin', 'idp_mailer', 'idp_recovery_issuer'))
+                               OR g.rolname IN ('idp_admin', 'idp_mailer', 'idp_recovery_issuer',
+                                                'idp_assertion_issuer', 'idp_mfa_verifier'))
                           AND pg_has_role(r.oid, g.oid, 'MEMBER'))
     ),
     -- Fila de entrega (V013): a web, o provisionador, o emissor e PUBLIC não a acessam; o operador lê só o
@@ -232,6 +329,7 @@ BEGIN
                COALESCE(pg_has_role(s.oid, to_regrole('idp_operator'), 'MEMBER'), false)
                AND NOT s.name = ANY (v_mailers::text[])
                AND NOT s.name = ANY (v_issuers::text[])
+               AND NOT s.name = ANY (v_asserters::text[])
                AND NOT EXISTS (SELECT 1 FROM pg_roles w
                                 WHERE w.rolname::text = v_runtime AND pg_has_role(s.oid, w.oid, 'MEMBER'))
           FROM service s JOIN pg_roles h ON pg_has_role(s.oid, h.oid, 'MEMBER')
@@ -251,6 +349,8 @@ BEGIN
         UNION ALL SELECT 'papel do serviço alcança o dono: ' || r.rolname FROM pg_roles r
          WHERE v_owner IS NOT NULL
            AND (r.rolname = ANY (v_grantees) OR r.rolname = ANY (v_mailers) OR r.rolname = ANY (v_issuers)
+                OR r.rolname = ANY (v_verifiers)
+                OR r.rolname = ANY (v_asserters)
                 OR (NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_operator'), 'MEMBER')))
            AND pg_has_role(r.oid, v_owner, 'MEMBER')
         -- O papel do emissor não conecta nem administra, não se soma a outro papel do serviço e não lê tabelas.
@@ -300,6 +400,84 @@ BEGIN
                         WHERE pg_has_role(r.oid, held.oid, 'MEMBER')
                           AND (has_any_column_privilege(held.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
                                OR has_table_privilege(held.oid, c.oid, 'DELETE, TRUNCATE, TRIGGER')))
+        -- O verificador humano (V029) não conecta como grupo, não se soma a outro papel do serviço, não acessa tabelas
+        -- e executa só o desafio e a publicação.
+        UNION ALL SELECT 'verificador com atributo administrativo ou login' FROM pg_roles
+         WHERE rolname = 'idp_mfa_verifier'
+           AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolcanlogin OR rolreplication OR rolbypassrls)
+        -- ADMIN permite repassar o papel: recusado em qualquer vínculo, mesmo sem INHERIT e SET.
+        UNION ALL SELECT 'verificador com ADMIN: ' || r.rolname
+          FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member
+         WHERE m.roleid = to_regrole('idp_mfa_verifier') AND m.admin_option AND NOT r.rolsuper
+        UNION ALL SELECT 'verificador acumula papel do serviço: ' || r.rolname FROM pg_roles r
+         WHERE r.rolname = ANY (v_verifiers)
+           AND EXISTS (SELECT 1 FROM pg_roles g
+                        WHERE g.rolname::text IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer',
+                                                  'idp_assertion_issuer', v_runtime)
+                          AND pg_has_role(r.oid, g.oid, 'MEMBER'))
+        UNION ALL SELECT DISTINCT format('verificador executa além da verificação: %s em %s', r.rolname, p.proname)
+          FROM pg_roles r
+          JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+          JOIN pg_proc p ON p.pronamespace = v_schema AND has_function_privilege(held.oid, p.oid, 'EXECUTE')
+         WHERE r.rolname = ANY (v_verifiers)
+           AND p.proname NOT IN ('mfa_challenge', 'publish_mfa_session', 'begin_mfa_enrollment',
+                                 'mfa_enrollment_challenge', 'confirm_mfa_enrollment', 'redeem_mfa_recovery_code',
+                                 'publish_bound_mfa_session')
+        UNION ALL SELECT format('verificador com acesso direto: %s em %s', r.rolname, c.relname)
+          FROM pg_roles r CROSS JOIN pg_class c
+         WHERE r.rolname = ANY (v_verifiers)
+           AND c.relnamespace = to_regnamespace('public') AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+           AND EXISTS (SELECT 1 FROM pg_roles held
+                        WHERE pg_has_role(r.oid, held.oid, 'MEMBER')
+                          AND (has_any_column_privilege(held.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+                               OR has_table_privilege(held.oid, c.oid, 'DELETE, TRUNCATE, TRIGGER')))
+        -- Fator e inscrição (V029): nenhum serviço nem PUBLIC acessa as tabelas; só as funções.
+        UNION ALL SELECT DISTINCT 'fator: acesso direto de ' || q.label
+          FROM queue_reach q
+          CROSS JOIN (VALUES (to_regclass('public.mfa_factors')), (to_regclass('public.mfa_enrollments')),
+                             (to_regclass('public.mfa_enrollment_authorizations')),
+                             (to_regclass('public.mfa_recovery_codes'))) AS t(relation)
+         WHERE t.relation IS NOT NULL
+           AND (has_any_column_privilege(q.held, t.relation, 'SELECT, INSERT, UPDATE, REFERENCES')
+                OR has_table_privilege(q.held, t.relation, 'DELETE, TRUNCATE, TRIGGER')
+                OR has_table_privilege(q.held, t.relation, v_maintain))
+        -- A autorização de inscrição é do operador: web, emissores e verificador não a alcançam, nem por SET ROLE.
+        UNION ALL SELECT DISTINCT 'inscrição: autorização ao alcance de ' || r.rolname FROM pg_roles r
+          JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+          JOIN pg_proc p ON p.pronamespace = v_schema AND has_function_privilege(held.oid, p.oid, 'EXECUTE')
+         WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+           AND p.proname = 'authorize_mfa_enrollment'
+           AND EXISTS (SELECT 1 FROM pg_roles g
+                        WHERE g.rolname::text IN (v_runtime, 'idp_mailer', 'idp_recovery_issuer', 'idp_mfa_verifier')
+                          AND pg_has_role(r.oid, g.oid, 'MEMBER'))
+        -- Emissor por asserção (V031): sem login nem atributo, sem ADMIN, ligado só a ele e capaz de uma só função.
+        -- Web e demais serviços não o alcançam por vínculo direto, indireto ou SET ROLE.
+        UNION ALL SELECT 'emissor por asserção com atributo administrativo ou login' FROM pg_roles
+         WHERE rolname = 'idp_assertion_issuer'
+           AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolcanlogin OR rolreplication OR rolbypassrls)
+        UNION ALL SELECT 'emissor por asserção com ADMIN: ' || r.rolname
+          FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member
+         WHERE m.roleid = to_regrole('idp_assertion_issuer') AND m.admin_option AND NOT r.rolsuper
+        UNION ALL SELECT DISTINCT format('emissor por asserção acumula papel: %s em %s', r.rolname, g.rolname)
+          FROM pg_roles r JOIN pg_roles g ON pg_has_role(r.oid, g.oid, 'MEMBER')
+         WHERE r.rolname = ANY (v_asserters) AND g.rolname <> 'idp_assertion_issuer'
+           AND (g.oid <> r.oid
+                OR r.rolname::text IN (v_runtime, 'idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer',
+                                       'idp_mfa_verifier'))
+        UNION ALL SELECT DISTINCT format('emissor por asserção executa além da emissão: %s em %s', r.rolname, p.proname)
+          FROM pg_roles r
+          JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+          JOIN pg_proc p ON p.pronamespace = v_schema AND has_function_privilege(held.oid, p.oid, 'EXECUTE')
+         WHERE r.rolname = ANY (v_asserters) AND p.proname <> 'issue_assertion_service_access'
+        UNION ALL SELECT format('emissor por asserção com acesso direto: %s em %s', r.rolname, c.relname)
+          FROM pg_roles r CROSS JOIN pg_class c
+         WHERE r.rolname = ANY (v_asserters)
+           AND c.relnamespace = to_regnamespace('public') AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+           AND EXISTS (SELECT 1 FROM pg_roles held
+                        WHERE pg_has_role(r.oid, held.oid, 'MEMBER')
+                          AND (has_any_column_privilege(held.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+                               OR has_table_privilege(held.oid, c.oid, 'DELETE, TRUNCATE, TRIGGER')
+                               OR has_table_privilege(held.oid, c.oid, v_maintain)))
         UNION ALL SELECT DISTINCT format('fila de entrega: acesso indevido de %s (%s)', q.label, p)
           FROM queue_reach q
           JOIN pg_attribute a ON a.attrelid = v_queue AND a.attnum > 0 AND NOT a.attisdropped
@@ -353,7 +531,9 @@ BEGIN
                                                  WHEN 'introspect_oauth_access' THEN 'introspecção OAuth'
                                                  WHEN 'issue_service_access' THEN 'emissão M2M'
                                                  WHEN 'manage_application' THEN 'gestão M2M'
+                                                 WHEN 'read_active_assertion_key' THEN 'chave de asserção'
                                                  WHEN 'read_oauth_userinfo' THEN 'UserInfo OAuth'
+                                                 WHEN 'redeem_oauth_code_v4' THEN 'resgate OAuth'
                                                  ELSE 'intenção OAuth' END
                || ' ao alcance de ' || r.rolname FROM pg_roles r
           JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
@@ -364,7 +544,9 @@ BEGIN
                              'list_oauth_grants', 'revoke_oauth_grant', 'redeem_oauth_code_v2',
                              'prepare_oauth_consent_v2', 'decide_oauth_consent_v2', 'redeem_oauth_code_v3',
                              'rotate_oauth_refresh', 'authenticate_oauth_resource', 'introspect_oauth_access',
-                             'read_oauth_userinfo', 'issue_service_access', 'manage_application')
+                             'read_oauth_userinfo', 'redeem_oauth_code_v4', 'issue_service_access',
+                             'manage_application', 'read_active_assertion_key', 'open_oauth_intent_v2',
+                             'consume_oauth_login_attempt', 'bind_oauth_login_session', 'check_oauth_silent')
            AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
                 OR EXISTS (SELECT 1 FROM pg_roles g
                             WHERE g.rolname IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
@@ -395,6 +577,7 @@ BEGIN
         UNION ALL SELECT DISTINCT t.label || ': acesso direto de ' || q.label
           FROM queue_reach q CROSS JOIN (VALUES ('intenção OAuth', to_regclass('public.oauth_intents')),
                                                 ('intenção OAuth', to_regclass('public.oauth_consents')),
+                                                ('intenção OAuth', to_regclass('public.oauth_intent_controls')),
                                                 ('resgate OAuth', to_regclass('public.oauth_redemptions')),
                                                 ('concessão OAuth', to_regclass('public.oauth_grant_revocations')),
                                                 ('refresh OAuth', to_regclass('public.oauth_refresh_generations')))
@@ -431,6 +614,8 @@ BEGIN
         UNION ALL SELECT DISTINCT 'privilégio excessivo: ' || t.name || ':MAINTAIN'
           FROM pg_roles held CROSS JOIN (VALUES ('oauth_intents', to_regclass('public.oauth_intents')),
                                                 ('oauth_consents', to_regclass('public.oauth_consents')),
+                                                ('oauth_intent_controls',
+                                                 to_regclass('public.oauth_intent_controls')),
                                                 ('oauth_redemptions', to_regclass('public.oauth_redemptions')),
                                                 ('oauth_grant_revocations',
                                                  to_regclass('public.oauth_grant_revocations')),
@@ -439,7 +624,12 @@ BEGIN
                                                 ('oauth_refresh_generations',
                                                  to_regclass('public.oauth_refresh_generations')),
                                                 ('oauth_introspection_credentials',
-                                                 to_regclass('public.oauth_introspection_credentials')))
+                                                 to_regclass('public.oauth_introspection_credentials')),
+                                                ('mfa_factors', to_regclass('public.mfa_factors')),
+                                                ('mfa_enrollments', to_regclass('public.mfa_enrollments')),
+                                                ('mfa_enrollment_authorizations',
+                                                 to_regclass('public.mfa_enrollment_authorizations')),
+                                                ('mfa_recovery_codes', to_regclass('public.mfa_recovery_codes')))
                AS t(name, relation)
          WHERE pg_has_role(v_owner, held.oid, 'MEMBER') AND has_table_privilege(held.oid, t.relation, v_maintain)
         -- Cliente (V008): o runtime o lê só pela função; nem direto, nem por coluna, PUBLIC, herança ou SET ROLE.
@@ -483,12 +673,15 @@ BEGIN
          WHERE d.refclassid = 'pg_authid'::regclass AND d.refobjid = v_owner AND d.deptype = 'a'
            AND d.dbid IN (0, v_database)
            AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT oid FROM idp_tables))
-           AND NOT (d.classid = 'pg_namespace'::regclass AND d.objid IN (to_regnamespace('public'), COALESCE(v_schema, 0)))
-           AND NOT (d.classid = 'pg_proc'::regclass AND d.objid IN (SELECT fn FROM legit))
+           AND NOT (d.classid = 'pg_namespace'::regclass
+                    AND d.objid IN (to_regnamespace('public'), COALESCE(v_schema, 0), COALESCE(v_install_schema, 0)))
+           AND NOT (d.classid = 'pg_proc'::regclass
+                    AND (d.objid IN (SELECT fn FROM legit) OR d.objid IS NOT DISTINCT FROM v_install_pred))
         UNION ALL SELECT 'tabela de serviço exposta: ' || t.relname || ' a ' || r.rolname
           FROM idp_tables t JOIN pg_roles r ON r.rolname::text IN (v_runtime, 'idp_mailer', 'idp_recovery_issuer')
           JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
-         WHERE t.relname IN ('service_identities', 'service_credentials', 'service_tokens', 'service_events')
+         WHERE t.relname IN ('service_identities', 'service_credentials', 'service_tokens', 'service_events',
+                             'service_assertion_uses')
            AND (has_any_column_privilege(held.oid,t.oid,'SELECT, INSERT, UPDATE, REFERENCES')
                 OR has_table_privilege(held.oid,t.oid,'DELETE, TRUNCATE, TRIGGER')
                 OR has_table_privilege(held.oid,t.oid,v_maintain))
@@ -530,10 +723,33 @@ BEGIN
           LEFT JOIN pg_roles r ON r.oid = x.grantee
          WHERE n.oid = v_schema AND x.grantee IS DISTINCT FROM n.nspowner
            AND NOT (x.privilege_type = 'USAGE' AND NOT x.is_grantable
-                    AND COALESCE(r.rolname = ANY (v_grantees) OR r.rolname IN ('idp_mailer', 'idp_recovery_issuer'),
-                                 false))
+                    AND COALESCE(r.rolname = ANY (v_grantees)
+                                 OR r.rolname IN ('idp_mailer', 'idp_recovery_issuer', 'idp_assertion_issuer',
+                                                  'idp_mfa_verifier'), false))
         UNION ALL SELECT 'objeto inesperado em idp_api: ' || pg_describe_object('pg_proc'::regclass, p.oid, 0) FROM pg_proc p
          WHERE p.pronamespace = v_schema AND p.oid NOT IN (SELECT fn FROM legit)
+        UNION ALL SELECT 'schema idp_installation com outro dono' FROM pg_namespace
+         WHERE oid = v_install_schema AND nspowner IS DISTINCT FROM to_regrole('idp_migrator')
+        UNION ALL SELECT 'ACL inesperada no schema idp_installation: ' || COALESCE(r.rolname, 'PUBLIC') || ':' || x.privilege_type
+          FROM pg_namespace n
+          CROSS JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) x
+          LEFT JOIN pg_roles r ON r.oid = x.grantee
+         WHERE n.oid = v_install_schema AND x.grantee IS DISTINCT FROM n.nspowner
+           AND NOT (x.privilege_type = 'USAGE' AND NOT x.is_grantable
+                    AND COALESCE(r.rolname IN (v_runtime, 'idp_operator', 'idp_api_owner'), false))
+        UNION ALL SELECT 'predicado de titular com outro dono' FROM pg_proc p
+         WHERE p.oid = v_install_pred AND p.proowner IS DISTINCT FROM to_regrole('idp_migrator')
+        UNION ALL SELECT 'ACL inesperada no predicado de titular: ' || COALESCE(r.rolname, 'PUBLIC')
+          FROM pg_proc p
+          CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) x
+          LEFT JOIN pg_roles r ON r.oid = x.grantee
+         WHERE p.oid = v_install_pred AND x.grantee IS DISTINCT FROM p.proowner
+           AND NOT (NOT x.is_grantable AND COALESCE(r.rolname IN (v_runtime, 'idp_api_owner'), false))
+        UNION ALL SELECT 'ACL em função homônima ou adicional de instalação: ' || p.proname
+          FROM pg_proc p
+          CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) x
+         WHERE p.pronamespace = v_install_schema AND x.grantee = v_owner
+           AND p.oid IS DISTINCT FROM v_install_pred
         UNION ALL SELECT 'objeto inesperado em idp_api: ' || c.relname FROM pg_class c WHERE c.relnamespace = v_schema
         UNION ALL SELECT format('função %s com outro dono', l.name) FROM legit l JOIN pg_proc p ON p.oid = l.fn
          WHERE p.proowner IS DISTINCT FROM v_owner
@@ -570,6 +786,24 @@ BEGIN
         CREATE ROLE idp_recovery_issuer NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
     END IF;
 END $$;
+-- Capacidade do verificador humano do segundo fator (V029): login dedicado, sem relação com o runtime, que serve também
+-- à emissão M2M. O DBA a concede e zera os dois limites de log do login; a matriz dá só EXECUTE.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'idp_mfa_verifier') THEN
+        CREATE ROLE idp_mfa_verifier NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
+    END IF;
+END $$;
+-- Capacidade do emissor por asserção (V031), separada da web: só ela emite a partir de uma assinatura conferida fora
+-- do banco. Em produção o operador externo cria um login dedicado, concede GRANT idp_assertion_issuer TO <login> e
+-- zera neste banco log_parameter_max_length e log_parameter_max_length_on_error. O login não recebe outro papel e a
+-- web nunca recebe este. Nada aqui cria o login.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'idp_assertion_issuer') THEN
+        CREATE ROLE idp_assertion_issuer NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
+    END IF;
+END $$;
 -- Capacidade do emissor de convites (V013). O DBA a concede ao login dedicado; a matriz dá só EXECUTE.
 DO $$
 BEGIN
@@ -577,6 +811,8 @@ BEGIN
         CREATE ROLE idp_mailer NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
     END IF;
 END $$;
+CREATE SCHEMA IF NOT EXISTS idp_installation AUTHORIZATION idp_migrator;
+REVOKE ALL ON SCHEMA idp_installation FROM PUBLIC;
 CREATE SCHEMA IF NOT EXISTS idp_api AUTHORIZATION idp_api_owner;
 REVOKE ALL ON SCHEMA idp_api FROM PUBLIC;
 GRANT USAGE ON SCHEMA idp_api TO idp_operator;

@@ -11,11 +11,13 @@
             [poc-idp.delegation-test :as d]
             [poc-idp.integration-test :as it]
             [poc-idp.migrations :as migrations]
+            [poc-idp.password-hash-provider :as password-hash-provider]
             [poc-idp.realms :as realms]
             [poc-idp.server :as server])
   (:import [java.io ByteArrayInputStream]
            [java.net URLEncoder]
-           [java.util UUID]))
+           [java.util UUID]
+           [java.util.concurrent CountDownLatch TimeUnit]))
 
 (defn- encode [pairs]
   (str/join "&" (for [[k v] pairs]
@@ -224,7 +226,8 @@
       (is (= 5 (attempts ana)) "login e troca somam na mesma janela")
       (is (= [403 403 403 403] (mapv :status refused)))
       (with-redefs [auth/hash-password (fn [_] (swap! calls conj :hash) "nao-usado")
-                    auth/verify-password (fn [_ _] (swap! calls conj :verify) true)]
+                    password-hash-provider/verify-result
+                    (fn [& _] (swap! calls conj :verify) {:valid? true})]
         (let [response (change app a (:token ana) (form right (new-secret)))]
           (is (= ((juxt :status :body) (first refused)) ((juxt :status :body) response))
               "mesma resposta da senha errada")))
@@ -278,9 +281,10 @@
                              :attempts (attempts ana)
                              :lock-free (:free (first (d/query observer "SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0)) AS free"
                                                                (str a))))}))
-          verify @#'auth/verify-password
+          verify @#'password-hash-provider/verify-result
           hash-password auth/hash-password]
-      (with-redefs [auth/verify-password (fn [encoded password] (observe! :verify) (verify encoded password))
+      (with-redefs [password-hash-provider/verify-result
+                    (fn [encoded password rehash?] (observe! :verify) (verify encoded password rehash?))
                     auth/hash-password (fn [password] (observe! :hash) (hash-password password))]
         (is (= 303 (:status (change app a (:token ana) (form current new-password))))))
       (is (= [{:step :verify :attempts 1 :lock-free true}
@@ -819,3 +823,177 @@
       (with-open [connection (d/connect "RUNTIME")]
         (.setTransactionIsolation connection java.sql.Connection/TRANSACTION_SERIALIZABLE)
         (is (= "25000" (d/sql-state #(status connection a (:token ana) (UUID/randomUUID)))))))))
+
+(deftest login-rehash-is-audited-once-and-password-change-wins-after-verification
+  (with-open [admin-ds (db/datasource :admin)
+              runtime-ds (db/datasource :runtime)]
+    (let [realm (:id (realms/create! admin-ds (str "Rehash " (UUID/randomUUID))))
+          weak {:version 19 :iterations 1 :memory-kib 1024 :parallelism 1}
+          account (with-redefs-fn {#'poc-idp.password-hash-provider/parameters weak}
+                    #(d/account! admin-ds realm "rehash"))
+          old-hash (:password_hash (first (it/independent-query
+                                           "SELECT password_hash FROM realm_users WHERE realm_id = ? AND id = ?"
+                                           realm (:id account))))
+          prior-token (d/login runtime-ds account)
+          invalid-login (auth/login-session! runtime-ds realm (:email account)
+                                             (.toCharArray "Synthetic-invalid-rehash-password") (UUID/randomUUID))
+          entered (CountDownLatch. 2)
+          release (CountDownLatch. 1)
+          correlations [(UUID/randomUUID) (UUID/randomUUID)]
+          candidates (atom {})
+          correlation (ThreadLocal.)
+          verify password-hash-provider/verify-result
+          login auth/login-session!
+          safe-login (fn [& args]
+                       (.set correlation (last args))
+                       (try (if (login (first args) (second args) (nth args 2) (nth args 3) (last args))
+                              :session :refused)
+                            (finally (.remove correlation))))
+          safe-verify (fn [& args]
+                        (let [result (apply verify args)
+                              id (.get correlation)]
+                          (when (and id (:password-hash-update result))
+                            (swap! candidates assoc id (:password-hash-update result))
+                            (.countDown entered)
+                            (when-not (.await release 30 TimeUnit/SECONDS)
+                              (throw (ex-info "barreira de rehash não liberada" {:code :test-timeout}))))
+                          result))
+          results (with-redefs [password-hash-provider/verify-result safe-verify]
+                    (let [a (future (safe-login runtime-ds realm (:email account)
+                                                (.toCharArray ^String (:password account)) (first correlations)))
+                          b (future (safe-login runtime-ds realm (:email account)
+                                                (.toCharArray ^String (:password account)) (second correlations)))]
+                      (try
+                        (let [both? (.await entered 30 TimeUnit/SECONDS)
+                              _ (.countDown release)
+                              outcomes (mapv (fn [pending]
+                                               (try (deref pending 30000 :timeout)
+                                                    (catch Throwable error error))) [a b])]
+                          (when-let [error (first (filter #(instance? Throwable %) outcomes))]
+                            (throw error))
+                          {:both? both? :results outcomes})
+                        (finally
+                          (.countDown release)
+                          (doseq [pending [a b]]
+                            (when (= :timeout (deref pending 30000 :timeout))
+                              (future-cancel pending)))))))
+          state (snapshot account)
+          rehash-events (it/independent-query
+                         "SELECT actor_role, connection_role, action, result, changed, outcome, sessions_revoked, correlation FROM user_admin_events WHERE realm_id = ? AND user_id = ? AND action = 'rehash_password'"
+                         realm (:id account))
+          winner (:correlation (first rehash-events))
+          exact-winner? (= (get @candidates winner) (get-in state [:account :password_hash]))]
+      (is (nil? invalid-login) "senha inválida não recebe sessão nem candidato de rehash")
+      (is (true? (:both? results)) "os dois logins chegaram à barreira depois de gerar candidato")
+      (is (= [:session :session] (:results results)))
+      (is (true? (not= old-hash (get-in state [:account :password_hash])))
+          "a comparação do PHC ocorre sem expor o valor em falha")
+      (is (true? exact-winner?) "o PHC persistido corresponde ao candidato da correlação auditada")
+      (is (= 0 (get-in state [:account :auth_epoch])))
+      (is (= 3 (count (:sessions state))) "a sessão anterior e as duas novas continuam válidas")
+      (is (= 1 (count rehash-events)))
+      (is (= {:actor_role "idp_runtime" :connection_role "idp_runtime" :action "rehash_password"
+              :result "changed" :changed true :outcome "state_changed" :sessions_revoked 0}
+             (dissoc (first rehash-events) :correlation)))
+      (is (contains? (set correlations) winner))
+      (is (some? (auth/session-user runtime-ds realm prior-token)))
+      (with-redefs-fn {#'poc-idp.password-hash-provider/parameters weak}
+        #(is (true? (:valid? (password-hash-provider/verify-result
+                              (get-in state [:account :password_hash])
+                              (.toCharArray ^String (:password account)))))))
+      (is (true? (:valid? (password-hash-provider/verify-result
+                           (get-in state [:account :password_hash])
+                           (.toCharArray ^String (:password account))))))))
+  (with-open [admin-ds (db/datasource :admin)
+              runtime-ds (db/datasource :runtime)]
+    (let [realm (:id (realms/create! admin-ds (str "Rehash troca " (UUID/randomUUID))))
+          weak {:version 19 :iterations 1 :memory-kib 1024 :parallelism 1}
+          account (with-redefs-fn {#'poc-idp.password-hash-provider/parameters weak}
+                    #(d/account! admin-ds realm "rehash-change"))
+          token (d/login runtime-ds account)
+          entered (CountDownLatch. 1)
+          release (CountDownLatch. 1)
+          verify password-hash-provider/verify-result
+          login auth/login-session!
+          first-candidate? (atom false)
+          safe-login (fn [& args]
+                       (try (if (login (first args) (second args) (nth args 2) (nth args 3) (last args))
+                              :session :refused)
+                            (catch clojure.lang.ExceptionInfo error
+                              (if (= :account-unavailable (:code (ex-data error)))
+                                :stale-generation
+                                (throw error)))))
+          safe-verify (fn [& args]
+                        (let [result (apply verify args)]
+                          (when (and (:password-hash-update result)
+                                     (compare-and-set! first-candidate? false true))
+                            (.countDown entered)
+                            (when-not (.await release 30 TimeUnit/SECONDS)
+                              (throw (ex-info "barreira de troca não liberada" {:code :test-timeout}))))
+                          result))
+          login-result (with-redefs [password-hash-provider/verify-result safe-verify]
+                         (let [pending (future (safe-login runtime-ds realm (:email account)
+                                                           (.toCharArray ^String (:password account)) (UUID/randomUUID)))]
+                           (try
+                             (let [reached? (.await entered 30 TimeUnit/SECONDS)]
+                               (when-not reached? (.countDown release))
+                               (when reached?
+                                 (auth/change-password! runtime-ds realm token
+                                                        (.toCharArray ^String (:password account))
+                                                        (.toCharArray "Synthetic-recovery-wins-2026") (UUID/randomUUID)))
+                               (.countDown release)
+                               {:reached? reached? :outcome (deref pending 30000 :timeout)})
+                             (finally
+                               (.countDown release)
+                               (when (= :timeout (deref pending 30000 :timeout))
+                                 (future-cancel pending))))))
+          winner (password-hash-provider/verify-result
+                  (:password_hash (first (it/independent-query
+                                          "SELECT password_hash FROM realm_users WHERE realm_id = ? AND id = ?"
+                                          realm (:id account))))
+                  (.toCharArray "Synthetic-recovery-wins-2026"))
+          events (it/independent-query
+                  "SELECT action FROM user_admin_events WHERE realm_id = ? AND user_id = ? AND action = 'rehash_password'"
+                  realm (:id account))
+          remaining-sessions (it/independent-query
+                              "SELECT count(*) AS n FROM realm_sessions WHERE realm_id = ? AND user_id = ?"
+                              realm (:id account))]
+      (is (true? (:reached? login-result)))
+      (is (= :stale-generation (:outcome login-result)))
+      (is (zero? (:n (first remaining-sessions))) "a geração alterada não deixa uma sessão obsoleta")
+      (is (true? (:valid? winner)) "a senha gravada pela troca continua válida")
+      (is (= 1 (count (password-events account))))
+      (is (empty? events) "a troca não é seguida por rehash obsoleto"))))
+(deftest rehash-function-reapplies-with-only-runtime-execute
+  (let [correlation (UUID/randomUUID)
+        event-query "SELECT actor_role, connection_role, action, result, changed, outcome, sessions_revoked, correlation FROM user_admin_events WHERE realm_id = ? AND user_id = ? AND correlation = ?"
+        [realm account] (with-open [admin-ds (db/datasource :admin)
+                                    runtime-ds (db/datasource :runtime)]
+                          (let [weak {:version 19 :iterations 1 :memory-kib 1024 :parallelism 1}
+                                realm (:id (realms/create! admin-ds (str "Rehash reapply " (UUID/randomUUID))))
+                                account (with-redefs-fn {#'poc-idp.password-hash-provider/parameters weak}
+                                          #(d/account! admin-ds realm "rehash-reapply"))]
+                            (auth/login-session! runtime-ds realm (:email account)
+                                                 (.toCharArray ^String (:password account)) correlation)
+                            [realm account]))
+        before (it/independent-query event-query realm (:id account) correlation)]
+    (with-open [migration-ds (db/datasource :migration)]
+      (is (true? (:applied (migrations/migrate! migration-ds)))))
+    (with-open [root (d/superuser)]
+      (jdbc/execute! root [(slurp "test/fixtures/grants.sql")]))
+    (let [signature "idp_api.rehash_password_for_login(uuid, text, uuid, bigint, text, uuid)"
+          privileges (first (it/independent-query
+                             "SELECT has_function_privilege('idp_runtime', ?::regprocedure, 'EXECUTE') AS runtime_execute, has_function_privilege('idp_operator', ?::regprocedure, 'EXECUTE') AS operator_execute, has_column_privilege('idp_api_owner', 'realm_users', 'password_hash', 'SELECT') AS owner_reads_hash, has_column_privilege('idp_runtime', 'realm_users', 'password_hash', 'UPDATE') AS runtime_updates_hash, (SELECT count(*) FROM pg_proc p, LATERAL aclexplode(p.proacl) a WHERE p.oid = ?::regprocedure AND a.grantee = 0) AS public_execute"
+                             signature signature signature))
+          action-check (:definition (first (it/independent-query
+                                            "SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conname = 'user_admin_events_action_v006_check'")))
+          after (it/independent-query event-query realm (:id account) correlation)]
+      (is (= 1 (count before)) "login atual registrou um rehash com correlação conhecida antes da reaplicação")
+      (is (= before after) "reaplicar migração preserva o evento correlacionado anterior")
+      (is (= "rehash_password" (:action (first before))))
+      (is (true? (:runtime_execute privileges)))
+      (is (false? (:operator_execute privileges)))
+      (is (false? (:owner_reads_hash privileges)))
+      (is (false? (:runtime_updates_hash privileges)))
+      (is (zero? (:public_execute privileges)))
+      (is (str/includes? action-check "rehash_password")))))

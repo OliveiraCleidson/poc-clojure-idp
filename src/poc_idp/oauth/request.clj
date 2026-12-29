@@ -21,6 +21,7 @@
 (def ^:private max-query-chars 8192)
 (def ^:private max-uri-chars 2048)
 (def ^:private max-scope-chars 2048)
+(def ^:private max-control-chars 2048)
 
 ;; Só estes nomes chegam ao SDK.
 (def ^:private profile-parameters
@@ -28,12 +29,18 @@
 
 ;; Controles conhecidos que mudariam o fluxo: ignorá-los quebraria o que o cliente espera.
 (def ^:private unsupported-controls
-  ["request" "request_uri" "registration" "prompt" "max_age" "id_token_hint" "claims" "claims_locales" "acr_values"
-   "authorization_details" "dpop_jkt" "trust_chain"])
+  ["request" "request_uri" "registration" "id_token_hint" "claims" "authorization_details" "dpop_jkt" "trust_chain"])
+
+;; Só com openid (OIDC Core §3.1.2.1 e §15.1). Sem ele continuam recusados.
+(def ^:private oidc-controls ["prompt" "max_age" "acr_values" "claims_locales"])
+(def ^:private prompt-values #{"none" "login" "consent" "select_account"})
 
 ;; O que sai da leitura. response_mode e include_granted_scopes têm um valor neutro aceito.
 (def ^:private known-parameters
-  (into (conj profile-parameters "response_mode" "include_granted_scopes") unsupported-controls))
+  (-> profile-parameters
+      (conj "response_mode" "include_granted_scopes")
+      (into oidc-controls)
+      (into unsupported-controls)))
 
 ;; Nomes que a resposta acrescenta à redirect_uri (RFC 6749 §4.1.2, RFC 9207, JARM).
 (def ^:private response-parameters #{"code" "state" "iss" "error" "error_description" "error_uri" "response"})
@@ -43,13 +50,20 @@
    :unsupported-response-type "unsupported_response_type"
    :invalid-scope "invalid_scope"
    :invalid-target "invalid_target"
-   :access-denied "access_denied"})
+   :access-denied "access_denied"
+   :login-required "login_required"
+   :consent-required "consent_required"
+   :account-selection-required "account_selection_required"})
 
 (def ^:private uuid-pattern #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 (def ^:private userinfo-audience-pattern
   #"https://userinfo\.invalid/realms/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 ;; 32 bytes em base64url sem padding: 43 caracteres, o último com os dois bits baixos em zero.
 (def ^:private challenge-pattern #"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
+;; Um item de prompt ou acr_values.
+(def ^:private word-pattern #"[!-~]+")
+;; Dez dígitos cabem em long: a leitura de max_age não estoura.
+(def ^:private seconds-pattern #"[0-9]{1,10}")
 ;; code_verifier (RFC 7636 §4.1): só caracteres não reservados.
 (def ^:private verifier-pattern #"[A-Za-z0-9._~-]{43,128}")
 (def ^:private state-pattern #"[ -~]{1,1024}")
@@ -101,22 +115,23 @@
   (when (and pairs (or (empty? pairs) (apply distinct? (map first pairs))))
     (into {} pairs)))
 
-(defn- parameters
-  "by-name sem os parâmetros sem valor, que valem como omitidos (RFC 6749 §3.1)."
-  [pairs]
-  (some->> (by-name pairs) (into {} (remove (comp empty? second)))))
+(defn- omitted?
+  "Parâmetro sem valor vale como omitido (RFC 6749 §3.1), menos resource: vazio não pede o destino padrão."
+  [[name value]]
+  (and (= "" value) (not= "resource" name)))
 
 (defn read-request
   "Primeiro passo, sem cadastro: decodifica o :query-string cru do Ring uma única vez. Devolve
   {:client-id UUID :params {nome valor}}, só com os nomes conhecidos, para o chamador buscar o cliente por
-  realm e client_id; ou nil, recusa local, quando a query é ambígua, malformada ou não identifica o cliente."
+  realm e client_id; ou nil, recusa local, quando a query é ambígua, malformada ou não identifica o cliente. Os valores
+  vazios saem, exceto o de resource."
   [query-string]
   (try
-    (let [params (parameters (decoded-pairs query-string))
-          client-id (get params "client_id")]
+    (let [fields (by-name (decoded-pairs query-string))
+          client-id (get fields "client_id")]
       (when (matches? uuid-pattern client-id)
         {:client-id (UUID/fromString client-id)
-         :params (select-keys params known-parameters)}))
+         :params (into {} (remove omitted?) (select-keys fields known-parameters))}))
     ;; A exceção do decodificador pode citar o texto recebido.
     (catch Exception _ nil)))
 
@@ -132,14 +147,21 @@
           (into {} pairs))))
     (catch Exception _ nil)))
 
-(defn read-token-form
-  "Corpo cru de POST /token (RFC 6749 §3.2 e apêndice B), com a decodificação estrita da query. Trecho vazio é
-  ignorado, nome sem \"=\" tem valor vazio e nome repetido, conferido já decodificado, recusa antes de os vazios
-  saírem. Devolve {nome valor}, só com os valores não vazios; nil é recusa."
+(defn read-token-form-details
+  "Leitura única estrita do corpo de POST /token. Devolve os campos não vazios e os nomes presentes, inclusive vazios,
+  para que autenticação mista não desapareça ao projetar o formulário. Repetições ou forma inválida dão nil."
   [body]
   (try
-    (parameters (decoded-pairs body))
+    (when-let [pairs (decoded-pairs body)]
+      (when-let [all-fields (by-name pairs)]
+        {:fields (into {} (remove (comp empty? val) all-fields))
+         :present (set (keys all-fields))}))
     (catch Exception _ nil)))
+
+(defn read-token-form
+  "Corpo cru de POST /token: devolve os valores não vazios, mantendo a projeção histórica dos demais grants."
+  [body]
+  (:fields (read-token-form-details body)))
 
 (defn read-introspection-form
   "Corpo cru de POST /introspect, com a leitura de read-token-form, mas até limit caracteres e com os valores vazios: um
@@ -226,7 +248,8 @@
 
 (defn error-location
   "Location de erro, sem descrição, para error em :invalid-request, :unsupported-response-type, :invalid-scope,
-  :invalid-target ou :access-denied. intent traz :client-id, :redirect-uri e :state, os três obrigatórios: o pedido
+  :invalid-target, :access-denied, :login-required, :consent-required ou :account-selection-required (os três últimos
+  do OIDC Core §3.1.2.6). intent traz :client-id, :redirect-uri e :state, os três obrigatórios: o pedido
   validado ou o que o chamador guardou dele, sem a query original. O cliente é conferido de novo, e a redirect_uri só
   é usada se for, texto a texto, a cadastrada. nil significa recusa local."
   [{:keys [redirect-uri state] :as intent} public-origin realm-id client error]
@@ -245,7 +268,7 @@
 ;; --- avaliação --------------------------------------------------------------
 
 (defn- openid? [scope]
-  (boolean (some #{"openid"} (str/split scope #" "))))
+  (boolean (some #{"openid"} (some-> scope (str/split #" ")))))
 
 (defn- api-scopes
   "Os escopos de API do pedido, ou nil. openid é indicador de protocolo e sai antes; o validador do cadastro recusa os
@@ -263,35 +286,90 @@
          true
          (catch Exception _ false))))
 
+(defn- words
+  "Os itens de um controle separado por um espaço, em ordem; nil se passar do limite, sobrar espaço ou houver caractere
+  fora do ASCII visível."
+  [value]
+  (when (within? max-control-chars value)
+    (let [items (str/split value #" " -1)]
+      (when (every? #(matches? word-pattern %) items)
+        items))))
+
+(defn- prompt-set
+  "O conjunto pedido em prompt, ou nil: valor desconhecido, ou none acompanhado de outro."
+  [value]
+  (when-let [items (not-empty (set (words value)))]
+    (when (and (every? prompt-values items)
+               (or (not (items "none")) (= #{"none"} items)))
+      items)))
+
+(defn- max-age-seconds [value]
+  (when (matches? seconds-pattern value)
+    (let [seconds (parse-long value)]
+      (when (<= seconds Integer/MAX_VALUE)
+        seconds))))
+
+(defn- read-controls
+  "Os controles OIDC na forma do pedido validado, só com as chaves presentes; nil se algum vier sem openid ou com valor
+  inválido. claims_locales não entra no pedido: a tela usa o idioma local, como faz com display e ui_locales. São
+  preferências pedidas pelo cliente, não prova de que a sessão as cumpriu."
+  [{:strs [scope prompt max_age acr_values] :as params}]
+  (let [controls (cond-> {}
+                   prompt (assoc :prompt (prompt-set prompt))
+                   max_age (assoc :max-age (max-age-seconds max_age))
+                   acr_values (assoc :acr-values (words acr_values)))]
+    (when (and (or (openid? scope) (not-any? params oidc-controls))
+               (every? some? (vals controls)))
+      controls)))
+
+(defn- default-userinfo?
+  "openid sozinho e nenhum resource, nem vazio: o pedido é para o UserInfo do próprio realm."
+  [{:strs [resource scope]}]
+  (and (nil? resource) (= "openid" scope)))
+
+(defn requested-audience
+  "A audiência que o chamador busca no cadastro para os :params lidos: a do UserInfo do realm no destino padrão, senão o
+  resource como veio. Só escolhe o que ler, antes de qualquer validação: não aceita o pedido nem autoriza acesso."
+  [params realm-id]
+  (if (default-userinfo? params)
+    (userinfo-audience realm-id)
+    (get params "resource")))
+
 (defn- protocol-error
-  "O primeiro erro do pedido, com o destino já conferido, ou nil."
-  [params]
+  "O primeiro erro do pedido, com o destino já conferido, ou nil. controls é o retorno de read-controls."
+  [params controls]
   (let [{:strs [response_type response_mode include_granted_scopes resource scope nonce
-                code_challenge code_challenge_method]} params]
+                code_challenge code_challenge_method]} params
+        defaulted? (default-userinfo? params)]
     (cond
       (some params unsupported-controls) :invalid-request
+      (nil? controls) :invalid-request
       (not (contains? #{nil "query"} response_mode)) :invalid-request
       (not (contains? #{nil "false"} include_granted_scopes)) :invalid-request
       (nil? response_type) :invalid-request
       (not= "code" response_type) :unsupported-response-type
       (not (and (= "S256" code_challenge_method) (matches? challenge-pattern code_challenge))) :invalid-request
-      (not (valid? resources/validate-audience-uri resource)) :invalid-target
-      (not (api-scopes scope)) :invalid-scope
+      (not (or defaulted? (valid? resources/validate-audience-uri resource))) :invalid-target
+      (not (or defaulted? (api-scopes scope))) :invalid-scope
       (not (if (openid? scope) (visible? nonce-pattern nonce) (nil? nonce))) :invalid-request
       (not (accepted-by-sdk? params)) :invalid-request)))
 
 (defn- validated
-  "O pedido, montado dos valores lidos e não do SDK: o Identifier dele apara as pontas de state e nonce."
-  [client-id params]
-  (let [{:strs [redirect_uri state resource scope nonce code_challenge]} params]
-    {:client-id client-id
-     :redirect-uri redirect_uri
-     :state state
-     :resource resource
-     :scopes (api-scopes scope)
-     :openid? (openid? scope)
-     :nonce nonce
-     :code-challenge code_challenge}))
+  "O pedido, montado dos valores lidos e não do SDK: o Identifier dele apara as pontas de state e nonce. No destino
+  padrão, a audiência e o escopo são os do UserInfo do realm, e verify-resource ainda exige o cadastro exato."
+  [client-id realm-id params controls]
+  (let [{:strs [redirect_uri state scope nonce code_challenge]} params
+        request (merge {:client-id client-id
+                        :redirect-uri redirect_uri
+                        :state state
+                        :resource (requested-audience params realm-id)
+                        :scopes (api-scopes scope)
+                        :openid? (openid? scope)
+                        :nonce nonce
+                        :code-challenge code_challenge}
+                       controls)]
+    (cond-> request
+      (default-userinfo? params) (assoc :scopes #{"userinfo:read"} :default-userinfo? true))))
 
 (defn evaluate
   "Avalia a leitura contra a origem configurada (public-origin), o realm do emissor (realm-id) e a linha do cliente
@@ -309,9 +387,10 @@
       ;; Ausência no pedido do navegador: a única resposta sem state, qualquer que seja o resto do pedido.
       (nil? state) (refused :invalid-request [])
       (not (visible? state-pattern state)) local
-      :else (if-let [error (protocol-error params)]
-              (refused error [["state" state]])
-              {:outcome :request :request (validated client-id params)}))))
+      :else (let [controls (read-controls params)]
+              (if-let [error (protocol-error params controls)]
+                (refused error [["state" state]])
+                {:outcome :request :request (validated client-id realm-id params controls)})))))
 
 (defn verify-resource
   "Confere o recurso que o chamador buscou por realm e audience_uri. A única exceção reservada é a instância exata

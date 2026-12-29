@@ -8,6 +8,7 @@
             [next.jdbc.result-set :as rs]
             [poc-idp.auth :as auth]
             [poc-idp.db :as db]
+            [poc-idp.delegation-matrix :as matrix]
             [poc-idp.integration-test :as it]
             [poc-idp.list-realm-users-examples :as list-examples]
             [poc-idp.migrations :as migrations]
@@ -601,105 +602,13 @@
 (def ^:private acl-of
   "SELECT c.relname || ':' || a.privilege_type AS grant_name, a.is_grantable FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE a.grantee = ?::regrole UNION ALL SELECT c.relname || '.' || t.attname || ':' || a.privilege_type, a.is_grantable FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid CROSS JOIN LATERAL aclexplode(t.attacl) a WHERE a.grantee = ?::regrole")
 
-(defn- columns [table privilege names]
-  (set (map #(str table "." % ":" privilege) names)))
-
 (deftest effective-database-privileges-allow-only-the-function
   (with-open [root (superuser)
               runtime-ds (db/datasource :runtime)
               migration-ds (db/datasource :migration)]
     (let [granted (fn [role] (query root acl-of role role))]
       (testing "o dono da função tem só o necessário, sem posse de tabela nem repasse"
-        (is (= (reduce into #{"realm_sessions:DELETE" "realm_administrators:INSERT" "realm_administrators:DELETE"
-                              "user_admin_events:INSERT" "oauth_intents:DELETE"
-                              "service_identities:SELECT" "service_credentials:SELECT"
-                              "service_tokens:SELECT" "service_tokens:INSERT" "service_tokens:DELETE"
-                              "service_events:INSERT" "service_events:SELECT"
-                              "applications.name:UPDATE" "service_credentials.last_used_at:UPDATE"
-                              "application_invitations.cancelled_at:SELECT" "application_invitations.cancelled_at:UPDATE"}
-                       [(columns "application_invitations" "INSERT"
-                                 ["realm_id" "application_id" "user_id" "access_mark" "correlation"])
-                        (columns "oauth_intents" "SELECT"
-                                 ["id" "realm_id" "application_id" "client_id" "resource_id" "redirect_uri" "state"
-                                  "openid" "scopes" "cookie_hash" "expires_at" "step" "proof_hash" "session_hash"
-                                  "user_id" "decision" "nonce" "code_challenge" "presented_scope_mark"])
-                        (columns "oauth_consents" "SELECT"
-                                 ["intent_id" "realm_id" "user_id" "session_hash" "access_mark" "scope_mark"
-                                  "code_hash" "code_expires_at" "refresh_authorized"])
-                        (columns "oauth_refresh_generations" "SELECT"
-                                 ["intent_id" "generation" "digest" "used_at" "issuance_id" "issued_at"])
-                        (columns "oauth_refresh_generations" "INSERT"
-                                 ["intent_id" "generation" "digest" "issuance_id" "issued_at"])
-                        (columns "oauth_refresh_generations" "UPDATE" ["used_at" "reused_at" "reuse_correlation"])
-                        (columns "oauth_redemptions" "SELECT" ["intent_id" "issuance_id" "revoked_at" "redeemed_at"])
-                        (columns "oauth_grant_revocations" "INSERT"
-                                 ["intent_id" "realm_id" "user_id" "reason" "changed" "correlation" "occurred_at"])
-                        (columns "oauth_redemptions" "INSERT" ["intent_id" "realm_id" "redeemed_at"])
-                        (columns "oauth_redemptions" "UPDATE" ["revoked_at"])
-                        (columns "oauth_intents" "INSERT"
-                                 ["realm_id" "application_id" "client_id" "resource_id" "redirect_uri" "state"
-                                  "openid" "nonce" "code_challenge" "scopes" "cookie_hash" "created_at" "expires_at"])
-                        (columns "oauth_intents" "UPDATE"
-                                 ["step" "proof_hash" "session_hash" "user_id" "decision" "decided_at"
-                                  "presented_scope_mark"])
-                        (columns "oauth_consents" "INSERT"
-                                 ["intent_id" "realm_id" "user_id" "session_hash" "access_mark" "scope_mark"
-                                  "code_hash" "code_expires_at" "approved_at" "refresh_authorized"])
-                        (columns "realms" "SELECT" ["id" "active" "display_name" "session_epoch"])
-                        (columns "password_recoveries" "SELECT"
-                                 ["recovery_id" "realm_id" "address_key" "user_id" "auth_epoch" "session_epoch"
-                                  "created_at" "expires_at" "digest" "verifications" "verified_at" "consumed_at" "status"
-                                  "attempts" "next_attempt_at" "attempt_id" "lease_expires_at"])
-                        (columns "password_recoveries" "INSERT"
-                                 ["realm_id" "address_key" "user_id" "auth_epoch" "session_epoch" "created_at"
-                                  "expires_at" "status"])
-                        (columns "password_recoveries" "UPDATE"
-                                 ["expires_at" "digest" "verifications" "verified_at" "consumed_at" "status" "attempts"
-                                  "next_attempt_at" "attempt_id" "lease_expires_at" "last_outcome" "last_stage"
-                                  "last_code"])
-                        (columns "realm_users" "SELECT" ["id" "realm_id" "active" "auth_epoch" "suspension_protection" "email"])
-                        (columns "applications" "SELECT" ["id" "realm_id" "name"])
-                        (columns "invitation_deliveries" "SELECT"
-                                 ["delivery_id" "invitation_id" "realm_id" "application_id" "user_id" "status" "attempts"
-                                  "max_attempts" "next_attempt_at" "attempt_id" "lease_expires_at" "last_attempt_at"])
-                        (columns "invitation_deliveries" "UPDATE"
-                                 ["status" "attempts" "next_attempt_at" "attempt_id" "lease_expires_at" "last_attempt_at"
-                                  "last_outcome" "last_stage" "last_code" "reprocessed_at" "reprocessed_by"
-                                  "reprocess_correlation"])
-                        (columns "realm_users" "UPDATE" ["active" "auth_epoch" "suspension_protection" "password_hash"])
-                        (columns "realm_sessions" "SELECT" ["token_hash" "realm_id" "user_id" "idle_expires_at" "absolute_expires_at"])
-                        (columns "realm_administrators" "SELECT" ["realm_id" "user_id"])
-                        (columns "application_invitations" "SELECT"
-                                 ["id" "realm_id" "application_id" "user_id" "access_mark" "expires_at"])
-                        (columns "application_access_events" "SELECT"
-                                 ["id" "realm_id" "application_id" "user_id" "action" "invitation_id"])
-                        (columns "application_access_events" "INSERT"
-                                 ["realm_id" "application_id" "user_id" "action" "changed" "actor_role"
-                                  "connection_role" "correlation" "invitation_id"])
-                        (columns "application_clients" "SELECT"
-                                 ["id" "realm_id" "application_id" "redirect_uri" "client_type" "suspended_at"])
-                        (columns "oauth_client_credentials" "SELECT"
-                                 ["id" "realm_id" "application_id" "client_id" "slot" "secret_hash" "retired_at"])
-                        (columns "oauth_client_credentials" "INSERT"
-                                 ["id" "realm_id" "application_id" "client_id" "slot" "secret_hash" "actor_role"
-                                  "connection_role" "correlation" "created_at"])
-                        (columns "oauth_client_credentials" "UPDATE"
-                                 ["retired_at" "retired_actor_role" "retired_connection_role" "retire_correlation"])
-                        (columns "oauth_introspection_credentials" "SELECT"
-                                 ["id" "realm_id" "resource_id" "slot" "retired_at" "secret_hash"])
-                        (columns "oauth_introspection_credentials" "INSERT"
-                                 ["id" "realm_id" "resource_id" "slot" "secret_hash" "actor_role" "connection_role"
-                                  "correlation" "created_at"])
-                        (columns "oauth_introspection_credentials" "UPDATE"
-                                 ["retired_at" "retired_actor_role" "retired_connection_role" "retire_correlation"])
-                        (columns "api_resources" "SELECT" ["id" "realm_id" "resource_key" "environment" "audience_uri"])
-                        (columns "client_scope_sets" "SELECT"
-                                 ["id" "realm_id" "application_id" "client_id" "resource_id" "refresh_enabled"])
-                        (columns "client_scope_sets" "INSERT"
-                                 ["realm_id" "application_id" "client_id" "resource_id" "changed" "refresh_enabled"
-                                  "actor_role" "connection_role" "correlation"])
-                        (columns "client_scope_set_items" "SELECT" ["set_id" "realm_id" "resource_id" "scope"])
-                        (columns "client_scope_set_items" "INSERT" ["set_id" "realm_id" "resource_id" "scope"])])
+        (is (= matrix/owner-grants
                (set (map :grant_name (granted "idp_api_owner")))))
         (is (= [{:rolsuper false :rolcreaterole false :rolcreatedb false :rolbypassrls false :rolcanlogin false :rolreplication false}]
                (query root "SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls, rolcanlogin, rolreplication FROM pg_roles WHERE rolname = 'idp_api_owner'")))
@@ -707,119 +616,35 @@
         (is (= [{:member "idp_migrator" :inherit_option false :set_option true :admin_option false}]
                (query root "SELECT member::regrole::text AS member, inherit_option, set_option, admin_option FROM pg_auth_members WHERE roleid = 'idp_api_owner'::regrole"))))
       (testing "o operador perdeu a escrita direta e conserva o restante"
-        (is (= (reduce into #{"realms:SELECT" "realm_users:SELECT" "realm_sessions:DELETE" "user_admin_events:SELECT"
-                              "applications:SELECT" "application_clients:SELECT"
-                              "application_access_events:SELECT" "application_invitations:SELECT"
-                              "api_resources:SELECT" "api_resource_scopes:SELECT"
-                              "client_scope_sets:SELECT" "client_scope_set_items:SELECT"
-                              "service_identities:SELECT" "service_identities.suspended_at:UPDATE"
-                              "service_credentials.revoked_at:UPDATE"}
-                       [(columns "service_identities" "INSERT" ["id" "realm_id" "application_id" "scopes"])
-                        (columns "service_credentials" "INSERT" ["id" "service_id" "digest"])
-                        (columns "service_credentials" "SELECT" ["id" "service_id" "created_at" "last_used_at" "revoked_at"])
-                        (columns "service_events" "SELECT" ["correlation" "service_id" "actor" "action" "target" "occurred_at"])
-                        (columns "service_events" "INSERT" ["correlation" "service_id" "action" "target"])
-                        (columns "realm_sessions" "SELECT" ["realm_id" "user_id"])
-                        (columns "applications" "INSERT" ["id" "realm_id" "name" "responsible_user_id"])
-                        (columns "application_registrations" "INSERT" ["realm_id" "application_id" "correlation"])
-                        (columns "application_clients" "INSERT"
-                                 ["id" "realm_id" "application_id" "redirect_uri" "client_type"])
-                        (columns "oauth_client_credentials" "SELECT"
-                                 ["id" "realm_id" "application_id" "client_id" "slot" "actor_role" "connection_role"
-                                  "correlation" "created_at" "retired_at" "retired_actor_role"
-                                  "retired_connection_role" "retire_correlation"])
-                        (columns "oauth_introspection_credentials" "SELECT"
-                                 ["id" "realm_id" "resource_id" "slot" "actor_role" "connection_role" "correlation"
-                                  "created_at" "retired_at" "retired_actor_role" "retired_connection_role"
-                                  "retire_correlation"])
-                        (columns "application_client_registrations" "INSERT" ["realm_id" "application_id" "client_id" "correlation"])
-                        (columns "application_access_events" "INSERT"
-                                 ["realm_id" "application_id" "user_id" "action" "changed" "correlation"])
-                        (columns "api_resources" "INSERT" ["id" "realm_id" "resource_key" "environment" "audience_uri"])
-                        (columns "api_resource_registrations" "INSERT" ["realm_id" "resource_id" "correlation"])
-                        (columns "api_resource_scopes" "INSERT" ["realm_id" "resource_id" "scope" "correlation"])
-                        (columns "client_scope_sets" "INSERT"
-                                 ["realm_id" "application_id" "client_id" "resource_id" "changed" "correlation"])
-                        (columns "client_scope_set_items" "INSERT" ["set_id" "realm_id" "resource_id" "scope"])
-                        (columns "application_invitations" "INSERT"
-                                 ["realm_id" "application_id" "user_id" "access_mark" "correlation"])
-                        (columns "invitation_deliveries" "SELECT"
-                                 ["delivery_id" "realm_id" "application_id" "user_id" "status" "attempts" "max_attempts"
-                                  "next_attempt_at" "last_attempt_at" "last_outcome" "last_stage" "last_code"
-                                  "reprocessed_at" "reprocessed_by" "reprocess_correlation" "created_at"])])
+        (is (= matrix/operator-grants
                (set (map :grant_name (granted "idp_operator"))))))
       (testing "nenhum papel de aplicação tem repasse ou chega ao dono"
-        (doseq [role ["idp_api_owner" "idp_operator" "idp_runtime" "idp_mailer" "idp_recovery_issuer"]]
+        (doseq [role ["idp_api_owner" "idp_operator" "idp_runtime" "idp_mailer" "idp_recovery_issuer"
+                      "idp_mfa_verifier" "idp_assertion_issuer"]]
           (is (not-any? :is_grantable (granted role)) role))
         (is (= #{} (set (map :grant_name (granted "idp_mailer")))) "o emissor não recebe tabela nem coluna")
         (is (= #{} (set (map :grant_name (granted "idp_recovery_issuer")))) "nem o da recuperação")
-        (doseq [role ["idp_runtime" "idp_admin" "idp_cli_operator"]]
+        (is (= #{} (set (map :grant_name (granted "idp_mfa_verifier")))) "nem o verificador do fator")
+        (is (= #{} (set (map :grant_name (granted "idp_assertion_issuer")))) "nem o da asserção")
+        (doseq [role ["idp_runtime" "idp_admin" "idp_cli_operator" "idp_mfa_login" "idp_assertion_login"]]
           (is (= [{:owner false}] (query root "SELECT pg_has_role(?, 'idp_api_owner', 'MEMBER') AS owner" role)) role))
         (is (= [{:operator false}] (query root "SELECT pg_has_role('idp_runtime', 'idp_operator', 'MEMBER') AS operator"))))
+      (testing "emissor por asserção e verificador do fator não se alcançam nem se administram"
+        (doseq [[member role] matrix/separated-roles]
+          (is (= [{:reaches false}] (query root "SELECT pg_has_role(?, ?, 'MEMBER') AS reaches" member role))
+              (str member " -> " role)))
+        (is (= [{:admins 0}]
+               (query root (str "SELECT count(*) AS admins FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member "
+                                "WHERE m.admin_option AND NOT r.rolsuper "
+                                "AND m.roleid IN ('idp_assertion_issuer'::regrole, 'idp_mfa_verifier'::regrole)")))))
       (testing "só as funções privilegiadas, sem PUBLIC e com search_path fixo"
         (is (= (mapv (fn [name] {:proname name :owner "idp_api_owner" :prosecdef true
-                                 :provolatile (if (= "authenticate_oauth_resource" name) "s" "v")
+                                 :provolatile (if (#{"authenticate_oauth_resource" "read_active_assertion_key"} name)
+                                                "s" "v")
                                  :config "search_path=pg_catalog, pg_temp"})
-                     ["accept_invite" "account_write" "add_oauth_client_credential"
-                      "add_oauth_introspection_credential" "authenticate_oauth_resource" "change_password"
-                      "check_password_recovery"
-                      "claim_invitation_delivery" "claim_password_recovery" "consume_oauth_login_proof"
-                      "consume_password_recovery" "decide_oauth_consent_core" "decide_oauth_consent_v2"
-                      "decide_oauth_intent" "finish_invitation_delivery"
-                      "finish_password_recovery" "introspect_oauth_access" "issue_service_access"
-                      "list_oauth_grants" "logout_all" "manage_application"
-                      "oauth_grant_eligible"
-                      "oauth_refresh_policy" "oauth_scope_mark" "open_oauth_intent"
-                      "prepare_oauth_consent_core" "prepare_oauth_consent_v2"
-                      "prepare_oauth_intent" "prepare_password_recovery" "read_oauth_client" "read_oauth_userinfo"
-                      "redeem_oauth_code" "redeem_oauth_code_core" "redeem_oauth_code_v2" "redeem_oauth_code_v3"
-                      "request_password_recovery"
-                      "retire_oauth_client_credential"
-                      "retire_oauth_introspection_credential" "retry_invitation_delivery" "revoke_oauth_grant"
-                      "rotate_oauth_refresh" "set_client_refresh"])
+                     matrix/function-names)
                (query root "SELECT proname::text, proowner::regrole::text AS owner, prosecdef, provolatile::text, array_to_string(proconfig, ';') AS config FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace ORDER BY 1")))
-        (is (= {"account_write" #{"idp_api_owner" "idp_operator" "idp_runtime"}
-                "accept_invite" #{"idp_api_owner" "idp_runtime"}
-                "change_password" #{"idp_api_owner" "idp_runtime"}
-                "logout_all" #{"idp_api_owner" "idp_runtime"}
-                "claim_invitation_delivery" #{"idp_api_owner" "idp_mailer"}
-                "finish_invitation_delivery" #{"idp_api_owner" "idp_mailer"}
-                "retry_invitation_delivery" #{"idp_api_owner" "idp_operator"}
-                "request_password_recovery" #{"idp_api_owner" "idp_runtime"}
-                "check_password_recovery" #{"idp_api_owner" "idp_runtime"}
-                "consume_password_recovery" #{"idp_api_owner" "idp_runtime"}
-                "claim_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}
-                "prepare_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}
-                "finish_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}
-                "read_oauth_client" #{"idp_api_owner" "idp_runtime"}
-                "issue_service_access" #{"idp_api_owner" "idp_runtime"}
-                "manage_application" #{"idp_api_owner" "idp_runtime"}
-                "read_oauth_userinfo" #{"idp_api_owner" "idp_runtime"}
-                "oauth_scope_mark" #{"idp_api_owner"}
-                "open_oauth_intent" #{"idp_api_owner" "idp_runtime"}
-                "prepare_oauth_intent" #{"idp_api_owner" "idp_runtime"}
-                "consume_oauth_login_proof" #{"idp_api_owner" "idp_runtime"}
-                "decide_oauth_intent" #{"idp_api_owner" "idp_runtime"}
-                "redeem_oauth_code" #{"idp_api_owner" "idp_runtime"}
-                "oauth_grant_eligible" #{"idp_api_owner"}
-                "list_oauth_grants" #{"idp_api_owner" "idp_runtime"}
-                "revoke_oauth_grant" #{"idp_api_owner" "idp_runtime"}
-                "redeem_oauth_code_core" #{"idp_api_owner"}
-                "redeem_oauth_code_v2" #{"idp_api_owner" "idp_runtime"}
-                "add_oauth_client_credential" #{"idp_api_owner" "idp_operator"}
-                "retire_oauth_client_credential" #{"idp_api_owner" "idp_operator"}
-                "add_oauth_introspection_credential" #{"idp_api_owner" "idp_operator"}
-                "retire_oauth_introspection_credential" #{"idp_api_owner" "idp_operator"}
-                "set_client_refresh" #{"idp_api_owner" "idp_operator"}
-                "prepare_oauth_consent_core" #{"idp_api_owner"}
-                "decide_oauth_consent_core" #{"idp_api_owner"}
-                "prepare_oauth_consent_v2" #{"idp_api_owner" "idp_runtime"}
-                "decide_oauth_consent_v2" #{"idp_api_owner" "idp_runtime"}
-                "oauth_refresh_policy" #{"idp_api_owner"}
-                "redeem_oauth_code_v3" #{"idp_api_owner" "idp_runtime"}
-                "rotate_oauth_refresh" #{"idp_api_owner" "idp_runtime"}
-                "authenticate_oauth_resource" #{"idp_api_owner" "idp_runtime"}
-                "introspect_oauth_access" #{"idp_api_owner" "idp_runtime"}}
+        (is (= matrix/function-grantees
                (update-vals (group-by :proname (query root "SELECT p.proname::text, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.pronamespace = 'idp_api'::regnamespace"))
                             #(set (map :grantee %))))))
       (testing "escrita direta e SET ROLE negados"

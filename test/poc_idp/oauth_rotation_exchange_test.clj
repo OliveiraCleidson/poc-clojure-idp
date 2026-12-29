@@ -26,6 +26,7 @@
 (def ^:private correlation (random-uuid))
 (def ^:private audience "https://api.example.test/giro")
 (def ^:private instant (Instant/parse "2026-01-01T00:00:00Z"))
+(def ^:private authenticated (Instant/parse "2025-12-31T23:00:00Z"))
 (def ^:private secret-hash (byte-array (repeat 32 (byte 7))))
 ;; Sintéticos, na forma que o pedido real teria.
 (def ^:private code (apply str (repeat 43 "c")))
@@ -44,7 +45,7 @@
   (vec (.digest (MessageDigest/getInstance "SHA-256") (.getBytes text StandardCharsets/US_ASCII))))
 
 (defn- row
-  "A linha :ok das três funções."
+  "A linha :ok do resgate e do giro."
   [extra]
   (merge {:redemption_status "ok"
           :redemption_intent intent
@@ -58,7 +59,10 @@
           :redemption_nonce nil}
          extra))
 
-(def ^:private code-row (row {:redemption_nonce "nonce-sintetico" :refresh_created true}))
+(def ^:private evidence
+  {:redemption_auth_time (Timestamp/from authenticated) :redemption_second_factor false})
+
+(def ^:private code-row (row (merge {:redemption_nonce "nonce-sintetico" :refresh_created true} evidence)))
 
 (defn- response [{:keys [scopes openid? issuance-kind]}]
   (cond-> {"access_token" "acesso-sintetico"
@@ -120,11 +124,11 @@
 (def ^:private both-paths [["troca com V3" basic-grant] ["giro" rotation-grant]])
 
 (deftest without-authentication-the-code-still-trades-through-v2
-  (let [outcome (trade public-grant {:row (row {:redemption_nonce "nonce-sintetico"})})
+  (let [outcome (trade public-grant {:row (assoc code-row :refresh_created false)})
         [sql params] (sent outcome)]
-    (is (str/includes? sql "FROM idp_api.redeem_oauth_code_v2("))
-    (is (not (str/includes? sql "refresh_created")))
-    (is (= 7 (count params) (count (re-seq #"\?" sql))))
+    (is (str/includes? sql "FROM idp_api.redeem_oauth_code_v4("))
+    (is (= 8 (count params) (count (re-seq #"\?" sql))))
+    (is (nil? (peek params)) "sem digest de refresh a V4 usa a V2")
     (is (= [:isolation Connection/TRANSACTION_READ_COMMITTED] (first (:events outcome))))
     (is (= [:exposure :sql :sign :commit] (steps outcome)))
     (is (= #{"access_token" "token_type" "expires_in" "scope" "id_token"} (set (keys (body outcome)))))))
@@ -135,11 +139,12 @@
         [sql params] (sent outcome)
         delivered (get (body outcome) "refresh_token")
         [granted] (:signed outcome)]
-    (is (str/includes? sql "refresh_created FROM idp_api.redeem_oauth_code_v3("))
+    (is (str/includes? sql "FROM idp_api.redeem_oauth_code_v4("))
     (is (= 8 (count params) (count (re-seq #"\?" sql))))
     (check "token novo na forma emitida" (re-matches token-form delivered))
     (check "o banco recebe o digest do token entregue" (= (sha256 delivered) (vec (peek params))))
-    (is (= #{:status :sub :client-id :audience :scopes :openid? :nonce :jti :issued-at :intent-id :realm-id}
+    (is (= #{:status :sub :client-id :audience :scopes :openid? :nonce :jti :issued-at :intent-id :realm-id
+             :auth-time :second-factor?}
            (set (keys granted))))
     (check "nem token nem digest chegam ao assinador"
            (and (not (str/includes? (pr-str granted) delivered)) (not-any? bytes? (vals granted))))
@@ -154,6 +159,34 @@
       (check "sem refresh_token" (not (contains? (body outcome) "refresh_token")))
       (is (not (contains? (first (:signed outcome)) :refresh-created)))
       (is (= [:exposure :sql :sign :commit] (steps outcome))))))
+
+(def ^:private code-paths [["sem autenticação" public-grant] ["com basic" basic-grant]])
+
+(deftest only-an-openid-code-hands-the-evidence-of-the-same-row-to-the-signer
+  (doseq [[path grant] code-paths
+          factor [false true]]
+    (let [outcome (trade grant {:row (assoc code-row :redemption_second_factor factor)})
+          [granted] (:signed outcome)]
+      (check (str path ": instante e fator")
+             (= [authenticated factor] ((juxt :auth-time :second-factor?) granted)))
+      (is (= [:exposure :sql :sign :commit] (steps outcome)) path)))
+  (doseq [[path grant] code-paths]
+    (let [outcome (trade grant {:row (row {:redemption_openid false :refresh_created false})})]
+      (is (= :ok (get-in outcome [:result :status])) path)
+      (check (str path ": OAuth puro sem evidência")
+             (not-any? #(contains? (first (:signed outcome)) %) [:auth-time :second-factor?])))))
+
+(deftest a-refusal-of-the-evidence-by-the-database-rolls-back-and-is-never-signed
+  (doseq [[path grant] code-paths]
+    (let [refused (SQLException. "recusa sintética" "55000")
+          events (atom [])
+          outcome (with-redefs [db/parameter-exposure (fn [_] nil)
+                                jdbc/execute-one! (fn [& _] (throw refused))]
+                    (try (exchange/exchange! (fake-connection events (fn [])) realm grant
+                                             (fn [_] (swap! events conj [:sign])))
+                         (catch SQLException failure failure)))]
+      (check (str path ": a falha do banco sobe como veio") (identical? refused outcome))
+      (is (= [:rollback] (vec (remove #{:isolation} (map first @events)))) path))))
 
 (deftest the-rotation-sends-only-digests-and-answers-without-id-token
   (let [outcome (trade rotation-grant)

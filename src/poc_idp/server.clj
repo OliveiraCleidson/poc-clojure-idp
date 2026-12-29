@@ -23,6 +23,7 @@
             [poc-idp.server.jetty :as server-jetty]
             [poc-idp.server.logout-endpoint :as logout-endpoint]
             [poc-idp.server.management-endpoint :as management-endpoint]
+            [poc-idp.server.mfa-endpoint :as mfa-endpoint]
             [poc-idp.server.pages :as pages]
             [poc-idp.server.recovery-endpoint :as recovery-endpoint]
             [poc-idp.server.routes :as routes]
@@ -32,7 +33,7 @@
             [ring.middleware.params :refer [params-request]])
   (:import [java.io ByteArrayInputStream InputStream UnsupportedEncodingException]
            [java.sql SQLException]
-           [java.time Instant]
+           [java.time Clock Instant]
            [java.net URI]
            [java.util UUID]))
 
@@ -115,6 +116,20 @@
           (handler (assoc request :body (ByteArrayInputStream. bytes)))))
       (handler request))))
 
+(defn- unreadable-form
+  "A recusa do corpo que a rota não lê, registrada como um pedido."
+  [origin request]
+  (let [correlation (str (java.util.UUID/randomUUID))]
+    (db/log-json! (json/write-str {"timestamp" (str (Instant/now)) "level" "warn"
+                                   "source" "poc-idp.http" "event" "http_request"
+                                   "correlation" correlation "status" 400
+                                   "origin_match" (or (not= :post (:request-method request))
+                                                      (same-origin? origin (input/header request "origin")))
+                                   "csrf_match" (not= :post (:request-method request))}))
+    {:status 400
+     :headers {"content-type" "text/plain; charset=utf-8" "cache-control" "no-store" "x-correlation-id" correlation}
+     :body "Requisição inválida."}))
+
 (defn- wrap-form-params
   "wrap-params, com o charset que a JVM não lê respondido como erro do cliente. Só a leitura fica no try: o que o
   handler lançar segue o tratamento de sempre."
@@ -123,27 +138,43 @@
     (if-let [parsed (try (params-request request)
                          (catch UnsupportedEncodingException _ nil))]
       (handler parsed)
-      (let [correlation (str (java.util.UUID/randomUUID))]
-        (db/log-json! (json/write-str {"timestamp" (str (Instant/now)) "level" "warn"
-                                       "source" "poc-idp.http" "event" "http_request"
-                                       "correlation" correlation "status" 400
-                                       "origin_match" (or (not= :post (:request-method request))
-                                                          (same-origin? origin (input/header request "origin")))
-                                       "csrf_match" (not= :post (:request-method request))}))
-        {:status 400
-         :headers {"content-type" "text/plain; charset=utf-8" "cache-control" "no-store" "x-correlation-id" correlation}
-         :body "Requisição inválida."}))))
+      (unreadable-form origin request))))
+
+(defn- wrap-login-form
+  "O login comum não passa por wrap-params, cujo codec descarta o par mal codificado e faria um código sumir: o corpo é
+  lido uma vez, estrito. Formulário em charset que não é UTF-8 é recusado aqui; mal formado ou com nome repetido chega
+  ao handler com :form-params nil; outro tipo de corpo não traz campo nenhum."
+  [handler origin]
+  (fn [request]
+    (cond
+      (input/utf8-form-type? request) (handler (assoc request :form-params (input/read-fields request)))
+      (some-> (input/header request "content-type") input/lower-root
+              (str/starts-with? "application/x-www-form-urlencoded")) (unreadable-form origin request)
+      :else (handler (assoc request :form-params {})))))
 
 (defn handler
   "signing-keys é o retorno de signing/load-keys; sem ele a troca do código, a introspecção e o UserInfo ficam
   indisponíveis e a leitura pública responde 404. logout-key é o retorno de logout-proof/proof-key; sem ela, ou sem
-  emissor HTTPS, as rotas do end-session respondem 404 e a descoberta não as anuncia."
-  [ds origin secure? & [signing-keys logout-key]]
-  (let [dispatch
+  emissor HTTPS, as rotas do end-session respondem 404 e a descoberta não as anuncia. assertion-ds é o pool já conferido
+  de poc-idp.assertion-pool/open!, entregue só à rota de token; com ele a descoberta anuncia private_key_jwt. nil, ou o
+  próprio ds, que a rota de token recusa, deixa a autenticação por chave desligada e sem anúncio. verifier é o mapa já
+  conferido de poc-idp.mfa-pool/open!, entregue só aos dois logins, às telas deles e à rota do fator; sem ele, o
+  segundo fator fica desligado. A rota /realms/<uuid>/mfa exige ainda secure? e origem pública HTTPS. clock é o
+  java.time.Clock do código, por padrão o UTC do sistema. Quem abriu o pool continua responsável por fechá-lo."
+  [ds origin secure? & [signing-keys logout-key assertion-ds verifier ^Clock clock]]
+  (let [announce-assertion? (boolean (and assertion-ds (not (identical? ds assertion-ds))))
+        factor (when verifier
+                 (let [^Clock clock (or clock (Clock/systemUTC))]
+                   {:verifier verifier :clock #(.millis clock)}))
+        enrollment (when (and verifier secure? (oauth-request/issuer origin (UUID. 0 0)))
+                     {:verifier verifier :clock (or clock (Clock/systemUTC))})
+        dispatch
         (fn [request]
           (let [correlation (str (java.util.UUID/randomUUID))
                 ;; Montado a cada pedido: os endpoints veem o que os vars valem agora.
                 web {:ds ds :origin origin :secure? secure? :same-origin? same-origin?}
+                ;; Aqui o verificador vai ao login comum e às telas de login do pedido; a rota do fator o recebe por enrollment.
+                login-web (cond-> web factor (assoc :factor factor))
                 response (try
                            (cond
                              (routes/management-route request)
@@ -154,11 +185,12 @@
 
                              ;; Sem cookie e sem wrap-params: quem autoriza é o código com o code_verifier.
                              (routes/token-realm request)
-                             (token-endpoint/handle {:ds ds :origin origin
-                                                     :signer-for (partial realm-signer signing-keys origin)
-                                                     :exchange! oauth-exchange/exchange! :same-origin? same-origin?
-                                                     :form-type? input/utf8-form-type?
-                                                     :max-body-bytes max-request-body-bytes}
+                             (token-endpoint/handle (cond-> {:ds ds :origin origin
+                                                             :signer-for (partial realm-signer signing-keys origin)
+                                                             :exchange! oauth-exchange/exchange! :same-origin? same-origin?
+                                                             :form-type? input/utf8-form-type?
+                                                             :max-body-bytes max-request-body-bytes}
+                                                      assertion-ds (assoc :assertion-ds assertion-ds))
                                                     (routes/token-realm request) request correlation)
 
                              ;; Sem cookie e sem wrap-params: a API que pergunta se autentica pelo Basic.
@@ -191,15 +223,23 @@
 
                              (routes/discovery-route request)
                              (let [[realm-id endpoint] (routes/discovery-route request)]
-                               ;; Sem a chave a chamada é a de sempre; com ela, o sexto argumento anuncia o logout.
+                               ;; Sem chave nem asserção a chamada é a de sempre; o sexto argumento anuncia o logout e o
+                               ;; sétimo, a autenticação por chave.
                                (apply oauth-discovery/response ds signing-keys origin realm-id endpoint
-                                      (when logout-key [true])))
+                                      (cond announce-assertion? [(some? logout-key) true]
+                                            logout-key [true])))
 
                              (routes/authorization-route (:uri request))
-                             (authorization-endpoint/handle web (routes/authorization-route (:uri request)) request)
+                             (let [[_ _ action :as route] (routes/authorization-route (:uri request))]
+                               (authorization-endpoint/handle (if (= "decision" action) web login-web)
+                                                              route request correlation))
 
                              (routes/grants-route (:uri request))
                              (grants-endpoint/handle web (routes/grants-route (:uri request)) request correlation)
+
+                             (and enrollment (routes/mfa-realm (:uri request)))
+                             (mfa-endpoint/handle (merge web enrollment) (routes/mfa-realm (:uri request)) request
+                                                  correlation)
 
                              (= :login-script (routes/fixed-get request))
                              {:status 200 :headers {"content-type" "text/javascript; charset=utf-8" "cache-control" "public, max-age=300" "x-content-type-options" "nosniff"}
@@ -221,7 +261,10 @@
                              (if-let [[id action] (routes/realm-action (:uri request))]
                                (if (routes/recovery-action? action)
                                  (recovery-endpoint/handle web request correlation id action)
-                                 (session-endpoint/handle web request correlation id action))
+                                 (session-endpoint/handle (if (= "login" action)
+                                                            (cond-> login-web enrollment (assoc :enrollment? true))
+                                                            web)
+                                                          request correlation id action))
                                (if-let [[id target action] (routes/admin-route (:uri request))]
                                  (admin-endpoint/handle web request correlation id target action)
                                  (if-let [[id invitation] (routes/invitation-route (:uri request))]
@@ -237,7 +280,10 @@
                                               :database-unavailable
                                               (db/failure-kind exception))]
                                (cond
-                                 (= :authentication-overloaded (:code (ex-data exception)))
+                                 ;; Fator ilegível ou verificador mal configurado também são indisponibilidade, e nada
+                                 ;; da causa vai ao log.
+                                 (#{:authentication-overloaded :factor-unreadable :mfa-configuration}
+                                  (:code (ex-data exception)))
                                  {:status 503 :headers {"content-type" "text/plain; charset=utf-8" "cache-control" "no-store"}
                                   :body "Serviço temporariamente indisponível."}
 
@@ -278,14 +324,16 @@
                                                                  (get-in request [:form-params "csrf"]))))
                                                             true))}))
             (assoc-in response [:headers "x-correlation-id"] correlation)))
-        parsed (wrap-form-params dispatch origin)]
+        parsed (wrap-form-params dispatch origin)
+        login (wrap-login-form dispatch origin)]
     (wrap-request-body-limit
      (fn [request]
        ;; As rotas do pedido, a troca, a introspecção, o UserInfo e o logout leem query e corpo por conta própria, com
-       ;; decodificação estrita.
-       (if (routes/reads-own-form? request)
-         (dispatch request)
-         (parsed request)))
+       ;; decodificação estrita. O POST do login comum também lê o corpo assim.
+       (cond
+         (routes/reads-own-form? request) (dispatch request)
+         (routes/password-login? request) (login request)
+         :else (parsed request)))
      origin)))
 
 (defn stop!
@@ -298,18 +346,27 @@
   [instance]
   (server-jetty/join! instance))
 
-(defn start! [ds]
+;; A asserção usa o emissor do realm como audiência: ligada, a origem pública precisa ser HTTPS.
+(defn- usable-origin? [settings assertion-ds verifier]
+  (boolean (and settings
+                (or (and (nil? assertion-ds) (nil? verifier))
+                    (oauth-request/issuer (:origin settings) (UUID. 0 0))))))
+
+(defn start!
+  "Sobe o servidor. Quem abriu os pools continua responsável por fechá-los."
+  [ds & [assertion-ds verifier]]
   (let [origin (System/getenv "IDP_PUBLIC_ORIGIN")
         host (or (System/getenv "IDP_HTTP_HOST") "127.0.0.1")
         port (Integer/parseInt (or (System/getenv "IDP_HTTP_PORT") "8080"))
         settings (origin-settings origin)]
-    (when-not settings
+    (when-not (usable-origin? settings assertion-ds verifier)
       (throw (ex-info "IDP_PUBLIC_ORIGIN inválida" {:code :configuration})))
     (reset! draining? false)
     ;; Os argumentos são avaliados antes de serve: chave recusada não expõe o servidor.
     (server-jetty/serve (handler ds (:origin settings) (:secure? settings)
                                  (load-signing-keys (System/getenv "IDP_SIGNING_KEYS_DIR") (:origin settings))
-                                 (logout-proof/proof-key (System/getenv "IDP_LOGOUT_PROOF_KEY")))
+                                 (logout-proof/proof-key (System/getenv "IDP_LOGOUT_PROOF_KEY"))
+                                 assertion-ds verifier)
                         host port)))
 
 (defn begin-draining! []

@@ -8,6 +8,7 @@
             [poc-idp.auth :as auth]
             [poc-idp.cli :as idp-cli]
             [poc-idp.db :as db]
+            [poc-idp.password-hash-provider :as password-hash-provider]
             [poc-idp.integration-test :refer [account-fixture! account-state alternative-operator await-signal! cli
                                               cli-with denied-without-data grants-without-membership
                                               independent-query]]
@@ -54,16 +55,16 @@
           sessions-valid-before (mapv #(:email (auth/session-user runtime-ds realm-a %)) [token-a token-a-reserved])
           old-generation-auth (promise)
           continue-auth (promise)
-          verify-var (ns-resolve 'poc-idp.auth 'verify-password)
+          verify-var #'password-hash-provider/verify-result
           verify-original @verify-var
           held? (atom false)
           auth-race (future
-                      (with-redefs-fn {verify-var (fn [encoded chars]
+                      (with-redefs-fn {verify-var (fn [encoded chars rehash?]
                                                     (when (compare-and-set! held? false true)
                                                       (deliver old-generation-auth true)
                                                       (when-not (= :liberar (await-signal! continue-auth 10000 "liberação após reativar"))
                                                         (throw (ex-info "Barreira de autenticação abortada" {}))))
-                                                    (verify-original encoded chars))}
+                                                    (verify-original encoded chars rehash?))}
                         #(auth/authenticate! runtime-ds realm-a email
                                              (.toCharArray (str "Synthetic-lifecycle-" suffix "!")))))]
       (try

@@ -1,6 +1,6 @@
 # Cliente confidencial OAuth (V020)
 
-A V020 dá a `application_clients` um tipo e guarda, para o confidencial, o verificador das credenciais dele. Este guia cobre o banco; o cadastro e as credenciais pelo operador estão nos [comandos da CLI](oauth-credenciais-cli.md). Não há client credentials (M2M). Na [rota de introspecção](oauth-introspeccao.md#rota-http) quem se autentica é a API, com a [credencial própria](oauth-introspeccao-credenciais.md), e não o cliente. No [`POST /token`](oauth-token.md) o cliente confidencial se autentica por `client_secret_basic`. O código dele é resgatado por `redeem_oauth_code_v3`, que aplica `redeem_oauth_code_v2`, e o [refresh token](oauth-renovacao.md) dele gira por `rotate_oauth_refresh`. A assinatura antiga, `redeem_oauth_code`, continua no banco como contrato do servidor anterior, que não autentica cliente: por ela o confidencial recebe `invalid_grant`.
+A V020 dá a `application_clients` um tipo e guarda, para o confidencial, o verificador das credenciais dele. Este guia cobre o banco; o cadastro e as credenciais pelo operador estão nos [comandos da CLI](oauth-credenciais-cli.md). Não há client credentials (M2M). Na [rota de introspecção](oauth-introspeccao.md#rota-http) quem se autentica é a API, com a [credencial própria](oauth-introspeccao-credenciais.md), e não o cliente. No [`POST /token`](oauth-token.md) o cliente confidencial se autentica por `client_secret_basic`. O código dele é resgatado por `redeem_oauth_code_v4` (V030), que aplica `redeem_oauth_code_v3` e, por ela, `redeem_oauth_code_v2`, e o [refresh token](oauth-renovacao.md) dele gira por `rotate_oauth_refresh`. A assinatura antiga, `redeem_oauth_code`, continua no banco como contrato do servidor anterior, que não autentica cliente: por ela o confidencial recebe `invalid_grant`. Desde o [corte da V030](oauth-resgate.md#corte-das-entradas-antigas-v030) o runtime não a executa, nem a `_v2` e a `_v3`.
 
 ## Tipo do cliente
 
@@ -23,7 +23,7 @@ O operador lê `id`, `realm_id`, `application_id`, `client_id`, `slot`, `actor_r
 
 ## Resgate
 
-| Função (só o runtime) | Cliente público | Cliente confidencial |
+| Função (até a V030, do runtime; depois, só do dono) | Cliente público | Cliente confidencial |
 | --- | --- | --- |
 | `redeem_oauth_code(p_realm, p_client, p_redirect_uri, p_code_hash, p_code_challenge, p_resource)` | regras da [V018](oauth-resgate.md) | `invalid_grant`, sem efeito |
 | `redeem_oauth_code_v2(p_realm, p_client, p_secret_hash, p_redirect_uri, p_code_hash, p_code_challenge, p_resource)` com `p_secret_hash` nulo | regras da V018 | `invalid_client` |

@@ -169,7 +169,9 @@
                (pos? (:next.jdbc/update-count
                       (jdbc/execute-one!
                        session
-                       ["UPDATE realm_sessions SET idle_expires_at = idle_expires_at WHERE realm_id = ?"
+                       [(str "UPDATE realm_sessions SET last_seen_at = statement_timestamp(), idle_expires_at = "
+                             "LEAST(statement_timestamp() + interval '30 minutes', absolute_expires_at) "
+                             "WHERE realm_id = ?")
                         realm-id]))))))))
 
 (defn- active-connections [^HikariDataSource pool]

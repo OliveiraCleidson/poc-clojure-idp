@@ -121,8 +121,7 @@
   (exchange :get "session" {#'auth/session-user (fn [& _] (throw (make-failure)))}))
 
 (defn post-exchange [make-failure]
-  (exchange :post "login" {#'auth/authenticate! (fn [& _] {:id (UUID/randomUUID) :session_epoch 1 :auth_epoch 1})
-                           #'auth/issue-session! (fn [& _] (throw (make-failure)))}))
+  (exchange :post "login" {#'auth/login-session! (fn [& _] (throw (make-failure)))}))
 
 (defn logout-exchange [make-failure]
   (exchange :post "logout" {#'auth/revoke-session! (fn [& _] (throw (make-failure)))}))
@@ -306,8 +305,8 @@
 
 (deftest domain-refusals-keep-their-contract
   (let [refusal #(ex-info "Conta indisponível" {:code :account-unavailable})]
-    (testing "rollback concluído: 403"
-      (assert-outcome (post-exchange #(transaction-failure {:body (refusal)})) 403 nil nil))
+    (testing "rollback concluído: 401, a recusa da senha errada"
+      (assert-outcome (post-exchange #(transaction-failure {:body (refusal)})) 401 nil nil))
     (testing "rollback falhou: 500, como antes"
       (assert-outcome (post-exchange #(transaction-failure {:body (refusal) :rollback (closed-connection)}))
                       500 "internal_error" nil))))
@@ -321,5 +320,5 @@
                     503 "database_failure" "database-unavailable"))
   (testing "sobrecarga de autenticação: 503 sem evento de banco"
     (assert-outcome (exchange :post "login"
-                              {#'auth/authenticate! (fn [& _] (throw (ex-info "cheio" {:code :authentication-overloaded})))})
+                              {#'auth/login-session! (fn [& _] (throw (ex-info "cheio" {:code :authentication-overloaded})))})
                     503 nil nil)))

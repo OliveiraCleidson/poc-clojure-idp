@@ -469,7 +469,7 @@
         app (server/handler nil origin true)
         cookies (cookie-header realm sentinel sentinel)]
     (with-redefs [authorization/show! (fn [& _] (swap! calls conj :show) {:outcome :local})
-                  authorization/login! (fn [_ _ browser email password]
+                  authorization/login! (fn [_ _ browser email password & _]
                                          (swap! calls conj [:login (:proof browser) email (String. ^chars password)])
                                          {:outcome :local})
                   authorization/decide! (fn [_ _ _ browser decision]
@@ -917,3 +917,28 @@
           (let [approved (answer world intent "allow" proof)]
             (holds (some? (returned-code world approved)))
             (holds (approved-with? world intent (returned-code world approved) true))))))))
+
+(deftest unavailable-account-after-consumed-login-proof-stays-local
+  (with-open [admin-ds (db/datasource :admin)
+              runtime-ds (db/datasource :runtime)]
+    (let [{:keys [realm email lena-client]} (fixture! admin-ds runtime-ds)
+          app (server/handler runtime-ds origin true)]
+      (doseq [code [:account-unavailable :realm-unavailable]]
+        (let [intent (open! app realm lena-client lena-redirect nil)
+              screen (send! app {:request-method :get :uri (:path intent)
+                                 :headers {"host" "idp.example.test"
+                                           "cookie" (cookie-header realm (:cookie intent) nil)}})
+              proof (proof-from screen)
+              request (form-request (str (:path intent) "/login")
+                                    {"email" email "password" "Synthetic-route-unavailable-2026" "proof" proof}
+                                    (cookie-header realm (:cookie intent) nil))
+              calls (atom 0)
+              [first-response replay] (with-redefs [auth/login-session!
+                                                    (fn [& _]
+                                                      (swap! calls inc)
+                                                      (throw (ex-info "unavailable" {:code code})))]
+                                        [(send! app request) (send! app request)])]
+          (holds (local? first-response))
+          (holds (local? replay))
+          (holds (= 1 @calls))
+          (holds (nil? (session-from first-response realm))))))))

@@ -49,9 +49,11 @@ O diretório guarda segredo: acesso só ao usuário do servidor, fora do reposit
 | `token_type` | `Bearer` |
 | `expires_in` | `300` |
 | `scope` | os concedidos, em ordem, com `openid` entre eles quando concedido |
-| `id_token` | só na troca do código com `openid`, nunca no giro. JWT `typ` `JWT`: `iss`, `sub`, `aud` (cliente), `iat`, `exp`, `nonce` |
+| `id_token` | só na troca do código com `openid`, nunca no giro. JWT `typ` `JWT`: `iss`, `sub`, `aud` (cliente), `iat`, `exp`, `nonce`, `auth_time`, `acr`, `amr` |
 
 `iat` é o instante do banco no resgate ou no giro (segundos) e `exp` é `iat` + 300. O `nonce` sai como foi pedido, com espaços e `+`. Os dois tokens são RS256, com `kid`.
+
+`auth_time` é o `created_at` (segundos) da sessão que aprovou o código: o instante que o banco grava ao abrir a sessão, depois da autenticação. A V029 grava o relógio lido depois da trava do realm, não o início da transação. Não é o `iat` e o toque da sessão não o muda. `acr` é `urn:poc-idp:acr:pwd` com `amr` `["pwd"]`, ou `urn:poc-idp:acr:pwd-totp` com `amr` `["pwd","otp"]` quando a sessão registra segundo fator. Os valores de `acr` são locais desta POC e não declaram nível externo de garantia. A evidência vem na resposta do próprio resgate (`idp_api.redeem_oauth_code_v4`, V030); sem ela o banco desfaz o resgate, nada é emitido e o código não é consumido. O token de acesso e o UserInfo não mudam.
 
 Quem confere um token de acesso precisa exigir `typ` `at+jwt`, `iss`, `aud` e `exp` (RFC 9068): a assinatura sozinha não separa os dois tipos.
 

@@ -73,10 +73,10 @@ Sobre o caso de uso: `server/routes.clj` reconhece os caminhos, `server/authoriz
 | --- | --- | --- |
 | `GET /realms/<realm>/authorize` | query crua do pedido | `303` para `<pedido>`, com o cookie dele; `303` ao cliente nos erros com destino conferido; ou página local |
 | `GET <pedido>` | cookie do pedido e sessão, se houver; sem query | tela de login ou de decisão, ou página local |
-| `POST <pedido>/login` | `email`, `password`, `proof` | `303` de volta a `<pedido>`, com o cookie de sessão, ou página local |
+| `POST <pedido>/login` | `email`, `password`, `proof` e, opcionalmente, `totp` | `303` de volta a `<pedido>`, com o cookie de sessão, ou página local |
 | `POST <pedido>/decision` | `decision` (`allow` ou `deny`), `proof` | `303` ao cliente; `303` de volta a `<pedido>` se a versão apresentada mudou; ou página local |
 
-Os `POST` exigem `Origin` igual à configurada, `application/x-www-form-urlencoded` (sem charset ou UTF-8), nenhuma query e exatamente os campos da tabela, decodificados uma vez em UTF-8 estrito. Corpo acima de 8 KiB é `413`. As recusas são páginas locais com `200`, sem `Location`; falha do banco é `503`. A proteção do formulário é a prova de uso único de cada tela, o `Origin` e o `SameSite=Lax`; o cookie CSRF do login comum não participa. As telas não carregam script; a de decisão libera em `form-action` só a origem cadastrada do retorno.
+Os `POST` exigem `Origin` igual à configurada, `application/x-www-form-urlencoded` (sem charset ou UTF-8), nenhuma query e exatamente os campos da tabela, decodificados uma vez em UTF-8 estrito. No login, `totp` ausente ou vazio é login só por senha; qualquer outro valor, inclusive espaços, é um código do segundo fator e nunca vira login só por senha. Corpo acima de 8 KiB é `413`. As recusas são páginas locais com `200`, sem `Location`; falha do banco é `503`, como a de um fator ilegível ou de um verificador mal configurado. A proteção do formulário é a prova de uso único de cada tela, o `Origin` e o `SameSite=Lax`; o cookie CSRF do login comum não participa. As telas não carregam script; a de decisão libera em `form-action` só a origem cadastrada do retorno.
 
 ### Login separado e cookies
 
@@ -106,8 +106,42 @@ Ampliar não substitui nem revoga o token anterior: ele vale, com o escopo que j
 - Uma sessão vigente do realm, deste login ou do comum, leva direto à tela de decisão, para qualquer aplicação do realm, sem senha.
 - O consentimento é pedido a cada vez; nada é lembrado.
 - As telas do pedido não renovam o prazo ocioso da sessão.
-- Não há SSO entre realms, `prompt`, `max_age` nem `id_token_hint` (são recusados), nem troca de conta na tela: para trocar, sair em `/realms/<realm>/session` antes.
+- Não há SSO entre realms nem `id_token_hint` (é recusado). Fora de `prompt=login` e `select_account`, não há troca de conta na tela: para trocar, sair em `/realms/<realm>/session` antes.
 - Sair do IdP não avisa nem encerra a sessão das aplicações.
+
+### Controles de autenticação OIDC
+
+Valem só em pedido com `openid` (V030). O que veio no pedido é gravado junto da intenção e não muda.
+
+| Pedido | Efeito |
+| --- | --- |
+| sem controles, ou só `acr_values` | o fluxo de sempre |
+| `prompt=consent` | o fluxo de sempre: o consentimento já é pedido a cada vez |
+| `prompt=login`, `prompt=select_account` ou `max_age=0` | só serve a sessão criada por um login feito neste pedido; o SSO e a sessão obtida em outro pedido levam à tela de login |
+| `max_age` maior que zero | a autenticação da sessão não pode ter mais que esse número de segundos, na tela e de novo na decisão |
+| `prompt=none` | não abre intenção, não grava cookie e não mostra tela: responde à aplicação |
+
+- A idade conta do login que criou a sessão (`realm_sessions.created_at`), não do último uso. Um `max_age` curto pode vencer entre a tela e a decisão, que então recusa com página local; retomar o pedido leva ao login.
+- Login exigido pelo pedido: a mesma transação que gasta a prova reserva uma tentativa de uso único. A sessão só é criada se, depois do último fator, essa tentativa ainda é a vigente e o pedido e o cookie valem no prazo; outra tentativa no mesmo pedido a supera. O vínculo é da sessão criada com o pedido que recebeu a prova, e o `GET` seguinte não o troca.
+- `prompt=none`, depois de conferidos pedido, cliente e destino: sem sessão vigente no realm, ou mais antiga que `max_age` (sempre com `max_age=0`), `error=login_required`, sem consultar o acesso; com sessão suficiente e sem acesso à aplicação, `error=access_denied`; com sessão e acesso, `error=consent_required`, porque nenhuma aprovação é lembrada. O retorno é um `303` à `redirect_uri` cadastrada com `error`, `state` e `iss`, sem cookie, intenção, código ou dado da conta: a aplicação distingue a falta de acesso do consentimento pendente. Destino que não passa na conferência não recebe retorno, e falha do banco é erro do servidor, não `access_denied`. A sessão não é tocada.
+- `acr_values` é guardado na ordem recebida, como preferência. Nada é comprovado nem emitido como `acr` ou `amr`.
+- `select_account` é um novo login: o perfil local não tem seletor de contas.
+
+#### Onde o login se vincula ao pedido
+
+`auth/login-session!` aceita `{:bind! f}`, com `f` no formato `(fn [tx digest-da-sessão])`, chamada na transação que cria a sessão, depois do `INSERT` e antes da troca do hash de senha, com a trava do realm; falso desfaz a sessão, dispensa a troca e lança `:login-attempt-superseded`. Ela vale só sem código: com código, a chave `:bind!` é recusada e o vínculo vai em `{:mfa-binding {:intent-id :cookie-hash :attempt}}`, com o digest do cookie devolvido por `reserve-login-attempt!`. Um caminho de login que crie a sessão de outro modo precisa chamar `bind_oauth_login_session` na mesma transação, depois do último fator e do `INSERT`, com o digest da sessão criada; sem isso, o pedido que exige login não se conclui.
+
+#### Segundo fator
+
+Com segundo fator, quem cria a sessão é o verificador, que não executa `bind_oauth_login_session`. Para o pedido com tentativa reservada, ele chama `publish_bound_mfa_session`, restrita a `idp_mfa_verifier`: os sete argumentos de `publish_mfa_session`, na mesma ordem, e depois a intenção, o digest do cookie e a tentativa.
+
+```
+idp_api.publish_bound_mfa_session(p_realm uuid, p_user uuid, p_credential uuid, p_step bigint,
+    p_auth_epoch bigint, p_session_epoch bigint, p_token_hash bytea,
+    p_intent uuid, p_cookie_hash bytea, p_attempt uuid) RETURNS boolean
+```
+
+A sessão publicada e a vinculada são a mesma, pelo mesmo realm e digest; não há segundo token. `false` quer dizer que nada ficou gravado: a publicação recusou, ou o vínculo falhou (tentativa superada, outro cookie, pedido decidido ou vencido, cadastro que não o sustenta) e a sessão e o passo do TOTP foram desfeitos por uma subtransação. O passo continua disponível para a tentativa vigente. A cota gasta por `mfa_challenge`, em transação anterior, continua confirmada. Outros erros sobem sem tratamento. Exige `READ COMMITTED`. Pedido sem tentativa usa `publish_mfa_session`. Na JVM, `auth/login-session!` chama uma das duas depois de conferir a senha e o código, e só quando o handler recebe o verificador já aberto. Ao iniciar `serve`, a CLI abre e confere o pool opcional e entrega o verificador ao handler; sem verificador, a tela não mostra o campo e um código enviado é recusado sem conferir a senha. `ready?` consulta o runtime e não garante disponibilidade contínua dos pools opcionais.
 
 ### Recuperação
 
@@ -128,26 +162,37 @@ Ampliar não substitui nem revoga o token anterior: ele vale, com o escopo que j
 
 ### Privilégio e o que não está provado
 
-As rotas não pedem privilégio novo: das funções de `idp_api`, chamam só as da V016, as da V017 e as `_v2` da V021. O runtime também tem `EXECUTE` em `redeem_oauth_code`, da V018, concedido pela matriz `grants.sql`; nenhuma destas rotas a chama: quem resgata é o [endpoint de token](oauth-token.md). Não há prova em navegador, com TLS real ou por HTTP com banco.
+Das funções de `idp_api`, as rotas do pedido chamam `open_oauth_intent` ou `open_oauth_intent_v2`, `prepare_oauth_intent` ou `prepare_oauth_consent_v2`, `consume_oauth_login_attempt`, `bind_oauth_login_session`, `check_oauth_silent` e `decide_oauth_consent_v2`; o login também pode chamar `rehash_password_for_login` (V027). Nenhuma resgata o código: isso é do [endpoint de token](oauth-token.md), que desde o [corte](oauth-resgate.md#corte-das-entradas-antigas-v030) só usa `redeem_oauth_code_v4`; V1, V2 e V3 ficam só com o dono. Não há prova em navegador, com TLS real ou por HTTP com banco.
 
 ## Privilégios
 
-As tabelas `oauth_intents` e `oauth_consents` são do migrador. Nenhum serviço nem `PUBLIC` as acessa; o dono da API tem só as colunas usadas e o `DELETE` na intenção, que a abertura usa para os vencidos. A V021 dá ao dono `SELECT` e `UPDATE` em `presented_scope_mark` e só `INSERT` em `refresh_authorized`. Pela matriz, o runtime executa `open_oauth_intent`, `prepare_oauth_intent`, `consume_oauth_login_proof`, `decide_oauth_intent`, `prepare_oauth_consent_v2` e `decide_oauth_consent_v2`; `oauth_scope_mark`, `prepare_oauth_consent_core` e `decide_oauth_consent_core` são internas, sem `EXECUTE` para serviço. No PostgreSQL 17 ou superior, `MAINTAIN` nessas tabelas também é recusado, ao serviço e ao dono da API. A fronteira da V006 (repetida no `api-bootstrap.sql`), a matriz `grants.sql` e a conferência de ACL da própria V017 recusam alcance indevido.
+As tabelas `oauth_intents` e `oauth_consents` são do migrador. Nenhum serviço nem `PUBLIC` as acessa; o dono da API tem só as colunas usadas e o `DELETE` na intenção, que a abertura usa para os vencidos. A V021 dá ao dono `SELECT` e `UPDATE` em `presented_scope_mark` e só `INSERT` em `refresh_authorized`. Pela matriz, o runtime executa `open_oauth_intent`, `prepare_oauth_intent`, `consume_oauth_login_proof`, `decide_oauth_intent`, `prepare_oauth_consent_v2` e `decide_oauth_consent_v2` e, da V030, `open_oauth_intent_v2`, `consume_oauth_login_attempt`, `bind_oauth_login_session` e `check_oauth_silent`, e o verificador do segundo fator executa só `publish_bound_mfa_session`, sem alcançar o vínculo avulso nem o hash da senha; `oauth_scope_mark`, `prepare_oauth_consent_core`, `decide_oauth_consent_core` e `oauth_authentication_current` são internas, sem `EXECUTE` para serviço. No PostgreSQL 17 ou superior, `MAINTAIN` nessas tabelas também é recusado, ao serviço e ao dono da API. A fronteira da V006 (repetida no `api-bootstrap.sql`), a matriz `grants.sql` e a conferência de ACL da própria V017 recusam alcance indevido. A V030 acrescenta `oauth_intent_controls`, com a mesma regra.
 
 ## Implantação e reversão
 
-A revisão atual vai até a V025. Para prepará-la, aplicar o bootstrap, o `migrate` e reaplicar a matriz, nessa ordem e os três da mesma revisão ([detalhes](oauth-userinfo.md#instalação-e-reaplicação)). Reaplicar é seguro e preserva os dados. Faça isso antes de subir: a subida não confere o esquema, e a falta do que uma rota usa só aparece na chamada dela. Quem vem da V021 segue também o [corte da V021 para a V022](oauth-renovacao.md#corte-da-v021-para-a-v022), escrito antes das migrações seguintes. O giro do refresh token entrou com a V022: o consentimento chama as funções `_v2`, e o endpoint de token, o resgate `_v3` e o giro.
+A V030 entra antes do binário, com o bootstrap, o `migrate` e a matriz da mesma revisão: o login das telas do pedido chama `consume_oauth_login_attempt`. Com ela aplicada, o recuo é só de binário, para uma versão que também resgate pela V4 e, com o [mandato de instalação](mandato-instalacao.md) inicializado, aplique o predicado de titularidade; não rodar o `migrate` nem a matriz anteriores, que não conhecem essas funções. Um pedido aberto com login exigido não se conclui num binário que não vincula a sessão: vence em 5 minutos.
+
+A revisão atual vai até a V032. Para prepará-la, aplicar o bootstrap, o `migrate` com o login configurado e a matriz, nessa ordem e os três da mesma revisão, seguindo a [ordem do corte da V030](oauth-resgate.md#corte-das-entradas-antigas-v030) ([detalhes de instalação](oauth-userinfo.md#instalação-e-reaplicação)). Reaplicar é seguro e preserva os dados. Faça isso antes de subir: a subida não confere o esquema, e a falta do que uma rota usa só aparece na chamada dela. Quem vem da V021 segue também o [corte da V021 para a V022](oauth-renovacao.md#corte-da-v021-para-a-v022), escrito antes das migrações seguintes. O giro do refresh token entrou com a V022: o consentimento chama as funções `_v2`, e o endpoint de token, o resgate V4, que compõe a V2 ou a V3, e o giro.
 
 As rotas não têm migração. Para tirá-las, remover só o que é delas, sem voltar arquivos compartilhados inteiros: em `server.clj`, o `require` de `poc-idp.server.authorization-endpoint`, os dois ramos do despacho e, no log da recusa por tamanho, a consulta a `oversize-csrf-match-omitted?`; em `server/routes.clj`, `authorization-route`, `authorization-start-realm`, `authorization-uri?`, com `start-realm` e `authorization-start-path`, que só elas usam, os usos nas políticas e `oversize-csrf-match-omitted?`; e o arquivo `server/authorization_endpoint.clj`. Ficam `server/pages.clj`, inclusive `authorization-html`, `server/cookies.clj` e `server/input.clj`, que as concessões e o logout usam, e portanto `read-form` e a regra de aptidão dele. A correção do charset desconhecido nas rotas comuns permanece (`wrap-form-params` e o teste `unknown-form-charset-is-a-client-error-only-while-reading-parameters`). Saem também `oauth_routes_test.clj` e suas entradas no runner, e o teste `authorization-presentation-pages-are-contained-and-escaped`: pedidos abertos vencem em 5 minutos e as sessões emitidas continuam válidas. O roteiro não foi ensaiado numa árvore com troca, introspecção, UserInfo e logout: os testes de fluxo deles passam por essas telas, e `oauth_emission_test` e `oauth_rotation_route_test` tomam vars privadas de `oauth_routes_test`. Ajuste-os na mesma revisão, ou o `test_runner` não carrega. O que segue reverte a persistência.
 
-**Com a V021, V022, V023, V024 ou V025 aplicada, não execute a reversão abaixo nem a da V018**, e não rode o `migrate` anterior: o recuo é só de binário, pelo [roteiro do guia de recursos](recursos-e-escopos.md#recuo-de-binário-com-o-banco-na-v021), ou, com a V022 aplicada, pelo [guia da renovação](oauth-renovacao.md#recuo-do-binário-para-a-v021). Com a V025, vale o [recuo do guia UserInfo](oauth-userinfo.md#recuo-na-v025), que mantém o esquema, o bootstrap, o migrador e a matriz. O que segue vale para banco sem a V021.
+**Com a V021 ou qualquer migração posterior aplicada, inclusive as desta revisão (até a V032), não execute a reversão abaixo nem a da V018**, e não rode `migrate`, bootstrap ou matriz anteriores. Com a V030, o recuo é só de binário, para uma versão que também resgate pela V4, preservando esquema, matriz e migrador ([corte](oauth-resgate.md#corte-das-entradas-antigas-v030)); com o [mandato de instalação](mandato-instalacao.md) inicializado, essa versão também precisa aplicar o predicado de titularidade. Com [política de login](politica-login-forte.md) ativa ou contas com fator confirmado, ela precisa ainda exigir o segundo fator: mantenha o verificador configurado e a mesma [chave de cifra dos fatores](segundo-fator.md#pool-do-verificador-implantação-e-recuo). Os recuos descritos para a V021 a V025 nos guias de recursos, renovação e UserInfo voltam a binários anteriores à V4 e não servem para este banco.
 
-O SQL abaixo é histórico para o esquema V017, após retirar a V018 e antes da V019. Não o execute no esquema V024 nem no V025: na V025, siga o [guia UserInfo](oauth-userinfo.md#recuo-na-v025). Na V024, preserve dados, ACLs, guardas e migrador. O recuo é só da aplicação, conforme o [guia de introspecção](oauth-introspeccao.md#recuo-só-da-aplicação), sem downgrade do banco.
+### Roteiro histórico: esquema V017
+
+**Não é um recuo válido para esta revisão.** O SQL abaixo é histórico para o esquema V017, após retirar a V018 e antes da V019. Não o execute em banco com a V021 ou posterior. O bloco também remove funções de migrações posteriores porque o teste o aplica a um banco descartável que tem todas elas.
 
 Para reverter, com a V018 aplicada, [reverta-a antes](oauth-resgate.md#implantação-e-reversão). Depois, parar o uso pelo runtime e, como `idp_migrator`, numa transação (o teste `reapplies-keeping-data-refuses-undue-reach-and-reverts` a executa):
 
 ```sql
 SET LOCAL ROLE idp_api_owner;
+-- Só com a V030 aplicada:
+DROP FUNCTION idp_api.publish_bound_mfa_session(uuid, uuid, uuid, bigint, bigint, bigint, bytea, uuid, bytea, uuid);
+DROP FUNCTION idp_api.check_oauth_silent(uuid, uuid, uuid, uuid, text, text[], bytea, integer);
+DROP FUNCTION idp_api.bind_oauth_login_session(uuid, uuid, bytea, uuid, bytea);
+DROP FUNCTION idp_api.consume_oauth_login_attempt(uuid, uuid, bytea, bytea);
+DROP FUNCTION idp_api.open_oauth_intent_v2(uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea, text[], integer, text[]);
+DROP FUNCTION idp_api.oauth_authentication_current(uuid, uuid, bytea, bytea);
 DROP FUNCTION idp_api.decide_oauth_intent(uuid, uuid, bytea, bytea, bytea, boolean, bytea);
 DROP FUNCTION idp_api.consume_oauth_login_proof(uuid, uuid, bytea, bytea);
 DROP FUNCTION idp_api.prepare_oauth_intent(uuid, uuid, bytea, bytea, bytea);
@@ -155,6 +200,7 @@ DROP FUNCTION idp_api.open_oauth_intent(uuid, uuid, uuid, uuid, text, text, bool
 DROP FUNCTION idp_api.oauth_scope_mark(uuid, uuid, uuid, uuid, text, text[]);
 RESET ROLE;
 DROP TABLE public.oauth_consents;
+DROP TABLE public.oauth_intent_controls; -- só com a V030
 DROP TABLE public.oauth_intents;
 ```
 

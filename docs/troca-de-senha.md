@@ -81,7 +81,8 @@ A restrição ampliada e os eventos `change_password` ficam: o código anterior 
 
 ## Limites
 
-- O banco não consegue provar que a senha atual foi conferida. O runtime é o papel confiável dessa verificação e já pode inserir sessões: um runtime comprometido poderia trocar a senha de qualquer conta.
-- Não há formulário na página de sessão, confirmação da senha nova nem política além de não vazia, como no provisionamento.
+- O banco não consegue provar que a senha foi conferida. O runtime é o papel confiável da verificação e da comparação do PHC lido antes do rehash; um runtime comprometido poderia trocar a senha de qualquer conta.
+- Rehash só ocorre depois de senha válida, antes de limpar o `char[]` e antes de adquirir a trava do realm. Sob a trava, mudança de geração recusa a sessão; PHC alterado na mesma geração descarta o candidato e mantém o login. A função V027 exige a sessão recém-inserida, não altera `auth_epoch` nem sessões anteriores e audita `rehash_password` sem armazenar PHC.
+- A política nova vale ao provisionar, trocar ou recuperar senha. Login legado não exige 15 pontos de código nem aplica a lista comum; senhas legadas válidas continuam aceitas. Durante convivência de versões, réplicas antigas podem aceitar senhas que a versão nova recusaria em uma definição, e parâmetros Argon2id inferiores nunca devem ser implantados para reduzir hashes novos.
 - Não há aviso ao titular (não há SMTP). Encerrar sessões sem trocar a senha (SES-03) não faz parte deste caso.
-- A troca usa duas computações Argon2id e disputa as mesmas duas vagas do login.
+- Troca e rehash usam o mesmo provedor Argon2id e as mesmas duas vagas globais do processo; falta de vaga para o rehash opcional não invalida o login já verificado.

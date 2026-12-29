@@ -81,6 +81,22 @@
     (is (= (announced issuer) (discovery/metadata issuer false)))
     (is (= (announced-with-logout issuer) (discovery/metadata issuer true)))))
 
+(deftest key-authentication-adds-only-the-token-route-method
+  (let [issuer (str origin "/realms/" realm-a)
+        with-key #(assoc % "token_endpoint_auth_methods_supported" ["none" "client_secret_basic" "private_key_jwt"]
+                         "token_endpoint_auth_signing_alg_values_supported" ["RS256"])]
+    (is (= (with-key (announced issuer)) (discovery/metadata issuer false true)))
+    (is (= (with-key (announced-with-logout issuer)) (discovery/metadata issuer true true)))
+    (is (= (announced issuer) (discovery/metadata issuer false false)))
+    (is (= ["client_secret_basic"]
+           (get (discovery/metadata issuer false true) "introspection_endpoint_auth_methods_supported")))
+    (let [[signing-keys _] (loaded-keys realm-a)]
+      (with-redefs [realms/find-by-id active-realm]
+        (holds (= (with-key (announced issuer))
+                  (json/read-str (:body (discovery/response :ds signing-keys origin realm-a :discovery false true)))))
+        (holds (= (discovery/response :ds signing-keys origin realm-a :jwks)
+                  (discovery/response :ds signing-keys origin realm-a :jwks false true)))))))
+
 (deftest only-the-logout-endpoint-varies-with-the-key
   (let [[signing-keys _] (loaded-keys realm-a)
         issuer (str origin "/realms/" realm-a)

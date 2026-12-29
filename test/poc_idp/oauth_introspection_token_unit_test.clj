@@ -53,7 +53,9 @@
    :openid? true
    :nonce "n-0"
    :jti issuance-id
-   :issued-at issued-at})
+   :issued-at issued-at
+   :auth-time (.minusSeconds ^Instant issued-at 3600)
+   :second-factor? false})
 
 ;; --- chaves e tokens sintéticos ---------------------------------------------
 
@@ -438,7 +440,8 @@
 (deftest logout-hints-accept-local-id-profile-and-compatible-extra-claims
   (let [token (id-token-for @current grant)
         old-issued-at (Instant/parse "2001-02-03T04:05:06Z")
-        old-token (id-token-for @previous (assoc grant :issued-at old-issued-at))
+        old-token (id-token-for @previous (assoc grant :issued-at old-issued-at
+                                                 :auth-time (.minusSeconds old-issued-at 3600)))
         extended (with-id-claims (assoc (id-claims) "auth_time" 981173106))
         padded-nonce (with-id-claims (assoc (id-claims) "nonce" " n-0 "))]
     (holds (= :verified (verify-hint @current nil token)))
@@ -446,6 +449,11 @@
     (holds (= :verified (verify-hint @current nil old-token)))
     (holds (= :verified (verify-hint @current nil extended)))
     (holds (= :verified (verify-hint @current nil padded-nonce)))
+    (testing "os dois perfis de amr que a emissão escreve"
+      (holds (= :verified (verify-hint @current nil (id-token-for @current (assoc grant :second-factor? true))))))
+    (testing "sem amr é o token anterior à claim; null explícito não é o mesmo que ausente"
+      (holds (= :verified (verify-hint @current nil (with-id-claims (id-claims)))))
+      (holds (= :invalid (verify-hint @current nil (with-id-claims (assoc (id-claims) "amr" nil))))))
     (holds (= #{:verified :invalid :unavailable}
               #{(verify-hint @current nil token)
                 (verify-hint @current nil "malformed")
@@ -469,6 +477,12 @@
                      (assoc claims "extra" [])
                      (assoc claims "extra" {})
                      (assoc claims "extra" ["scalar"])
+                     (assoc claims "amr" [])
+                     (assoc claims "amr" ["otp"])
+                     (assoc claims "amr" ["otp" "pwd"])
+                     (assoc claims "amr" ["pwd" "otp" "hwk"])
+                     (assoc claims "amr" [["pwd"]])
+                     (assoc claims "amr" "pwd")
                      (assoc claims "extra" {"nested" "scalar"})
                      (assoc claims "iat" (double (get claims "iat")))
                      (assoc claims "iat" -1)

@@ -7,7 +7,23 @@ DECLARE
     v_runtime text := COALESCE(NULLIF(current_setting('idp.runtime_login', true), ''), 'idp_runtime');
     -- MAINTAIN existe desde o PostgreSQL 17. No 16 fica nulo, has_table_privilege devolve nulo e o nome não é enviado.
     v_maintain text := CASE WHEN current_setting('server_version_num')::int >= 170000 THEN 'MAINTAIN' END;
+    -- V030: a V4 e a leitura do fator que ela dá ao dono. Uma das duas já é o corte do resgate legado.
+    v_v4 boolean := to_regprocedure('idp_api.redeem_oauth_code_v4(uuid, uuid, bytea, text, bytea, text, text, bytea)')
+        IS NOT NULL;
+    v_evidence boolean := EXISTS (
+        SELECT 1 FROM pg_attribute a
+         WHERE a.attrelid = to_regclass('public.realm_sessions') AND a.attname = 'mfa_credential_id'
+           AND NOT a.attisdropped
+           AND has_column_privilege(to_regrole('idp_api_owner'), a.attrelid, a.attnum, 'SELECT'));
+    v_cut boolean;
 BEGIN
+    -- Instalação pela metade não é origem histórica: nada é concedido até o migrate completar a V030.
+    v_cut := v_v4 OR v_evidence OR EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = to_regnamespace('idp_api')
+                                                   AND proname = 'redeem_oauth_code_v4');
+    IF v_cut AND NOT (v_v4 AND v_evidence) THEN
+        RAISE EXCEPTION 'grants: resgate: instalação parcial da V030' USING ERRCODE = '55000';
+    END IF;
+
     GRANT CONNECT ON DATABASE poc_idp_local_test TO idp_admin, idp_runtime;
     ALTER SCHEMA public OWNER TO idp_migrator;
     REVOKE CREATE ON SCHEMA public FROM PUBLIC;
@@ -23,7 +39,12 @@ BEGIN
     GRANT INSERT (id, realm_id, email, password_hash) ON realm_users TO idp_admin;
     GRANT SELECT, DELETE ON realm_sessions TO idp_admin;
     GRANT SELECT ON realms, realm_users TO idp_runtime;
-    GRANT SELECT, INSERT, UPDATE, DELETE ON realm_sessions TO idp_runtime;
+    -- V029: o login insere só as colunas do próprio INSERT e o toque renova só a atividade. O REVOKE de tabela retira
+    -- o grant amplo anterior, inclusive o de coluna.
+    REVOKE INSERT, UPDATE ON realm_sessions FROM idp_runtime;
+    GRANT SELECT, DELETE ON realm_sessions TO idp_runtime;
+    GRANT INSERT (token_hash, realm_id, user_id, idle_expires_at, absolute_expires_at),
+          UPDATE (last_seen_at, idle_expires_at) ON realm_sessions TO idp_runtime;
     GRANT SELECT, INSERT, UPDATE ON login_attempts TO idp_runtime;
     -- V006: a web lê mandatos e escreve contas somente pela função (bootstrap da API: test/fixtures/api-bootstrap.sql).
     -- Condicional para a matriz continuar aplicável a um schema anterior; reaplique depois de migrar para a V006.
@@ -39,6 +60,14 @@ BEGIN
     -- V011: a web troca a senha só pela função; não recebe UPDATE de conta nem acesso ao evento.
     IF to_regprocedure('idp_api.change_password(uuid, text, uuid, bigint, text, uuid)') IS NOT NULL THEN
         GRANT EXECUTE ON FUNCTION idp_api.change_password(uuid, text, uuid, bigint, text, uuid) TO idp_runtime;
+    END IF;
+
+    -- V027: rehash só pela função auditada, com a mesma fronteira de execução do runtime.
+    IF to_regprocedure('idp_api.rehash_password_for_login(uuid, text, uuid, bigint, text, uuid)') IS NOT NULL THEN
+        IF v_runtime <> 'idp_runtime' THEN
+            EXECUTE 'REVOKE EXECUTE ON FUNCTION idp_api.rehash_password_for_login(uuid, text, uuid, bigint, text, uuid) FROM idp_runtime';
+        END IF;
+        EXECUTE format('GRANT EXECUTE ON FUNCTION idp_api.rehash_password_for_login(uuid, text, uuid, bigint, text, uuid) TO %I', v_runtime);
     END IF;
 
     -- V012: a web encerra as sessões do titular somente pela função.
@@ -88,8 +117,9 @@ BEGIN
             idp_api.decide_oauth_intent(uuid, uuid, bytea, bytea, bytea, boolean, bytea) TO idp_runtime;
     END IF;
 
-    -- V018: a web troca o código somente pela função.
-    IF to_regprocedure('idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text)') IS NOT NULL THEN
+    -- V018: a web troca o código somente pela função, até a V030: depois do corte, V1, V2 e V3 são só do dono e a
+    -- matriz não as reabre.
+    IF NOT v_cut AND to_regprocedure('idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text)') IS NOT NULL THEN
         GRANT EXECUTE ON FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text) TO idp_runtime;
     END IF;
 
@@ -101,7 +131,8 @@ BEGIN
 
     -- V020: a web resgata também pela entrada que autentica o cliente; o núcleo fica com o dono. A gestão de
     -- credencial é do operador e a concessão dela vem da migração.
-    IF to_regprocedure('idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)') IS NOT NULL THEN
+    IF NOT v_cut
+       AND to_regprocedure('idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)') IS NOT NULL THEN
         GRANT EXECUTE ON FUNCTION idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)
             TO idp_runtime;
     END IF;
@@ -115,11 +146,25 @@ BEGIN
             idp_api.decide_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea, boolean, bytea) TO idp_runtime;
     END IF;
 
+    -- V030: os controles do pedido, a tentativa de login e prompt=none, somente pelas funções; a conferência interna
+    -- fica com o dono.
+    IF to_regprocedure('idp_api.bind_oauth_login_session(uuid, uuid, bytea, uuid, bytea)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION
+            idp_api.open_oauth_intent_v2(uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea,
+                                         text[], integer, text[]) TO idp_runtime;
+        GRANT EXECUTE ON FUNCTION idp_api.consume_oauth_login_attempt(uuid, uuid, bytea, bytea) TO idp_runtime;
+        GRANT EXECUTE ON FUNCTION idp_api.bind_oauth_login_session(uuid, uuid, bytea, uuid, bytea) TO idp_runtime;
+        GRANT EXECUTE ON FUNCTION
+            idp_api.check_oauth_silent(uuid, uuid, uuid, uuid, text, text[], bytea, integer) TO idp_runtime;
+    END IF;
+
     -- V022: a web resgata com refresh e rotaciona somente pelas funções; a política fica com o dono.
     IF to_regprocedure('idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)')
        IS NOT NULL THEN
-        GRANT EXECUTE ON FUNCTION
-            idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea) TO idp_runtime;
+        IF NOT v_cut THEN
+            GRANT EXECUTE ON FUNCTION
+                idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea) TO idp_runtime;
+        END IF;
         GRANT EXECUTE ON FUNCTION
             idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid) TO idp_runtime;
     END IF;
@@ -135,10 +180,69 @@ BEGIN
         GRANT EXECUTE ON FUNCTION idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid) TO idp_runtime;
     END IF;
 
+    -- V030: a web resgata o código pela V4, que compõe a V2 ou a V3 e devolve a evidência de autenticação.
+    IF to_regprocedure('idp_api.redeem_oauth_code_v4(uuid, uuid, bytea, text, bytea, text, text, bytea)')
+       IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION
+            idp_api.redeem_oauth_code_v4(uuid, uuid, bytea, text, bytea, text, text, bytea) TO idp_runtime;
+    END IF;
+
     -- V026: token de serviço e gestão delegada.
     IF to_regprocedure('idp_api.issue_service_access(uuid,uuid,bytea,text,text,bytea,uuid)') IS NOT NULL THEN
         GRANT EXECUTE ON FUNCTION idp_api.issue_service_access(uuid,uuid,bytea,text,text,bytea,uuid) TO idp_runtime;
         GRANT EXECUTE ON FUNCTION idp_api.manage_application(uuid,uuid,bytea,text,text,uuid,text,uuid,integer,integer,uuid) TO idp_runtime;
+    END IF;
+
+    -- V028: use somente o runtime configurado, com identificador citado pelo servidor.
+    IF to_regprocedure('idp_installation.is_installation_admin(uuid,uuid)') IS NOT NULL THEN
+        EXECUTE format('GRANT USAGE ON SCHEMA idp_installation TO %I', v_runtime);
+        EXECUTE format('GRANT EXECUTE ON FUNCTION idp_installation.is_installation_admin(uuid,uuid) TO %I', v_runtime);
+    END IF;
+
+    -- V029: o verificador humano só pede o desafio e publica a sessão forte. Login, limites de log e vínculo ao papel
+    -- são do DBA; a web não recebe nada daqui.
+    IF to_regrole('idp_mfa_verifier') IS NOT NULL
+       AND to_regprocedure('idp_api.publish_mfa_session(uuid, uuid, uuid, bigint, bigint, bigint, bytea)')
+           IS NOT NULL THEN
+        GRANT CONNECT ON DATABASE poc_idp_local_test TO idp_mfa_verifier;
+        GRANT USAGE ON SCHEMA idp_api TO idp_mfa_verifier;
+        GRANT EXECUTE ON FUNCTION idp_api.mfa_challenge(uuid, uuid, bigint, bigint) TO idp_mfa_verifier;
+        GRANT EXECUTE ON FUNCTION
+            idp_api.publish_mfa_session(uuid, uuid, uuid, bigint, bigint, bigint, bytea) TO idp_mfa_verifier;
+        GRANT EXECUTE ON FUNCTION idp_api.begin_mfa_enrollment(
+            uuid, uuid, bigint, bigint, uuid, smallint, bytea, bytea, bytea, bytea) TO idp_mfa_verifier;
+        GRANT EXECUTE ON FUNCTION idp_api.mfa_enrollment_challenge(uuid, uuid, uuid, bytea) TO idp_mfa_verifier;
+        GRANT EXECUTE ON FUNCTION
+            idp_api.confirm_mfa_enrollment(uuid, uuid, uuid, bytea, bigint, bytea[], uuid) TO idp_mfa_verifier;
+        GRANT EXECUTE ON FUNCTION
+            idp_api.redeem_mfa_recovery_code(uuid, uuid, bigint, bigint, bytea, bytea, uuid) TO idp_mfa_verifier;
+    END IF;
+
+    -- V030: o verificador publica a sessão forte já vinculada ao pedido; o vínculo avulso continua só da web.
+    IF to_regrole('idp_mfa_verifier') IS NOT NULL
+       AND to_regprocedure('idp_api.publish_bound_mfa_session('
+                           'uuid, uuid, uuid, bigint, bigint, bigint, bytea, uuid, bytea, uuid)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.publish_bound_mfa_session(
+            uuid, uuid, uuid, bigint, bigint, bigint, bytea, uuid, bytea, uuid) TO idp_mfa_verifier;
+    END IF;
+
+    -- V029: a autorização de inscrição ou substituição do fator é do operador.
+    IF to_regprocedure('idp_api.authorize_mfa_enrollment(uuid, uuid, text, bytea, uuid)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.authorize_mfa_enrollment(uuid, uuid, text, bytea, uuid) TO idp_operator;
+    END IF;
+
+    -- V031: a web lê só a chave pública ativa. A emissão por asserção é do papel emissor, em login próprio.
+    IF to_regprocedure('idp_api.read_active_assertion_key(uuid,uuid,text)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.read_active_assertion_key(uuid,uuid,text) TO idp_runtime;
+    END IF;
+    IF to_regrole('idp_assertion_issuer') IS NOT NULL
+       AND to_regprocedure('idp_api.issue_assertion_service_access(uuid,uuid,uuid,bytea,text,text,timestamptz,timestamptz,timestamptz,bytea,uuid)')
+           IS NOT NULL THEN
+        GRANT CONNECT ON DATABASE poc_idp_local_test TO idp_assertion_issuer;
+        GRANT USAGE ON SCHEMA idp_api TO idp_assertion_issuer;
+        GRANT EXECUTE ON FUNCTION
+            idp_api.issue_assertion_service_access(uuid,uuid,uuid,bytea,text,text,timestamptz,timestamptz,timestamptz,bytea,uuid)
+            TO idp_assertion_issuer;
     END IF;
 
     -- O provisionador insere exatamente nas quatro colunas. Excesso conta o que herda, o que vem de PUBLIC e o
@@ -209,7 +313,9 @@ BEGIN
                                               WHEN 'introspect_oauth_access' THEN 'introspecção OAuth'
                                               WHEN 'issue_service_access' THEN 'emissão M2M'
                                                  WHEN 'manage_application' THEN 'gestão M2M'
+                                                 WHEN 'read_active_assertion_key' THEN 'chave de asserção'
                                                  WHEN 'read_oauth_userinfo' THEN 'UserInfo OAuth'
+                                                 WHEN 'redeem_oauth_code_v4' THEN 'resgate OAuth'
                                               ELSE 'intenção OAuth' END
                                || ' ao alcance de ' || r.rolname, '; ') INTO v_wrong
       FROM pg_proc p
@@ -220,7 +326,10 @@ BEGIN
                          'decide_oauth_intent', 'redeem_oauth_code', 'redeem_oauth_code_v2', 'list_oauth_grants',
                          'revoke_oauth_grant', 'prepare_oauth_consent_v2', 'decide_oauth_consent_v2',
                          'redeem_oauth_code_v3', 'rotate_oauth_refresh', 'authenticate_oauth_resource',
-                         'introspect_oauth_access', 'read_oauth_userinfo', 'issue_service_access', 'manage_application')
+                         'introspect_oauth_access', 'read_oauth_userinfo', 'redeem_oauth_code_v4',
+                         'issue_service_access', 'manage_application', 'read_active_assertion_key',
+                         'open_oauth_intent_v2', 'consume_oauth_login_attempt', 'bind_oauth_login_session',
+                         'check_oauth_silent')
        AND NOT r.rolsuper AND r.rolname <> 'idp_migrator'
        AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
             OR EXISTS (SELECT 1 FROM pg_roles g
@@ -256,14 +365,16 @@ BEGIN
              CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
               LEFT JOIN pg_roles r ON r.oid = a.grantee
              WHERE p.pronamespace = to_regnamespace('idp_api')
-               AND p.proname IN ('prepare_oauth_consent_core', 'decide_oauth_consent_core')
+               AND p.proname IN ('prepare_oauth_consent_core', 'decide_oauth_consent_core',
+                                 'oauth_authentication_current')
                AND a.grantee <> p.proowner
              UNION ALL
             SELECT p.proname || ' para ' || r.rolname::text
               FROM pg_proc p
               JOIN pg_roles r ON pg_has_role(r.oid, p.proowner, 'MEMBER')
              WHERE p.pronamespace = to_regnamespace('idp_api')
-               AND p.proname IN ('prepare_oauth_consent_core', 'decide_oauth_consent_core')
+               AND p.proname IN ('prepare_oauth_consent_core', 'decide_oauth_consent_core',
+                                 'oauth_authentication_current')
                AND r.oid <> p.proowner AND NOT r.rolsuper AND r.rolname <> 'idp_migrator') AS s;
     IF v_wrong IS NOT NULL THEN
         RAISE EXCEPTION 'grants: núcleo do consentimento: EXECUTE além do dono: %', v_wrong USING ERRCODE = '42501';
@@ -286,6 +397,18 @@ BEGIN
         RAISE EXCEPTION 'grants: política do refresh: EXECUTE além do dono: %', v_wrong USING ERRCODE = '42501';
     END IF;
 
+    -- V030: depois do corte, V1, V2 e V3 só têm o dono. A matriz não revoga o que sobrou: recusa.
+    SELECT string_agg(DISTINCT p.proname || ' para ' || COALESCE(r.rolname::text, 'PUBLIC'), ', ') INTO v_wrong
+      FROM pg_proc p
+     CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+      LEFT JOIN pg_roles r ON r.oid = a.grantee
+     WHERE v_cut AND p.pronamespace = to_regnamespace('idp_api')
+       AND p.proname IN ('redeem_oauth_code', 'redeem_oauth_code_v2', 'redeem_oauth_code_v3')
+       AND a.grantee <> p.proowner;
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: resgate legado: EXECUTE além do dono: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
     -- V017 a V019 e V022: nenhum serviço nem PUBLIC acessa a intenção, o consentimento, o resgate, as gerações do
     -- refresh ou a auditoria da concessão, por coluna, tabela, herança ou SET ROLE.
     SELECT string_agg(DISTINCT t.label || ': acesso direto de ' || s.label, '; ') INTO v_wrong
@@ -300,6 +423,7 @@ BEGIN
                               AND pg_has_role(r.oid, g.oid, 'MEMBER'))) s
      CROSS JOIN (VALUES ('intenção OAuth', to_regclass('public.oauth_intents')),
                         ('intenção OAuth', to_regclass('public.oauth_consents')),
+                        ('intenção OAuth', to_regclass('public.oauth_intent_controls')),
                         ('resgate OAuth', to_regclass('public.oauth_redemptions')),
                         ('concessão OAuth', to_regclass('public.oauth_grant_revocations')),
                         ('refresh OAuth', to_regclass('public.oauth_refresh_generations'))) AS t(label, relation)
@@ -316,11 +440,16 @@ BEGIN
       FROM pg_roles r JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
      CROSS JOIN (VALUES ('oauth_intents', to_regclass('public.oauth_intents')),
                         ('oauth_consents', to_regclass('public.oauth_consents')),
+                       ('oauth_intent_controls', to_regclass('public.oauth_intent_controls')),
                         ('oauth_redemptions', to_regclass('public.oauth_redemptions')),
                         ('oauth_grant_revocations', to_regclass('public.oauth_grant_revocations')),
                         ('oauth_client_credentials', to_regclass('public.oauth_client_credentials')),
                         ('oauth_refresh_generations', to_regclass('public.oauth_refresh_generations')),
-                        ('oauth_introspection_credentials', to_regclass('public.oauth_introspection_credentials')))
+                        ('oauth_introspection_credentials', to_regclass('public.oauth_introspection_credentials')),
+                        ('mfa_factors', to_regclass('public.mfa_factors')),
+                        ('mfa_enrollments', to_regclass('public.mfa_enrollments')),
+                        ('mfa_enrollment_authorizations', to_regclass('public.mfa_enrollment_authorizations')),
+                        ('mfa_recovery_codes', to_regclass('public.mfa_recovery_codes')))
                    AS t(name, relation)
      WHERE r.rolname = 'idp_api_owner' AND has_table_privilege(held.oid, t.relation, v_maintain);
     IF v_wrong IS NOT NULL THEN
@@ -401,12 +530,52 @@ BEGIN
       CROSS JOIN pg_class t
      WHERE r.rolname::text IN (v_runtime, 'idp_mailer', 'idp_recovery_issuer')
        AND t.relnamespace='public'::regnamespace
-       AND t.relname IN ('service_identities','service_credentials','service_tokens','service_events')
+       AND t.relname IN ('service_identities','service_credentials','service_tokens','service_events',
+                         'service_assertion_uses')
        AND (has_any_column_privilege(held.oid,t.oid,'SELECT, INSERT, UPDATE, REFERENCES')
             OR has_table_privilege(held.oid,t.oid,'DELETE, TRUNCATE, TRIGGER')
             OR has_table_privilege(held.oid,t.oid,v_maintain));
     IF v_wrong IS NOT NULL THEN
         RAISE EXCEPTION 'grants: tabela de serviço exposta: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V031: o emissor por asserção não tem login, atributo nem ADMIN, não se liga a outro papel, não executa outra
+    -- função e não alcança tabela. Assim web e demais serviços não chegam à emissão, por herança ou SET ROLE.
+    SELECT string_agg(DISTINCT x.problem, '; ') INTO v_wrong
+      FROM (SELECT 'atributo administrativo ou login' AS problem FROM pg_roles
+             WHERE rolname = 'idp_assertion_issuer'
+               AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolcanlogin OR rolreplication OR rolbypassrls)
+            UNION ALL
+            SELECT 'ADMIN em ' || r.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member
+             WHERE m.roleid = to_regrole('idp_assertion_issuer') AND m.admin_option AND NOT r.rolsuper
+            UNION ALL
+            SELECT format('%s acumula o papel %s', r.rolname, g.rolname)
+              FROM pg_roles r JOIN pg_roles g ON pg_has_role(r.oid, g.oid, 'MEMBER')
+             WHERE NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_assertion_issuer'), 'MEMBER')
+               AND g.rolname <> 'idp_assertion_issuer'
+               AND (g.oid <> r.oid
+                    OR r.rolname::text IN (v_runtime, 'idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer',
+                                           'idp_mfa_verifier'))
+            UNION ALL
+            SELECT format('%s executa %s', r.rolname, p.proname)
+              FROM pg_roles r
+              JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+              JOIN pg_proc p ON p.pronamespace = to_regnamespace('idp_api')
+                            AND has_function_privilege(held.oid, p.oid, 'EXECUTE')
+             WHERE NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_assertion_issuer'), 'MEMBER')
+               AND p.proname <> 'issue_assertion_service_access'
+            UNION ALL
+            SELECT format('%s alcança a tabela %s', r.rolname, c.relname)
+              FROM pg_roles r
+              JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+             CROSS JOIN pg_class c
+             WHERE NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_assertion_issuer'), 'MEMBER')
+               AND c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+               AND (has_any_column_privilege(held.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+                    OR has_table_privilege(held.oid, c.oid, 'DELETE, TRUNCATE, TRIGGER')
+                    OR has_table_privilege(held.oid, c.oid, v_maintain))) AS x;
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: emissor por asserção: %', v_wrong USING ERRCODE = '42501';
     END IF;
 
     -- V008: o runtime lê o cliente só pela função; nem direto, nem por coluna, PUBLIC, herança ou SET ROLE.
@@ -477,6 +646,110 @@ BEGIN
         OR has_table_privilege(s.held, to_regclass('public.password_recoveries'), 'DELETE, TRUNCATE, TRIGGER');
     IF v_wrong IS NOT NULL THEN
         RAISE EXCEPTION 'grants: recuperação de senha: acesso indevido de %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V029: na sessão, o runtime só insere as colunas do login e só atualiza as de atividade; nenhum outro serviço nem
+    -- PUBLIC insere ou atualiza. Vale por tabela, coluna, herança ou SET ROLE. A matriz não revoga concessão feita a
+    -- terceiros: recusa.
+    SELECT string_agg(DISTINCT s.label, ', ') INTO v_wrong
+      FROM (SELECT 'PUBLIC'::text AS label, 'public'::name AS held, false AS web
+            UNION ALL
+            SELECT r.rolname::text, h.rolname, r.rolname::text IN (v_runtime, 'idp_runtime')
+              FROM pg_roles r JOIN pg_roles h ON pg_has_role(r.oid, h.oid, 'MEMBER')
+             WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+               AND EXISTS (SELECT 1 FROM pg_roles g
+                            WHERE (g.rolname IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
+                                   OR g.rolname::text IN (v_runtime, 'idp_runtime'))
+                              AND pg_has_role(r.oid, g.oid, 'MEMBER'))) s
+     WHERE EXISTS (SELECT 1 FROM pg_attribute a
+                    WHERE a.attrelid = 'public.realm_sessions'::regclass AND a.attnum > 0 AND NOT a.attisdropped
+                      AND ((has_column_privilege(s.held, a.attrelid, a.attnum, 'INSERT')
+                            AND NOT (s.web AND a.attname IN ('token_hash', 'realm_id', 'user_id', 'idle_expires_at',
+                                                             'absolute_expires_at')))
+                           OR (has_column_privilege(s.held, a.attrelid, a.attnum, 'UPDATE')
+                               AND NOT (s.web AND a.attname IN ('last_seen_at', 'idle_expires_at')))))
+        OR has_table_privilege(s.held, 'public.realm_sessions', 'TRUNCATE, TRIGGER');
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: sessão: escrita além do login e do toque: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V029: o verificador não se soma a outro papel, não acessa tabela e não executa outra função da API; fator, pendência,
+    -- autorização e códigos não ficam ao alcance de serviço nem de PUBLIC; as funções do fator só do verificador e a
+    -- autorização só do operador. Vale por herança ou SET ROLE. A matriz não revoga concessão feita a terceiros: recusa.
+    SELECT string_agg(DISTINCT s.item, '; ') INTO v_wrong
+      FROM (SELECT 'com ADMIN: ' || r.rolname::text AS item
+              FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member
+             WHERE m.roleid = to_regrole('idp_mfa_verifier') AND m.admin_option AND NOT r.rolsuper
+             UNION ALL
+            SELECT 'acumula papel: ' || r.rolname::text
+              FROM pg_roles r
+             WHERE NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_mfa_verifier'), 'MEMBER')
+               AND EXISTS (SELECT 1 FROM pg_roles g
+                            WHERE g.rolname::text IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer',
+                                                      'idp_api_owner', 'idp_assertion_issuer',
+                                                      'idp_runtime', v_runtime)
+                              AND pg_has_role(r.oid, g.oid, 'MEMBER'))
+             UNION ALL
+            SELECT r.rolname::text || ' executa ' || p.proname::text
+              FROM pg_roles r
+              JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+              JOIN pg_proc p ON p.pronamespace = to_regnamespace('idp_api')
+                            AND has_function_privilege(held.oid, p.oid, 'EXECUTE')
+             WHERE NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_mfa_verifier'), 'MEMBER')
+               AND p.proname NOT IN ('mfa_challenge', 'publish_mfa_session', 'begin_mfa_enrollment',
+                                     'mfa_enrollment_challenge', 'confirm_mfa_enrollment', 'redeem_mfa_recovery_code',
+                                     'publish_bound_mfa_session')
+             UNION ALL
+            SELECT r.rolname::text || ' acessa ' || c.relname::text
+              FROM pg_roles r
+              JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+              JOIN pg_class c ON c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+             WHERE NOT r.rolsuper AND pg_has_role(r.oid, to_regrole('idp_mfa_verifier'), 'MEMBER')
+               AND (has_any_column_privilege(held.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+                    OR has_table_privilege(held.oid, c.oid, 'DELETE, TRUNCATE, TRIGGER'))
+             UNION ALL
+            SELECT 'fator ao alcance de ' || x.label
+              FROM (SELECT 'PUBLIC'::text AS label, 'public'::name AS held
+                    UNION ALL
+                    SELECT r.rolname::text, h.rolname
+                      FROM pg_roles r JOIN pg_roles h ON pg_has_role(r.oid, h.oid, 'MEMBER')
+                     WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+                       AND EXISTS (SELECT 1 FROM pg_roles g
+                                    WHERE g.rolname::text IN ('idp_operator', 'idp_admin', 'idp_mailer',
+                                                              'idp_recovery_issuer', 'idp_mfa_verifier',
+                                                              'idp_runtime', v_runtime)
+                                      AND pg_has_role(r.oid, g.oid, 'MEMBER'))) x
+             CROSS JOIN (VALUES (to_regclass('public.mfa_factors')), (to_regclass('public.mfa_enrollments')),
+                                (to_regclass('public.mfa_enrollment_authorizations')),
+                                (to_regclass('public.mfa_recovery_codes'))) AS t(relation)
+             WHERE has_any_column_privilege(x.held, t.relation, 'SELECT, INSERT, UPDATE, REFERENCES')
+                OR has_table_privilege(x.held, t.relation, 'DELETE, TRUNCATE, TRIGGER')
+                OR has_table_privilege(x.held, t.relation, v_maintain)
+             UNION ALL
+            SELECT p.proname::text || ' ao alcance de ' || r.rolname::text
+              FROM pg_proc p
+              JOIN pg_roles held ON has_function_privilege(held.oid, p.oid, 'EXECUTE')
+              JOIN pg_roles r ON pg_has_role(r.oid, held.oid, 'MEMBER')
+             WHERE p.pronamespace = to_regnamespace('idp_api')
+               AND p.proname IN ('mfa_challenge', 'publish_mfa_session', 'begin_mfa_enrollment',
+                                 'mfa_enrollment_challenge', 'confirm_mfa_enrollment', 'redeem_mfa_recovery_code',
+                                 'publish_bound_mfa_session')
+               AND NOT r.rolsuper AND r.rolname <> 'idp_migrator' AND r.oid <> p.proowner
+               AND NOT pg_has_role(r.oid, to_regrole('idp_mfa_verifier'), 'MEMBER')
+             UNION ALL
+            SELECT p.proname::text || ' ao alcance de ' || r.rolname::text
+              FROM pg_proc p
+              JOIN pg_roles held ON has_function_privilege(held.oid, p.oid, 'EXECUTE')
+              JOIN pg_roles r ON pg_has_role(r.oid, held.oid, 'MEMBER')
+             WHERE p.pronamespace = to_regnamespace('idp_api')
+               AND p.proname = 'authorize_mfa_enrollment'
+               AND NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+               AND EXISTS (SELECT 1 FROM pg_roles g
+                            WHERE g.rolname::text IN ('idp_mailer', 'idp_recovery_issuer', 'idp_mfa_verifier',
+                                                      'idp_runtime', v_runtime)
+                              AND pg_has_role(r.oid, g.oid, 'MEMBER'))) s;
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: verificador: %', v_wrong USING ERRCODE = '42501';
     END IF;
 END
 $grants$;

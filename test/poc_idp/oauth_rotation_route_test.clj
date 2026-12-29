@@ -415,7 +415,7 @@
               (check "fora do corpo da recusa"
                      (not-any? #(str/includes? (:body (:response (peek results))) %) sensitive))
               ;; Controles: o banco registrou os comandos, um por pedido.
-              (check "troca no log do banco" (str/includes? server-log "redeem_oauth_code_v3"))
+              (check "troca no log do banco" (str/includes? server-log "redeem_oauth_code_v4"))
               (check "um comando de giro por pedido, sem repetição"
                      (= 2 (count (re-seq #"idp_api\.rotate_oauth_refresh\(" server-log))))
               (check "fora do log do banco" (not-any? #(logged? server-log %) sensitive))))

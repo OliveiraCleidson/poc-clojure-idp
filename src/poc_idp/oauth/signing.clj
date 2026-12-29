@@ -63,6 +63,14 @@
      "exp" (+ iat lifetime-seconds)
      "nonce" nonce}))
 
+(defn- authentication-claims
+  "auth_time, acr e amr da sessão aprovada. Os acr são locais desta POC e não anunciam nível externo de garantia. O
+  segundo fator que a sessão registra é TOTP."
+  [{:keys [auth-time second-factor?]}]
+  {"auth_time" (.getEpochSecond ^Instant auth-time)
+   "acr" (if second-factor? "urn:poc-idp:acr:pwd-totp" "urn:poc-idp:acr:pwd")
+   "amr" (if second-factor? ["pwd" "otp"] ["pwd"])})
+
 (defn- issuance-kind
   "Ausência do marcador é emissão por código; quando presente, só o marcador interno :refresh é aceito."
   [grant]
@@ -78,7 +86,7 @@
 (defn- issuable?
   "Resultado interno assinável do realm vinculado. Marcador desconhecido e material do refresh são recusados."
   [realm-id redeemed]
-  (let [{:keys [status sub client-id audience scopes openid? nonce jti issued-at]
+  (let [{:keys [status sub client-id audience scopes openid? nonce jti issued-at auth-time second-factor?]
          redeemed-realm :realm-id} redeemed
         kind (when (map? redeemed) (issuance-kind redeemed))]
     (and (map? redeemed)
@@ -98,7 +106,9 @@
          (not (contains? redeemed :refresh-token))
          (not (contains? redeemed :secret-hash))
          (case kind
-           :code (if openid? (string? nonce) (nil? nonce))
+           :code (if openid?
+                   (and (string? nonce) (instance? Instant auth-time) (boolean? second-factor?))
+                   (nil? nonce))
            :refresh (nil? nonce)
            false))))
 
@@ -209,7 +219,8 @@
 
   Devolve uma função do resultado interno de emissão, que aceita só o :ok com :realm-id igual ao realm-id ligado aqui,
   lança :grant-not-signable no resto, antes de assinar, e devolve access_token, token_type, expires_in e scope. A emissão
-  de código também devolve id_token com openid; o giro nunca devolve id_token."
+  de código também devolve id_token com openid, com auth_time, acr e amr de :auth-time e :second-factor?, sem os quais
+  nada é assinado; o giro nunca devolve id_token."
   [signing-keys public-origin realm-id]
   (let [issuer (request/issuer public-origin realm-id)
         realm-key (get signing-keys realm-id)]
@@ -227,4 +238,5 @@
                  "expires_in" lifetime-seconds
                  "scope" (token-scope scopes openid?)}
           (and (= :code kind) openid?)
-          (assoc "id_token" (sign realm-key JOSEObjectType/JWT (id-claims issuer redeemed))))))))
+          (assoc "id_token" (sign realm-key JOSEObjectType/JWT
+                                  (merge (id-claims issuer redeemed) (authentication-claims redeemed)))))))))

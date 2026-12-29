@@ -67,18 +67,19 @@
   (jdbc/with-transaction [tx datasource {:isolation :read-committed}]
     (apply row! tx sql params)))
 
+;; As duas emissões entram pela V4, a única do runtime: sem digest ela aplica a V2; com ele, a V3.
 (defn- issue-v2! [runtime-ds {:keys [realm-id]} {:keys [grant]} secret-text]
   (let [{:keys [client-id redirect-uri code resource]} grant]
     (tx-row! runtime-ds
-             (str "SELECT * FROM idp_api.redeem_oauth_code_v2(?::uuid, ?::uuid, ?::bytea, ?::text, ?::bytea, "
-                  "?::text, ?::text)")
+             (str "SELECT * FROM idp_api.redeem_oauth_code_v4(?::uuid, ?::uuid, ?::bytea, ?::text, ?::bytea, "
+                  "?::text, ?::text, NULL)")
              realm-id client-id (some-> secret-text it/token-hash) redirect-uri (it/token-hash code)
              challenge resource)))
 
 (defn- issue-v3! [runtime-ds {:keys [realm-id]} {:keys [grant]} secret-text refresh-text]
   (let [{:keys [client-id redirect-uri code resource]} grant]
     (tx-row! runtime-ds
-             (str "SELECT * FROM idp_api.redeem_oauth_code_v3(?::uuid, ?::uuid, ?::bytea, ?::text, ?::bytea, "
+             (str "SELECT * FROM idp_api.redeem_oauth_code_v4(?::uuid, ?::uuid, ?::bytea, ?::text, ?::bytea, "
                   "?::text, ?::text, ?::bytea)")
              realm-id client-id (some-> secret-text it/token-hash) redirect-uri (it/token-hash code)
              challenge resource (it/token-hash refresh-text))))
@@ -153,11 +154,13 @@
           off-token (secret)
           off-v3 (outcome #(issue-v3! runtime-ds confidential-fx off-issued (:secret confidential-fx) off-token))]
       (check "V2 público aprovado" (= "ok" (get-in public-v2 [:value :redemption_status])))
-      (check "V2 mantém o conjunto de OUT da V2"
-             (= #{:redemption_status :redemption_intent :redemption_issuance :redemption_issued_at
-                  :redemption_subject :redemption_client :redemption_audience :redemption_scopes
-                  :redemption_openid :redemption_nonce}
-                (set (keys (:value public-v2)))))
+      (check "sem digest, a V4 devolve o conjunto de OUT dela, sem refresh"
+             (and (= #{:redemption_status :redemption_intent :redemption_issuance :redemption_issued_at
+                       :redemption_subject :redemption_client :redemption_audience :redemption_scopes
+                       :redemption_openid :redemption_nonce :refresh_created :redemption_auth_time
+                       :redemption_second_factor}
+                     (set (keys (:value public-v2))))
+                  (false? (get-in public-v2 [:value :refresh_created]))))
       (check "V2 não cria geração" (zero? (generation-count (:intent-id public-issued))))
       (policy-on! admin-ds confidential-fx)
       (let [on-issued (issue! runtime-ds confidential-fx {:openid? true :nonce "nonce giro"})
@@ -167,14 +170,13 @@
             no-openid-token (secret)
             no-openid-v3 (outcome #(issue-v3! runtime-ds confidential-fx no-openid-issued
                                               (:secret confidential-fx) no-openid-token))]
-        (check "V3 opt-in off mantém OUT acrescido e não cria geração"
+        (check "V3 opt-in off mantém o conjunto de OUT e não cria geração"
                (and (= "ok" (get-in off-v3 [:value :redemption_status]))
                     (false? (get-in off-v3 [:value :refresh_created]))
-                    (= (conj (set (keys (:value public-v2))) :refresh_created)
-                       (set (keys (:value off-v3))))
+                    (= (set (keys (:value public-v2))) (set (keys (:value off-v3))))
                     (empty? (generations (:intent-id off-issued)))))
-        (check "V3 opt-in on inclui OUT novo" (= (conj (set (keys (:value public-v2))) :refresh_created)
-                                                 (set (keys (:value on-v3)))))
+        (check "V3 opt-in on mantém o conjunto de OUT" (= (set (keys (:value public-v2)))
+                                                          (set (keys (:value on-v3)))))
         (check "V3 cria geração zero com openid" (and (= "ok" (get-in on-v3 [:value :redemption_status]))
                                                       (true? (get-in on-v3 [:value :refresh_created]))
                                                       (= [0] (mapv :generation (generations (:intent-id on-issued))))

@@ -126,13 +126,18 @@
              (= {:status :ok :sub user-id :client-id client :audience audience :scopes #{"cursos:ler"} :openid? true
                  :nonce nonce :jti (:issuance_id row) :issued-at (.toInstant ^Timestamp (:redeemed_at row))
                  :intent-id (:intent-id oidc)}
-                result))
+                (dissoc result :auth-time :second-factor?)))
+      (check "autenticação da sessão de senha"
+             (and (instance? java.time.Instant (:auth-time result)) (false? (:second-factor? result))
+                  (not (.isAfter ^java.time.Instant (:auth-time result) ^java.time.Instant (:issued-at result)))))
       (check "identificador aleatório" (uuid? (:jti result)))
       (is (= [(:intent-id oidc)] (mapv :intent_id (redemptions fx))))
       (check "sem revogação" (nil? (:revoked_at row)))
       (let [other (redeem runtime-ds fx (:grant plain))]
+        ;; O adaptador só chama a V4: é a prova do OAuth puro pela entrada única do runtime.
         (check "OAuth sem OIDC"
                (and (= :ok (:status other)) (false? (:openid? other)) (nil? (:nonce other))
+                    (not (contains? other :auth-time)) (not (contains? other :second-factor?))
                     (not= (:jti other) (:jti result)))))
       (testing "nada bruto gravado"
         (let [stored (:row (first (it/independent-query
@@ -399,7 +404,13 @@
         (check "sem revogação" (nil? (revoked-at fx intent-id)))))))
 
 (def ^:private call
-  "SELECT * FROM idp_api.redeem_oauth_code(gen_random_uuid(), gen_random_uuid(), 'https://a.example.test/cb', sha256('a'), 'c', NULL)")
+  "SELECT * FROM idp_api.redeem_oauth_code_v4(gen_random_uuid(), gen_random_uuid(), NULL, 'https://a.example.test/cb', sha256('a'), 'c', NULL, NULL)")
+
+;; Entradas anteriores ao corte da V030: só o dono as executa.
+(def ^:private legacy-calls
+  ["SELECT * FROM idp_api.redeem_oauth_code(NULL, NULL, NULL, NULL, NULL, NULL)"
+   "SELECT * FROM idp_api.redeem_oauth_code_v2(NULL, NULL, NULL, NULL, NULL, NULL, NULL)"
+   "SELECT * FROM idp_api.redeem_oauth_code_v3(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"])
 
 (deftest only-a-runtime-read-committed-transaction-redeems
   (with-open [admin-ds (db/datasource :admin)
@@ -424,7 +435,9 @@
       (is (empty? (redemptions fx)))
       (testing "o runtime executa a função e não alcança a tabela"
         (is (nil? (d/sql-state #(jdbc/execute! runtime [call]))))
-        (is (= "22023" (d/sql-state #(jdbc/execute! runtime ["SELECT * FROM idp_api.redeem_oauth_code(NULL, NULL, NULL, NULL, NULL, NULL)"]))))
+        (is (= "22023" (d/sql-state #(jdbc/execute! runtime ["SELECT * FROM idp_api.redeem_oauth_code_v4(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"]))))
+        (doseq [statement legacy-calls]
+          (is (= "42501" (d/sql-state #(jdbc/execute! runtime [statement]))) statement))
         (doseq [statement ["SELECT intent_id FROM public.oauth_redemptions WHERE FALSE"
                            "UPDATE public.oauth_redemptions SET revoked_at = NULL WHERE FALSE"
                            "DELETE FROM public.oauth_redemptions WHERE FALSE"
@@ -450,10 +463,12 @@
 
 ;; A reversão documentada em docs/oauth-resgate.md, como o idp_migrator a executa, precedida do que a V019 exige
 ;; (docs/oauth-concessoes.md): a auditoria dela referencia o resgate. Antes saem as três funções e as gerações da V022,
-;; que também o referenciam; sem CASCADE.
+;; que também o referenciam, e, da V030, a V4 e a leitura do fator: com elas a matriz trataria o banco como pela metade.
+;; O SELECT de created_at fica: os controles do pedido, da mesma V030, continuam de pé e o leem. Sem CASCADE.
 (def ^:private revert-statements
   ["SET LOCAL ROLE idp_api_owner"
    "DROP FUNCTION idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
+   "DROP FUNCTION idp_api.redeem_oauth_code_v4(uuid, uuid, bytea, text, bytea, text, text, bytea)"
    "DROP FUNCTION idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"
    "DROP FUNCTION idp_api.oauth_refresh_policy(uuid, uuid)"
    "DROP FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text)"
@@ -466,7 +481,8 @@
    "DROP TABLE public.oauth_refresh_generations"
    "DROP TABLE public.oauth_redemptions"
    "REVOKE SELECT (nonce, code_challenge) ON public.oauth_intents FROM idp_api_owner"
-   "REVOKE SELECT (intent_id, realm_id, user_id, session_hash, access_mark, scope_mark, code_hash, code_expires_at) ON public.oauth_consents FROM idp_api_owner"])
+   "REVOKE SELECT (intent_id, realm_id, user_id, session_hash, access_mark, scope_mark, code_hash, code_expires_at) ON public.oauth_consents FROM idp_api_owner"
+   "REVOKE SELECT (mfa_credential_id) ON public.realm_sessions FROM idp_api_owner"])
 
 (defn- sql-failure [f]
   (try (f) nil

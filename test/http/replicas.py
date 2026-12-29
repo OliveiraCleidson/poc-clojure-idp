@@ -505,8 +505,8 @@ class Journey:
                 continue
             self.report.info(tag, f"login em {web.slot} esperou a trava do realm; suspensão e reativação "
                                   f"confirmadas após {held:.2f}s")
-            check(tag, f"login em {web.slot} que atravessa suspensão e reativação: 403 sem cookie de sessão",
-                  response.status == 403 and not browser.value(f"idp_session_{realm}"), response.status)
+            check(tag, f"login em {web.slot} que atravessa suspensão e reativação: 401 sem cookie de sessão",
+                  response.status == 401 and not browser.value(f"idp_session_{realm}"), response.status)
             epoch = self.lab.sql(f"SELECT auth_epoch FROM realm_users WHERE id = '{account.uid}';", self.db)
             check(tag, f"{web.slot}: nenhuma sessão emitida, geração avançada duas vezes",
                   (self.sessions(account), epoch) == (0, "2"), (self.sessions(account), epoch))
