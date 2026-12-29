@@ -594,7 +594,9 @@
       (testing "o operador perdeu a escrita direta e conserva o restante"
         (is (= (reduce into #{"realms:SELECT" "realm_users:SELECT" "realm_sessions:DELETE" "user_admin_events:SELECT"
                               "applications:SELECT" "application_clients:SELECT"
-                              "application_access_events:SELECT" "application_invitations:SELECT"}
+                              "application_access_events:SELECT" "application_invitations:SELECT"
+                              "api_resources:SELECT" "api_resource_scopes:SELECT"
+                              "client_scope_sets:SELECT" "client_scope_set_items:SELECT"}
                        [(columns "realm_sessions" "SELECT" ["realm_id" "user_id"])
                         (columns "applications" "INSERT" ["id" "realm_id" "name" "responsible_user_id"])
                         (columns "application_registrations" "INSERT" ["realm_id" "application_id" "correlation"])
@@ -602,6 +604,12 @@
                         (columns "application_client_registrations" "INSERT" ["realm_id" "application_id" "client_id" "correlation"])
                         (columns "application_access_events" "INSERT"
                                  ["realm_id" "application_id" "user_id" "action" "changed" "correlation"])
+                        (columns "api_resources" "INSERT" ["id" "realm_id" "resource_key" "environment" "audience_uri"])
+                        (columns "api_resource_registrations" "INSERT" ["realm_id" "resource_id" "correlation"])
+                        (columns "api_resource_scopes" "INSERT" ["realm_id" "resource_id" "scope" "correlation"])
+                        (columns "client_scope_sets" "INSERT"
+                                 ["realm_id" "application_id" "client_id" "resource_id" "changed" "correlation"])
+                        (columns "client_scope_set_items" "INSERT" ["set_id" "realm_id" "resource_id" "scope"])
                         (columns "application_invitations" "INSERT"
                                  ["realm_id" "application_id" "user_id" "access_mark" "correlation"])
                         (columns "invitation_deliveries" "SELECT"

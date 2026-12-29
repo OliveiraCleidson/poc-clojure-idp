@@ -9,6 +9,7 @@
             [poc-idp.delivery :as delivery]
             [poc-idp.migrations :as migrations]
             [poc-idp.realms :as realms]
+            [poc-idp.resources :as resources]
             [poc-idp.server :as server]
             [poc-idp.smtp :as smtp])
   (:import [java.time Instant]
@@ -35,6 +36,12 @@
   clojure -M -m poc-idp.cli app get <realm-uuid> <app-uuid>
   clojure -M -m poc-idp.cli client create <realm-uuid> <app-uuid> <redirect-uri>
   clojure -M -m poc-idp.cli client get <realm-uuid> <app-uuid> <client-uuid>
+  clojure -M -m poc-idp.cli resource create <realm-uuid> <chave> <ambiente> <audiencia-uri>
+  clojure -M -m poc-idp.cli resource get <realm-uuid> <recurso-uuid>
+  clojure -M -m poc-idp.cli resource find <realm-uuid> <chave> <ambiente>
+  clojure -M -m poc-idp.cli resource add-scope <realm-uuid> <recurso-uuid> <escopo>
+  clojure -M -m poc-idp.cli client set-scopes <realm-uuid> <app-uuid> <client-uuid> <recurso-uuid> [<escopo>...]
+  clojure -M -m poc-idp.cli client get-scopes <realm-uuid> <app-uuid> <client-uuid> <recurso-uuid>
   clojure -M -m poc-idp.cli access grant <realm-uuid> <app-uuid> <user-uuid>
   clojure -M -m poc-idp.cli access get <realm-uuid> <app-uuid> <user-uuid>
   clojure -M -m poc-idp.cli access revoke <realm-uuid> <app-uuid> <user-uuid>
@@ -120,13 +127,31 @@
                       (throw (ex-info "Uso inválido" {:code :usage})))
               (throw (ex-info "Uso inválido" {:code :usage}))))
     "client" (let [[_ operation & [realm-id application-id target :as values]] args]
-               (when-not (and (#{"create" "get"} operation) (= 3 (count values)))
+               (when-not (case operation
+                           ("create" "get") (= 3 (count values))
+                           "set-scopes" (<= 4 (count values))
+                           "get-scopes" (= 4 (count values))
+                           false)
                  (throw (ex-info "Uso inválido" {:code :usage})))
                (realms/parse-id realm-id)
                (realms/parse-id application-id)
                (if (= "create" operation)
                  (clients/validate-redirect-uri target)
-                 (realms/parse-id target)))
+                 (realms/parse-id target))
+               (when-let [[resource-id & scopes] (seq (drop 3 values))]
+                 (realms/parse-id resource-id)
+                 (run! resources/validate-scope scopes)))
+    "resource" (let [[_ operation & [realm-id a b c :as values]] args]
+                 (when-not (= ({"create" 4 "get" 2 "find" 3 "add-scope" 3} operation) (count values))
+                   (throw (ex-info "Uso inválido" {:code :usage})))
+                 (realms/parse-id realm-id)
+                 (case operation
+                   "create" (do (resources/validate-resource-key a)
+                                (resources/validate-environment b)
+                                (resources/validate-audience-uri c))
+                   "get" (realms/parse-id a)
+                   "find" (do (resources/validate-resource-key a) (resources/validate-environment b))
+                   "add-scope" (do (realms/parse-id a) (resources/validate-scope b))))
     "access" (let [[_ operation & values] args]
                (when-not (and (#{"grant" "get" "revoke" "invite"} operation) (= 3 (count values)))
                  (throw (ex-info "Uso inválido" {:code :usage})))
@@ -188,7 +213,7 @@
         purpose (case (first args) "migrate" :migration "mailer" :mailer :admin)
         ds (db/datasource purpose)]
     (try
-      (when (#{"user" "app" "client" "access" "delivery"} (first args)) (db/require-operator! ds))
+      (when (#{"user" "app" "client" "resource" "access" "delivery"} (first args)) (db/require-operator! ds))
       (case (first args)
         "migrate" (if (= 1 (count args)) (migrations/migrate! ds) (throw (ex-info "Uso inválido" {:code :usage})))
         "realm" (let [[_ operation & values] args]
@@ -218,10 +243,18 @@
                 (case operation
                   "create" (applications/create! ds realm-id target responsible-id)
                   "get" (applications/get-by-id ds realm-id target)))
-        "client" (let [[_ operation realm-id application-id target] args]
+        "client" (let [[_ operation realm-id application-id target resource-id & scopes] args]
                    (case operation
                      "create" (clients/create! ds realm-id application-id target)
-                     "get" (clients/get-by-id ds realm-id application-id target)))
+                     "get" (clients/get-by-id ds realm-id application-id target)
+                     "set-scopes" (resources/set-client-scopes! ds realm-id application-id target resource-id scopes)
+                     "get-scopes" (resources/get-client-scopes ds realm-id application-id target resource-id)))
+        "resource" (let [[_ operation realm-id a b c] args]
+                     (case operation
+                       "create" (resources/create! ds realm-id a b c)
+                       "get" (resources/get-by-id ds realm-id a)
+                       "find" (resources/find-by-key ds realm-id a b)
+                       "add-scope" (resources/add-scope! ds realm-id a b)))
         "access" (let [[_ operation realm-id application-id user-id] args]
                    (case operation
                      "grant" (access/grant! ds realm-id application-id user-id)
@@ -244,6 +277,14 @@
       :invalid-name {:code "invalid_name" :message "O nome deve ser uma string não vazia." :exit 3}
       :invalid-email {:code "invalid_email" :message "E-mail inválido." :exit 3}
       :invalid-redirect-uri {:code "invalid_redirect_uri" :message "A URI de redirecionamento deve ser HTTPS absoluta, com host, sem credenciais, fragmento ou curinga." :exit 3}
+      :invalid-resource-key {:code "invalid_resource_key" :message "A chave do recurso deve ter de 1 a 63 letras minúsculas, dígitos ou hífen, sem começar por hífen." :exit 3}
+      :invalid-environment {:code "invalid_environment" :message "O ambiente deve ter de 1 a 63 letras minúsculas, dígitos ou hífen, sem começar por hífen." :exit 3}
+      :invalid-audience-uri {:code "invalid_audience_uri" :message "A URI de audiência deve ser HTTPS absoluta, com host, sem credenciais, query, fragmento ou curinga, com até 2048 bytes." :exit 3}
+      :invalid-scope {:code "invalid_scope" :message "O escopo deve ter de 1 a 128 caracteres ASCII visíveis, sem espaço, aspas, barra invertida ou asterisco, e não ser openid, offline_access, profile, email, address ou phone." :exit 3}
+      :resource-exists {:code "resource_exists" :message "Esta chave já tem cadastro neste ambiente." :exit 4}
+      :audience-in-use {:code "audience_in_use" :message "A URI de audiência já está em uso no realm." :exit 4}
+      :scope-exists {:code "scope_exists" :message "O escopo já está definido nesta API." :exit 4}
+      :unknown-scope {:code "unknown_scope" :message "Há escopo não definido nesta API; nada foi alterado." :exit 4}
       :realm-unavailable {:code "realm_unavailable" :message "Realm desativado durante a autenticação." :exit 4}
       :account-unavailable {:code "account_unavailable" :message "Conta suspensa ou autenticação obsoleta." :exit 4}
       :operator-required {:code "operator_required" :message "A role SQL não tem autoridade operacional." :exit 4}
@@ -256,6 +297,8 @@
       :database-unavailable {:code "database_unavailable" :message "O banco está indisponível." :exit 5}
       :invalid-password {:code "invalid_password" :message "As senhas não coincidem." :exit 3}
       :not-found {:code "not_found" :message "Realm não encontrado ou inativo." :exit 4}
+      ;; O mesmo código público, sem atribuir a ausência ao realm.
+      :catalog-not-found {:code "not_found" :message "Cadastro não encontrado no escopo informado." :exit 4}
       :unsafe-database-logging {:code "unsafe_database_logging" :message "Desative o log de parâmetros para o login do emissor." :exit 5}
       :delivery-not-found {:code "delivery_not_found" :message "Entrega não encontrada no realm." :exit 4}
       :delivery-not-failed {:code "delivery_not_failed" :message "Só uma entrega com falha pode ser reprocessada." :exit 4}
@@ -294,7 +337,7 @@
                (cond-> {"ok" true "data" data}
                  ;; Só a escrita publica no envelope a correlação gravada; consulta tem a própria.
                  (or (and (= "user" (first args)) (account-writes (second args)))
-                     (contains? #{["app" "create"] ["client" "create"] ["access" "grant"] ["access" "revoke"] ["access" "invite"] ["delivery" "retry"]}
+                     (contains? #{["app" "create"] ["client" "create"] ["client" "set-scopes"] ["resource" "create"] ["resource" "add-scope"] ["access" "grant"] ["access" "revoke"] ["access" "invite"] ["delivery" "retry"]}
                                 (vec (take 2 args))))
                  (assoc "correlation" (get data "correlation"))))))
     (catch Exception exception

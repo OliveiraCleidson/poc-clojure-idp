@@ -734,22 +734,24 @@
                                    (d/query root "SELECT attrelid::regclass::text AS relation, attname::text, attacl::text FROM pg_attribute WHERE attacl IS NOT NULL ORDER BY 1, 2")
                                    (d/query root "SELECT proname::text, proacl::text FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace ORDER BY 1"))
                   untouched (catalog)]
-              (testing "a prévia passa; a conferência final recusa o objeto novo e nada da V013 fica"
-                (doseq [[privilege objects finding]
-                        [["SELECT" "TABLES" "fila de entrega: acesso indevido de idp_runtime (SELECT)"]
-                         ["EXECUTE" "FUNCTIONS" "gatilho de entrega: EXECUTE indevido de idp_runtime"]]]
-                  (let [defaults #(jdbc/execute! root [(str "ALTER DEFAULT PRIVILEGES FOR ROLE idp_migrator IN SCHEMA public "
-                                                            % " " privilege " ON " objects " " %2 " idp_runtime")])]
-                    (defaults "GRANT" "TO")
-                    (try
-                      (let [failure (try (migrations/migrate! migrator) nil
-                                         (catch java.sql.SQLException e [(.getSQLState e) (ex-message e)]))]
-                        (is (= "42501" (first failure)) finding)
-                        (is (str/includes? (str (second failure)) "fronteira incompatível após criar os objetos") finding)
-                        (is (str/includes? (str (second failure)) finding) (str (second failure))))
-                      (holds (= untouched (catalog)) (str "catálogo intacto: " finding))
-                      (holds (= before-upgrade (invitations)) (str "V012 preservada: " finding))
-                      (finally (defaults "REVOKE" "FROM"))))))
+              ;; Sem a V015: a conferência dela recusaria antes o default em tabelas, e aqui o alvo é a da V006.
+              (with-redefs [migrations/migrations (vec (take 14 migrations/migrations))]
+                (testing "a prévia passa; a conferência final recusa o objeto novo e nada da V013 fica"
+                  (doseq [[privilege objects finding]
+                          [["SELECT" "TABLES" "fila de entrega: acesso indevido de idp_runtime (SELECT)"]
+                           ["EXECUTE" "FUNCTIONS" "gatilho de entrega: EXECUTE indevido de idp_runtime"]]]
+                    (let [defaults #(jdbc/execute! root [(str "ALTER DEFAULT PRIVILEGES FOR ROLE idp_migrator IN SCHEMA public "
+                                                              % " " privilege " ON " objects " " %2 " idp_runtime")])]
+                      (defaults "GRANT" "TO")
+                      (try
+                        (let [failure (try (migrations/migrate! migrator) nil
+                                           (catch java.sql.SQLException e [(.getSQLState e) (ex-message e)]))]
+                          (is (= "42501" (first failure)) finding)
+                          (is (str/includes? (str (second failure)) "fronteira incompatível após criar os objetos") finding)
+                          (is (str/includes? (str (second failure)) finding) (str (second failure))))
+                        (holds (= untouched (catalog)) (str "catálogo intacto: " finding))
+                        (holds (= before-upgrade (invitations)) (str "V012 preservada: " finding))
+                        (finally (defaults "REVOKE" "FROM")))))))
               (is (:applied (migrations/migrate! migrator)))
               (testing "gatilho do migrador, sem EXECUTE alheio, ligado por linha depois do INSERT"
                 (is (= [{:owner "idp_migrator" :grantees "idp_migrator" :definer true}]

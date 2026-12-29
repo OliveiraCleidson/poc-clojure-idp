@@ -13,6 +13,10 @@
     poc-idp.realms/parse-id
     poc-idp.realms/validate-name
     poc-idp.clients/validate-redirect-uri
+    poc-idp.resources/validate-resource-key
+    poc-idp.resources/validate-environment
+    poc-idp.resources/validate-audience-uri
+    poc-idp.resources/validate-scope
     poc-idp.db/failure-kind
     poc-idp.server/same-origin?
     poc-idp.server/valid-origin?
@@ -219,12 +223,23 @@
            (violation :entrada-e2e
                       (str label ": " (subs filename (count root)) " referencia \"" literal "\""))))))))
 
-(defn- project-analysis [root only-src?]
+(defn- project-files [root only-src?]
   (let [files (cond->> (clj-files root)
                 only-src? (filter #(str/starts-with? % (str root "src/"))))]
     (when-not (some #(str/starts-with? % (str root "src/")) files)
       (throw (ex-info (str "nenhum fonte em " root "src") {})))
-    (analyze files)))
+    files))
+
+(def ^:private max-lines 1000)
+
+(defn- size-violations [root files]
+  (for [file files
+        :when (str/ends-with? file ".clj")
+        :let [lines (with-open [reader (io/reader file :encoding "UTF-8")]
+                      (count (line-seq reader)))]
+        :when (> lines max-lines)]
+    (violation :tamanho-clj
+               (str (subs file (count root)) " tem " lines " linhas (máximo " max-lines ")"))))
 
 (defn- group-sizes
   "Componentes sem direção entre funções locais, incluindo as isoladas."
@@ -241,7 +256,7 @@
         sizes))))
 
 (defn- metrics [root]
-  (let [analysis (project-analysis (str (.getCanonicalPath (io/file root)) "/") true)
+  (let [analysis (analyze (project-files (str (.getCanonicalPath (io/file root)) "/") true))
         edges (ns-edges analysis)
         consumers (frequencies (mapcat val edges))
         functions (group-by :ns (filter #('#{clojure.core/defn clojure.core/defn-} (:defined-by %))
@@ -261,12 +276,14 @@
   "Devolve as violações do projeto em root."
   [root {:keys [pure-rules only-src? symbol-rules]}]
   (let [root (str (.getCanonicalPath (io/file root)) "/")
-        analysis (project-analysis root only-src?)
+        files (project-files root only-src?)
+        analysis (analyze files)
         rules (cond->> pure-rules
                 only-src? (remove #(= "poc-idp.test-support" (namespace %))))]
     (vec
      (distinct
       (concat
+       (size-violations root files)
        (for [c (cycles (ns-edges analysis))]
          (violation :ciclo (str/join " <-> " (sort c))))
        (persistence-violations analysis)
@@ -307,6 +324,9 @@
 (def fixtures
   "nome -> [arquivos substituídos, regras violadas esperadas]"
   {"valido" [{} #{}]
+   "clj-no-limite" [{"src/app/limite.clj" (.repeat "; linha\r\n" 1000)} #{}]
+   "clj-acima" [{"test/app/limite.clj" (str (.repeat "\n" 1000) "; fim")} #{:tamanho-clj}]
+   "clj-acima-src" [{"src/app/limite.clj" (.repeat "; linha\n" 1001)} #{:tamanho-clj}]
    "metricas" [{"src/app/store.clj" "(ns app.store (:require [app.rules :as rules]))\n(defn- clean [x] (rules/valid? x))\n(defn save! [x] (clean x))\n(defn extra [] :ok)"} #{}]
    "jdbc-http" [{"src/poc_idp/server.clj" "(ns poc-idp.server (:require [next.jdbc :as store]))\n(defn- lookup [ds q] (store/execute-one! ds q))"}
                 #{:entrada-jdbc}]

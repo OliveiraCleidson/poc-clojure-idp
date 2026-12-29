@@ -8,14 +8,15 @@
             [poc-idp.delegation-test]
             [poc-idp.delivery-test]
             [poc-idp.integration-test]
-            [poc-idp.operator-account-test]
             [poc-idp.invitation-test]
             [poc-idp.migrations :as migrations]
+            [poc-idp.operator-account-test]
             [poc-idp.password-test]
             [poc-idp.protection-test :as protection-test]
             [poc-idp.recovery-authority-test]
             [poc-idp.recovery-delivery-test]
-            [poc-idp.recovery-test])
+            [poc-idp.recovery-test]
+            [poc-idp.resource-test])
   (:import [java.sql DriverManager]
            [org.testcontainers.postgresql PostgreSQLContainer]))
 
@@ -159,9 +160,10 @@
                                                  ["--upgrade-tests-reversed"] (run-upgrade-tests-reversed)
                                                  ["--t4-isolation-tests"] (run-t4-isolation-tests)
                                                  ["--ses03-tests"] (run-ses03-tests)
+                                                 ["--resource-tests"] (test/run-tests 'poc-idp.resource-test)
                                                  ["--recovery-tests"] (test/run-tests 'poc-idp.recovery-test
                                                                                       'poc-idp.recovery-authority-test
-                                                                 'poc-idp.recovery-delivery-test)
+                                                                                      'poc-idp.recovery-delivery-test)
                                                  ["--v010-runtime-login-acl"]
                                                  (let [summary (ref {:test 0 :pass 0 :fail 0 :error 0})]
                                                    (binding [test/*report-counters* summary]
@@ -176,7 +178,8 @@
                                                                  'poc-idp.password-test 'poc-idp.delivery-test
                                                                  'poc-idp.recovery-test
                                                                  'poc-idp.recovery-authority-test
-                                                                 'poc-idp.recovery-delivery-test)))]
+                                                                 'poc-idp.recovery-delivery-test
+                                                                 'poc-idp.resource-test)))]
                     (pos? (+ fail error)))
                   (finally
                     (try

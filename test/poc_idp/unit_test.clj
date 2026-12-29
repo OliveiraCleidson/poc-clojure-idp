@@ -9,6 +9,7 @@
             [poc-idp.delivery :as delivery]
             [poc-idp.realms :as realms]
             [poc-idp.redirect-uris :as redirect-uris]
+            [poc-idp.resources :as resources]
             [poc-idp.server :as server]
             [poc-idp.test-support :as test-support]
             [poc-idp.user-contract :as user-contract]))
@@ -420,6 +421,14 @@
                                                (cli/-main "client" "create" realm-id target "https://app.example.test/cb"))))
                 "correlation"))
         "cadastro de cliente")
+    (doseq [args [["resource" "create" realm-id "lena" "prod" "https://api.example.test"]
+                  ["resource" "add-scope" realm-id target "cursos:ler"]
+                  ["client" "set-scopes" realm-id target target target]]]
+      (is (= (str recorded)
+             (get (json/read-str (with-out-str (with-redefs [cli/execute (fn [_] {:correlation recorded})]
+                                                 (apply cli/-main args))))
+                  "correlation"))
+          args))
     (doseq [operation ["grant" "revoke" "invite"]]
       (is (= (str recorded)
              (get (json/read-str (with-out-str (with-redefs [cli/execute (fn [_] {:correlation recorded})]
@@ -444,6 +453,36 @@
                 (catch clojure.lang.ExceptionInfo exception (:code (ex-data exception)))))
         (pr-str value))))
 
+(defn- refusal-code [validate value]
+  (try (validate value) :accepted
+       (catch clojure.lang.ExceptionInfo exception (:code (ex-data exception)))))
+
+(deftest resource-key-and-environment-are-exact-lowercase-labels
+  (doseq [[validate code] [[resources/validate-resource-key :invalid-resource-key]
+                           [resources/validate-environment :invalid-environment]]]
+    (doseq [value ["a" "0" "lena-api-2" (apply str (repeat 63 "a"))]]
+      (is (identical? value (validate value)) value))
+    (doseq [value [nil "" "-a" "Lena" "PROD" "a_b" "a.b" "a b" " a" "a\n" "ação" (apply str (repeat 64 "a"))]]
+      (is (= code (refusal-code validate value)) (pr-str value)))))
+
+(deftest audience-uri-is-https-without-query-and-returned-literally
+  (doseq [value (cons (str "https://api.example.test/" (apply str (repeat 2023 "a")))
+                      (remove #(str/includes? % "?") redirect-uris/accepted))]
+    (is (identical? value (resources/validate-audience-uri value)) value))
+  (doseq [value (concat redirect-uris/rejected
+                        (filter #(str/includes? % "?") redirect-uris/accepted)
+                        [nil "https://api.example.test?" "https://api.example.test/x?"
+                         (str "https://api.example.test/" (apply str (repeat 2024 "a")))])]
+    (is (= :invalid-audience-uri (refusal-code resources/validate-audience-uri value)) (pr-str value))))
+
+(deftest scope-is-an-exact-scope-token-outside-the-reserved-names
+  (doseq [value ["a" "cursos:ler" "conta:email" "Email" "OpenID" "openid2" "https://api.example.test/ler"
+                 "!#$%&'()+,-./:;<=>?@[]^_`{|}~" (apply str (repeat 128 "a"))]]
+    (is (identical? value (resources/validate-scope value)) value))
+  (doseq [value [nil "" " " "a b" "a\n" "*" "cursos:*" "a\"b" "a\\b" "ação" (apply str (repeat 129 "a"))
+                 "openid" "offline_access" "profile" "email" "address" "phone"]]
+    (is (= :invalid-scope (refusal-code resources/validate-scope value)) (pr-str value))))
+
 (deftest cli-rejects-usage-before-opening-a-database
   (doseq [[args expected] [[["realm" "unknown"] :usage]
                            [["realm" "get" "not-a-uuid"] :invalid-uuid]
@@ -460,6 +499,19 @@
                            [["client" "create" "00000000-0000-0000-0000-000000000000" "not-a-uuid" "https://app.example.test/cb"] :invalid-uuid]
                            [["client" "create" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "http://app.example.test/cb"] :invalid-redirect-uri]
                            [["client" "get" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "not-a-uuid"] :invalid-uuid]
+                           [["resource"] :usage]
+                           [["resource" "list" "00000000-0000-0000-0000-000000000000"] :usage]
+                           [["resource" "create" "00000000-0000-0000-0000-000000000000" "lena" "prod"] :usage]
+                           [["resource" "create" "00000000-0000-0000-0000-000000000000" "Lena" "prod" "https://api.example.test"] :invalid-resource-key]
+                           [["resource" "create" "00000000-0000-0000-0000-000000000000" "lena" "Prod" "https://api.example.test"] :invalid-environment]
+                           [["resource" "create" "00000000-0000-0000-0000-000000000000" "lena" "prod" "https://api.example.test?"] :invalid-audience-uri]
+                           [["resource" "get" "00000000-0000-0000-0000-000000000000" "not-a-uuid"] :invalid-uuid]
+                           [["resource" "find" "00000000-0000-0000-0000-000000000000" "lena"] :usage]
+                           [["resource" "add-scope" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "email"] :invalid-scope]
+                           [["client" "set-scopes" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000"] :usage]
+                           [["client" "set-scopes" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "not-a-uuid"] :invalid-uuid]
+                           [["client" "set-scopes" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "ok" "*"] :invalid-scope]
+                           [["client" "get-scopes" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "extra"] :usage]
                            [["access" "list" "00000000-0000-0000-0000-000000000000"] :usage]
                            [["access" "grant" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000"] :usage]
                            [["access" "revoke" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "not-a-uuid"] :invalid-uuid]

@@ -16,7 +16,8 @@
                  "migrations/V011__password_change.sql"
                  "migrations/V012__logout_all.sql"
                  "migrations/V013__invitation_delivery.sql"
-                 "migrations/V014__password_recovery.sql"])
+                 "migrations/V014__password_recovery.sql"
+                 "migrations/V015__api_resources.sql"])
 
 ;; A fronteira da V006, sem cópia: repetida depois de todas as migrações, confere os objetos recém-criados
 ;; antes do commit.
