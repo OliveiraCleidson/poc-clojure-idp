@@ -937,7 +937,7 @@
       (is (= 401 (:status query-password))))))
 
 (deftest stale-login-epoch-is-forbidden-without-session-cookie
-  (let [login-post (ns-resolve 'poc-idp.server 'login-post)
+  (let [login-post (ns-resolve 'poc-idp.server.session-endpoint 'login-post)
         response (with-redefs [auth/authenticate! (fn [& _] {:id (UUID/randomUUID) :session_epoch 2})
                                auth/issue-session! (fn [& _] (throw (ex-info "Realm indisponível" {:code :realm-unavailable})))]
                    (login-post nil {:id (UUID/randomUUID)} "Realm sintético"

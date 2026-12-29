@@ -1,7 +1,8 @@
 (ns poc-idp.grants-route-test
   "Borda Ring das telas de concessões, sem banco: realm, adaptador e sessão são substituídos, então nada aqui prova a
   V019. Sessão e CSRF sintéticos; as asserções comparam booleanos."
-  (:require [clojure.string :as str]
+  (:require [clojure.data.json :as json]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [poc-idp.auth :as auth]
             [poc-idp.oauth.grants :as oauth-grants]
@@ -284,3 +285,30 @@
       (let [{:keys [status body]} (invoke (page (str "/realms/" realm-id "/session") session-pair))]
         (holds (= 200 status))
         (holds (str/includes? body (str "<a href=\"" path "\">Concessões a aplicações</a>")))))))
+
+(deftest the-log-of-a-grant-post-tells-the-size-refusal-from-the-handled-form
+  (with-stubs {}
+    (fn [calls]
+      (let [answer (fn [request]
+                     (let [{:keys [status log]} (invoke request)
+                           line (json/read-str log)]
+                       [status (contains? line "csrf_match") (get line "csrf_match")]))]
+        (holds (= [303 true nil] (answer (revoke first-grant))))
+        (holds (= [413 true false]
+                  (answer (assoc (revoke first-grant) :body (str "csrf=" (apply str (repeat 8192 "c")))))))
+        (holds (= 1 (count @calls)))))))
+
+(deftest a-handler-built-beforehand-reads-the-vars-of-each-request
+  (let [app (server/handler ::ds origin true)
+        revocation (fn []
+                     (let [request (revoke first-grant)
+                           body (ByteArrayInputStream. (.getBytes ^String (:body request) StandardCharsets/UTF_8))]
+                       (binding [*out* (StringWriter.)]
+                         (:status (app (assoc request :body body))))))]
+    (with-stubs {}
+      (fn [calls]
+        (holds (= 303 (revocation)))
+        (with-redefs [server/same-origin? (constantly false)]
+          (holds (= 403 (revocation))))
+        (holds (= 303 (revocation)))
+        (holds (= 2 (count @calls)))))))

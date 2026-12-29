@@ -9,7 +9,7 @@
             [poc-idp.oauth.introspection :as introspection]
             [poc-idp.oauth.request :as oauth-request]
             [poc-idp.server :as server]
-            [poc-idp.server.token-endpoint :as token-endpoint])
+            [poc-idp.server.basic :as server-basic])
   (:import [java.io ByteArrayInputStream IOException InputStream StringWriter]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
@@ -131,15 +131,15 @@
   ([{:keys [configured answer] :or {configured origin answer (fn [] {:status :active})}} request]
    (let [calls (atom [])
          parses (atom 0)
-         parse-basic token-endpoint/basic-client
+         parse-basic server-basic/basic-client
          outcome (atom nil)
          errors (StringWriter.)]
      (with-redefs-fn {#'introspection/introspect! (fn [& args]
                                                     (swap! calls conj (vec args))
                                                     (answer))
-                      #'token-endpoint/basic-client (fn [token68]
-                                                      (swap! parses inc)
-                                                      (parse-basic token68))}
+                      #'server-basic/basic-client (fn [token68]
+                                                    (swap! parses inc)
+                                                    (parse-basic token68))}
        (fn []
          (let [printed (with-out-str
                          (binding [*err* errors]

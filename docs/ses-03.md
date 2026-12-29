@@ -20,7 +20,7 @@ Os casos focados rodam com `clojure -M:test-integration --ses03-tests`; a suíte
 ## Composição
 
 - `resources/migrations/V012__logout_all.sql` e `src/poc_idp/migrations.clj` definem a migração e a função.
-- `src/poc_idp/auth.clj` e `src/poc_idp/server.clj` implementam o caso de uso, formulário, rota e expiração do cookie.
+- `src/poc_idp/auth.clj` implementa o caso de uso. `src/poc_idp/server/session_endpoint.clj` tem o formulário, a ação e a expiração do cookie; `src/poc_idp/server/routes.clj` reconhece a rota e `src/poc_idp/server.clj` faz o despacho.
 - A lista de assinaturas em `resources/migrations/V006__realm_administrators.sql` e `test/fixtures/api-bootstrap.sql` deve permanecer idêntica. `test/fixtures/grants.sql` concede EXECUTE ao runtime.
 - `test/poc_idp/password_test.clj` cobre o fluxo; `test/poc_idp/delegation_test.clj` cobre a fronteira e a ACL.
 - A CLI não recebe rota nem SQL para esta ação. A recuperação e o SMTP não mudam.

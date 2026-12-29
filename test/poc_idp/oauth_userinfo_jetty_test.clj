@@ -8,6 +8,7 @@
             [clojure.test :refer [deftest is testing]]
             [poc-idp.oauth.userinfo :as oauth-userinfo]
             [poc-idp.server :as server]
+            [poc-idp.server.jetty :as server-jetty]
             [ring.adapter.jetty :as jetty])
   (:import [java.io ByteArrayInputStream ByteArrayOutputStream InputStream PrintStream PrintWriter SequenceInputStream]
            [java.net Socket SocketTimeoutException]
@@ -245,7 +246,7 @@
          ;; Lida só depois da parada: o que ela escrever também conta.
          text (do (.flush writer)
                   (.toString output "UTF-8"))]
-     (check "o configurador é o de start!" (identical? @#'server/configure-jetty! (:configurator @chosen)))
+     (check "o configurador é o de start!" (identical? @#'server-jetty/configure-jetty! (:configurator @chosen)))
      (when-not started
        (check (str "o cliente falhou: " (:failure result)) (nil? (:failure result))))
      (check (str "a parada falhou: " (:stop-failure result)) (nil? (:stop-failure result)))
@@ -659,3 +660,37 @@
          (some-> ^Socket @client .close)))
      (check "saída padrão restaurada" (identical? previous-out System/out))
      (check "saída de erro restaurada" (identical? previous-err System/err)))))
+
+(deftest the-lifecycle-functions-wait-for-and-stop-the-server-of-start!
+  (safely
+   (let [^Server server (start {:origin origin :secure? true} nil (atom nil))
+         join-jetty server-jetty/join!
+         reached (promise)
+         joined (promise)
+         ^Thread waiter (doto (Thread. ^Runnable (fn []
+                                                   (try (server/join! server)
+                                                        (deliver joined true)
+                                                        ;; Só a limpeza interrompe.
+                                                        (catch InterruptedException _ nil))))
+                          (.setDaemon true))]
+     (try
+       (with-redefs [server-jetty/join! (fn [instance]
+                                          (deliver reached instance)
+                                          (join-jetty instance))]
+         (.start waiter)
+         (check "server/join! chega ao join! do Jetty com o servidor de start!"
+                (identical? server (deref reached 5000 nil))))
+       (check "join! não volta com o servidor no ar" (not (deref joined 200 false)))
+       (check "a thread segue presa no join!" (.isAlive waiter))
+       (server/stop! server)
+       (check "join! volta depois da parada" (deref joined 5000 false))
+       (check "servidor parado, porta fechada, sem thread" (released? server))
+       (finally
+         (try (.stop server)
+              (finally
+                ;; A coleta tem prazo: se a parada falhar, a interrupção solta o join!.
+                (.join waiter 5000)
+                (when (.isAlive waiter)
+                  (.interrupt waiter)
+                  (.join waiter 1000))
+                (check "a thread do teste terminou" (not (.isAlive waiter))))))))))

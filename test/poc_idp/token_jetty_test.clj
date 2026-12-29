@@ -6,8 +6,10 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [poc-idp.oauth.exchange :as oauth-exchange]
+            [poc-idp.oauth.logout-proof :as logout-proof]
             [poc-idp.oauth.signing :as oauth-signing]
             [poc-idp.server :as server]
+            [poc-idp.server.jetty :as server-jetty]
             [ring.adapter.jetty :as jetty])
   (:import [java.io ByteArrayOutputStream PrintStream PrintWriter]
            [java.net Socket URI]
@@ -111,7 +113,7 @@
 (def ^:private fatal-cause "SENTINELA-fatal-causa")
 (def ^:private fatal-uri "SENTINELA-fatal-uri")
 
-(def ^:private as-start {:configurator @#'server/configure-jetty!})
+(def ^:private as-start {:configurator @#'server-jetty/configure-jetty!})
 
 (defn- fatal [& _]
   (throw (InternalError. ^String fatal-message (IllegalStateException. ^String fatal-cause))))
@@ -183,3 +185,62 @@
       (is (instance? StatisticsHandler (.getHandler started)))
       (finally
         (.stop started)))))
+
+;; --- uso do configurador por start! ------------------------------------------
+
+(defn- lowercase-post
+  "Pedido cru, sem corpo, com o método em minúsculas na rota <route> do realm."
+  [route]
+  (str "post /realms/" realm "/" route " HTTP/1.1\r\n"
+       "Host: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+
+(deftest a-lowercase-post-on-the-token-reaches-ring-under-the-configurator
+  ;; As rotas com guarda são o controle: no mesmo servidor, a mesma caixa para no Jetty.
+  (let [reached (atom [])
+        app (fn [{:keys [request-method uri]}]
+              (swap! reached conj [request-method uri])
+              {:status 200 :headers {"content-type" "text/plain"} :body "ring"})
+        routes ["token" "introspect" "userinfo" "end-session"]
+        {:keys [value]} (serving app
+                                 (fn [port] (mapv #(parse-answer (raw port (lowercase-post %))) routes))
+                                 as-start)]
+    (is (= ["HTTP/1.1 200" "HTTP/1.1 404" "HTTP/1.1 404" "HTTP/1.1 404"]
+           (map #(subs (:status-line %) 0 12) value)))
+    (is (= [[:post (str "/realms/" realm "/token")]] @reached))))
+
+(defn- starting
+  "server/start! sem servidor real: origem fixa, logout desligado, e trocados a carga das chaves e run-jetty."
+  [load-keys run-jetty]
+  (with-redefs-fn {#'server/origin-settings (fn [_] {:origin "https://idp.example.test" :secure? true})
+                   #'server/load-signing-keys load-keys
+                   #'logout-proof/proof-key (fn [_] nil)
+                   #'jetty/run-jetty run-jetty}
+    (fn [] (server/start! nil))))
+
+(deftest start-hands-run-jetty-its-options-and-returns-what-it-returns
+  (let [calls (atom [])
+        started (Object.)
+        returned (starting (fn [_ _] nil)
+                           (fn [handler options]
+                             (swap! calls conj [(fn? handler) options])
+                             started))]
+    (is (identical? started returned))
+    (is (= [[true {:host (or (System/getenv "IDP_HTTP_HOST") "127.0.0.1")
+                   :port (Integer/parseInt (or (System/getenv "IDP_HTTP_PORT") "8080"))
+                   :join? false
+                   :max-threads 16
+                   :min-threads 2
+                   :configurator (:configurator as-start)}]]
+           @calls))))
+
+(deftest a-refused-signing-key-stops-start-before-run-jetty
+  (let [load-signing-keys @#'server/load-signing-keys
+        calls (atom 0)
+        ;; A recusa é a de verdade, como com IDP_SIGNING_KEYS_DIR declarada vazia.
+        refusal (try
+                  (starting (fn [_ origin] (load-signing-keys "" origin))
+                            (fn [_ _] (swap! calls inc)))
+                  nil
+                  (catch clojure.lang.ExceptionInfo exception (ex-data exception)))]
+    (is (= {:code :configuration} refusal))
+    (is (zero? @calls))))

@@ -111,7 +111,7 @@
   [method action redefs]
   (let [app (server/handler nil origin false)
         response (atom nil)
-        log (with-redefs-fn (merge {(ns-resolve 'poc-idp.server 'realm-row) (fn [_ _] realm)} redefs)
+        log (with-redefs-fn (merge {(ns-resolve 'poc-idp.server.realm-request 'realm-row) (fn [_ _] realm)} redefs)
               #(with-out-str (reset! response (app (request method action)))))]
     {:response @response
      :log log

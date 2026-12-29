@@ -8,6 +8,7 @@
             [clojure.test :refer [deftest is testing]]
             [poc-idp.oauth.introspection :as oauth-introspection]
             [poc-idp.server :as server]
+            [poc-idp.server.jetty :as server-jetty]
             [ring.adapter.jetty :as jetty])
   (:import [java.io ByteArrayOutputStream PrintStream PrintWriter]
            [java.net Socket SocketTimeoutException]
@@ -151,7 +152,7 @@
   [text]
   (boolean (some #(str/includes? text %) ["SENTINELA" token68 (str resource) "java.lang." "\tat "])))
 
-(def ^:private local {:host "127.0.0.1" :port 0 :join? false :configurator @#'server/configure-jetty!})
+(def ^:private local {:host "127.0.0.1" :port 0 :join? false :configurator @#'server-jetty/configure-jetty!})
 
 (defn- attempt
   "Roda f com a porta e para o servidor, falhe o que falhar. Devolve :value, ou a classe em :failure, e a classe de um

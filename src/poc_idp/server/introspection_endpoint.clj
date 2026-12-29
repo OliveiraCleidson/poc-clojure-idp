@@ -5,12 +5,9 @@
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [poc-idp.oauth.request :as oauth-request]
-            [poc-idp.server.token-endpoint :as token-endpoint])
+            [poc-idp.server.basic :as server-basic])
   (:import [java.io IOException InputStream]
            [java.nio.charset StandardCharsets]))
-
-(def ^:private path-pattern
-  #"/realms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/introspect")
 
 ;; RFC 9110 §11.4: esquema, espaços e um token68. Só Basic autentica a API.
 (def ^:private basic-pattern #"(?i)basic +([A-Za-z0-9._~+/-]+=*)")
@@ -20,12 +17,6 @@
 
 ;; A credencial só vem no Basic: um destes no corpo recusa o pedido, mesmo vazio.
 (def ^:private credential-fields ["client_secret" "client_assertion" "client_assertion_type"])
-
-(defn realm-of
-  "O realm de um POST /realms/<uuid>/introspect, ou nil em qualquer outro pedido."
-  [{:keys [request-method uri]}]
-  (when (= :post request-method)
-    (some-> (re-matches path-pattern (str uri)) second parse-uuid)))
 
 ;; --- respostas --------------------------------------------------------------
 
@@ -84,7 +75,7 @@
   "{:client-id uuid :secret-hash bytes} do Basic, ou nil. client-id é o UUID da instância da API."
   [{:keys [headers]}]
   (when-let [[_ token68] (re-matches basic-pattern (get headers "authorization" ""))]
-    (token-endpoint/basic-client token68)))
+    (server-basic/basic-client token68)))
 
 ;; --- decisão ----------------------------------------------------------------
 
@@ -115,7 +106,7 @@
           (refused 400 "invalid_request"))))))
 
 (defn handle
-  "Responde um pedido em que realm-of deu realm-id. deps:
+  "Responde um pedido em que routes/introspection-realm deu realm-id. deps:
 
   :ds :origin (IDP_PUBLIC_ORIGIN)
   :signing-keys  o retorno de signing/load-keys, ou nil

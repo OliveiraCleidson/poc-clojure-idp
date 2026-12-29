@@ -5,6 +5,8 @@
             [clojure.test :refer [deftest is testing]]
             [poc-idp.oauth.client :as client]
             [poc-idp.server :as server]
+            [poc-idp.server.input :as input]
+            [poc-idp.server.routes :as routes]
             [poc-idp.server.token-endpoint :as token-endpoint])
   (:import [java.io ByteArrayInputStream]
            [java.net URLEncoder]
@@ -62,7 +64,7 @@
                :signer-for signer
                :exchange! (fn [& args] (swap! exchanged conj (vec args)) (apply exchange args))
                :same-origin? @#'server/same-origin?
-               :form-type? @#'server/utf8-form-type?
+               :form-type? input/utf8-form-type?
                :max-body-bytes 8192}
          sent (update request :body
                       #(when % (ByteArrayInputStream. (.getBytes ^String % StandardCharsets/UTF_8))))
@@ -90,13 +92,13 @@
          (not (str/includes? (str (:headers response) (:body response) log) sentinel))))
 
 (deftest only-a-token-post-on-a-uuid-realm-is-routed
-  (is (= realm (token-endpoint/realm-of {:request-method :post :uri (str "/realms/" realm "/token")})))
+  (is (= realm (routes/token-realm {:request-method :post :uri (str "/realms/" realm "/token")})))
   (doseq [request [{:request-method :get :uri (str "/realms/" realm "/token")}
                    {:request-method :options :uri (str "/realms/" realm "/token")}
                    {:request-method :post :uri (str "/realms/" realm "/token/")}
                    {:request-method :post :uri (str "/realms/" realm "/authorize")}
                    {:request-method :post :uri "/realms/abc/token"}]]
-    (is (nil? (token-endpoint/realm-of request)) (pr-str request))))
+    (is (nil? (routes/token-realm request)) (pr-str request))))
 
 (deftest a-valid-request-reaches-the-exchange-once-with-the-literal-grant
   (let [result (call (request-of (form valid)))]

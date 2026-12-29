@@ -89,9 +89,9 @@
       (is (false? (valid-origin origin)) (pr-str origin)))))
 
 (deftest authorization-presentation-pages-are-contained-and-escaped
-  (let [login-page (ns-resolve 'poc-idp.server 'authorization-login-page)
-        decision-page (ns-resolve 'poc-idp.server 'authorization-decision-page)
-        ordinary-login (ns-resolve 'poc-idp.server 'login-form)
+  (let [login-page (ns-resolve 'poc-idp.server.authorization-endpoint 'authorization-login-page)
+        decision-page (ns-resolve 'poc-idp.server.authorization-endpoint 'authorization-decision-page)
+        ordinary-login (ns-resolve 'poc-idp.server.session-endpoint 'login-form)
         realm-id #uuid "00000000-0000-4000-8000-000000000001"
         intent-id #uuid "00000000-0000-4000-8000-000000000002"
         proof "proof<&\"'"
@@ -240,8 +240,8 @@
                                               :body (java.io.ByteArrayInputStream. (.getBytes ^String body "US-ASCII"))})
                                         (catch java.io.UnsupportedEncodingException _ {:status :raised}))))]
                  [@response log]))]
-    (with-redefs-fn {(ns-resolve 'poc-idp.server 'realm-handler)
-                     (fn [_ _ _ request & _]
+    (with-redefs-fn {(ns-resolve 'poc-idp.server.session-endpoint 'handle)
+                     (fn [_ request & _]
                        (swap! seen conj (:form-params request))
                        {:status 200 :headers {} :body "ok"})}
       (fn []
@@ -267,7 +267,7 @@
         (testing "o limite de corpo continua antes da leitura"
           (is (= 413 (:status (first (call :post login unknown (apply str (repeat 8193 "a"))))))))))
     (testing "a mesma exceção vinda do tratamento da rota não vira erro do cliente"
-      (with-redefs-fn {(ns-resolve 'poc-idp.server 'realm-handler)
+      (with-redefs-fn {(ns-resolve 'poc-idp.server.session-endpoint 'handle)
                        (fn [& _] (throw (java.io.UnsupportedEncodingException. "no destino")))}
         (fn []
           (is (contains? #{500 503} (:status (first (call :post login form "email=a"))))))))))
@@ -331,7 +331,7 @@
     @values))
 
 (deftest login-form-escapes-csrf-value-for-html-attribute
-  (let [render-login (ns-resolve 'poc-idp.server 'login-form)
+  (let [render-login (ns-resolve 'poc-idp.server.session-endpoint 'login-form)
         realm-id (java.util.UUID/randomUUID)
         valid (render-login "Realm" realm-id "csrf-safe_123")
         injected (render-login "Realm" realm-id "\" autofocus onfocus=\"run()&<x>")
@@ -690,7 +690,7 @@
 
 (deftest stale-account-authentication-does-not-issue-a-cookie
   (let [realm-id (java.util.UUID/randomUUID)
-        login-post (ns-resolve 'poc-idp.server 'login-post)
+        login-post (ns-resolve 'poc-idp.server.session-endpoint 'login-post)
         response (with-redefs [auth/authenticate! (fn [& _] {:id (java.util.UUID/randomUUID)
                                                              :session_epoch 0
                                                              :auth_epoch 0})
@@ -744,7 +744,7 @@
                                       "blocked@example.test" (.toCharArray "Synthetic-blocked-pass!"))))))))
 
 (deftest delegated-page-parameters-are-scalar-and-capped
-  (let [page-params (ns-resolve 'poc-idp.server 'page-params)]
+  (let [page-params (ns-resolve 'poc-idp.server.admin-endpoint 'page-params)]
     (is (= {:search "" :limit 20 :offset 0} (page-params nil)))
     (is (= {:search "ana" :limit 100 :offset 7} (page-params {"q" " ANA " "limit" "100000" "offset" "7"})))
     (doseq [invalid [{"limit" "0"} {"limit" "-1"} {"limit" "1.5"} {"offset" "-1"} {"offset" "1234567890"}
@@ -813,3 +813,93 @@
                                                   (Logger/getLogger "org.postgresql.core.v3.QueryExecutorImpl")]]
                             (.finest logger driver)
                             (.severe logger driver))))))))))
+
+(defn- exchange
+  "A resposta de um pedido Ring sem banco, com a linha de log dele em :logged."
+  [app request]
+  (let [response (atom nil)
+        log (with-out-str (reset! response (app request)))]
+    (assoc @response :logged (json/read-str log))))
+
+(defn- form-post [uri headers ^String body]
+  {:request-method :post
+   :uri uri
+   :headers (merge {"origin" "https://idp.example.test" "content-type" "application/x-www-form-urlencoded"} headers)
+   :body (java.io.ByteArrayInputStream. (.getBytes body "UTF-8"))})
+
+(defn- outcome [{:keys [status headers logged]}]
+  [status (get headers "content-type") (get logged "status") (get logged "csrf_match")])
+
+(def ^:private html-type "text/html; charset=utf-8")
+(def ^:private text-type "text/plain; charset=utf-8")
+
+(deftest a-post-on-the-authorization-start-is-404-and-logs-no-csrf-indicator
+  (let [app (server/handler nil "https://idp.example.test" true)
+        path (str "/realms/" (java.util.UUID/randomUUID) "/authorize")
+        unknown-charset {"content-type" "application/x-www-form-urlencoded; charset=x-desconhecido"}]
+    (doseq [[label headers body status content-type]
+            [["formulário" {} "csrf=x" 404 html-type]
+             ["o formulário não é lido aqui" unknown-charset "csrf=x" 404 html-type]
+             ["acima do limite comum" {} (apply str (repeat 8193 "a")) 413 text-type]]]
+      (testing label
+        (let [answer (exchange app (form-post path headers body))]
+          (is (contains? (:logged answer) "csrf_match"))
+          (is (= [status content-type status nil] (outcome answer))))))))
+
+(deftest a-uuid-the-routes-refuse-falls-back-to-the-common-policies
+  (let [app (server/handler nil "https://idp.example.test" true)
+        path "/realms/ABCDEFAB-0000-4000-8000-00000000000A/authorize"]
+    (is (= [404 html-type 404 true]
+           (outcome (exchange app {:request-method :get :uri path :headers {}}))))
+    (is (= [404 html-type 404 false]
+           (outcome (exchange app (form-post path {} "csrf=x")))))
+    (is (= [400 text-type 400 false]
+           (outcome (exchange app (form-post path {"content-type" "application/x-www-form-urlencoded; charset=x-desconhecido"}
+                                             "csrf=x")))))
+    (is (= [413 text-type 413 false]
+           (outcome (exchange app (form-post path {} (apply str (repeat 8193 "a")))))))))
+
+(deftest an-unserved-admin-post-is-404-and-still-compares-the-csrf-header
+  (let [app (server/handler nil "https://idp.example.test" true)
+        realm-id (java.util.UUID/randomUUID)
+        path (str "/realms/" realm-id "/admin/qualquer")
+        cookie {"cookie" (str "idp_csrf_" realm-id "=sintetico")}]
+    (doseq [[label headers body expected]
+            [["cabeçalho igual" (assoc cookie "x-csrf-token" "sintetico") "" [404 html-type 404 true]]
+             ["cabeçalho diferente" (assoc cookie "x-csrf-token" "outro") "" [404 html-type 404 false]]
+             ["o campo do formulário não vale na administração" cookie "csrf=sintetico" [404 html-type 404 false]]
+             ["acima do limite comum" cookie (apply str (repeat 8193 "a")) [413 text-type 413 false]]]]
+      (testing label
+        (is (= expected (outcome (exchange app (form-post path headers body)))))))))
+
+(deftest the-end-session-paths-leave-body-and-form-unread-with-any-method
+  (let [app (server/handler nil "https://idp.example.test" true)
+        path (str "/realms/" (java.util.UUID/randomUUID) "/end-session")]
+    (doseq [method [:get :post :put :delete :patch]
+            suffix ["" "/confirm" "/cancel"]]
+      (testing (str method " " suffix)
+        (let [body (java.io.ByteArrayInputStream. (.getBytes (apply str (repeat 8193 "a")) "UTF-8"))
+              answer (exchange app {:request-method method
+                                    :uri (str path suffix)
+                                    :headers {"content-type" "application/x-www-form-urlencoded; charset=x-desconhecido"}
+                                    :body body})]
+          (is (= [404 nil 8193]
+                 [(:status answer) (get (:logged answer) "csrf_match") (.available body)])))))))
+
+(deftest a-recovery-path-judges-the-realm-before-the-method
+  (let [realm-id (java.util.UUID/randomUUID)
+        app (server/handler nil "https://idp.example.test" true)]
+    (doseq [[label realm status message]
+            [["ausente" nil 404 "Realm não encontrado."]
+             ["inativo" {:id realm-id :display_name "Parado" :active false} 403 "Este realm está inativo."]
+             ["ativo" {:id realm-id :display_name "Realm" :active true} 404 "Página não encontrada."]]]
+      (doseq [action ["recovery" "recovery-consume"]
+              method [:get :delete]]
+        (testing (str label " " method " " action)
+          (let [lookups (atom 0)]
+            (with-redefs [realms/find-by-id (fn [& _] (swap! lookups inc) realm)]
+              (let [answer (exchange app {:request-method method
+                                          :uri (str "/realms/" realm-id "/" action)
+                                          :headers {}})]
+                (is (= [status 1] [(:status answer) @lookups]))
+                (is (str/includes? (:body answer) message))))))))))

@@ -6,36 +6,20 @@
   (:require [clojure.data.json :as json]
             [poc-idp.db :as db]
             [poc-idp.oauth.client :as client]
-            [poc-idp.oauth.request :as oauth-request])
+            [poc-idp.oauth.request :as oauth-request]
+            [poc-idp.server.basic :as server-basic])
   (:import [java.io InputStream]
-           [java.net URLDecoder]
            [java.nio.charset StandardCharsets]
-           [java.security MessageDigest]
            [java.sql SQLException]
            [java.time Instant]
-           [java.util Base64 Locale UUID]))
-
-(def ^:private path-pattern #"/realms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/token")
-(def ^:private uuid-pattern #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+           [java.util Locale UUID]))
 
 ;; RFC 9110 §11.4: esquema, espaços e um token68, a única forma das credenciais de Basic e de Bearer.
 (def ^:private authorization-pattern #"(?i)(basic|bearer) +([A-Za-z0-9._~+/-]+=*)")
 (def ^:private challenges {"basic" "Basic realm=\"poc-idp\"" "bearer" "Bearer realm=\"poc-idp\""})
 
-;; Cada parte das credenciais Basic vem em application/x-www-form-urlencoded: ASCII visível, com todo "%" seguido de
-;; dois hexadecimais, porque o URLDecoder aceitaria "%+1".
-(def ^:private form-encoded-pattern #"(?:[!-$&-~]|%[0-9A-Fa-f]{2})+")
-;; O segredo emitido: 32 bytes em base64url sem padding, 43 caracteres, o último com os dois bits baixos em zero.
-(def ^:private secret-pattern #"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
-
 ;; client_secret_post e client_assertion não são aceitos: credencial no corpo é sempre recusada.
 (def ^:private credential-fields ["client_secret" "client_assertion" "client_assertion_type"])
-
-(defn realm-of
-  "O realm de um POST /realms/<uuid>/token, ou nil em qualquer outro pedido."
-  [{:keys [request-method uri]}]
-  (when (= :post request-method)
-    (some-> (re-matches path-pattern (str uri)) second parse-uuid)))
 
 ;; --- respostas --------------------------------------------------------------
 
@@ -90,34 +74,6 @@
   [scheme allowed]
   (assoc-in (refused 401 "invalid_client" allowed) [:headers "www-authenticate"] (challenges scheme)))
 
-(defn- client-uuid [value]
-  (when (and value (re-matches uuid-pattern value))
-    (UUID/fromString value)))
-
-(defn- form-decoded
-  "O componente decodificado, ou nil. size é o tamanho aceito depois de decodificar: em percent-encoding integral são
-  até três caracteres por um. O que passa disso não chega à expressão regular, que empilha um quadro por caractere."
-  [^String part size]
-  (when (and (<= (count part) (* 3 size)) (re-matches form-encoded-pattern part))
-    (URLDecoder/decode part StandardCharsets/ISO_8859_1)))
-
-(defn basic-client
-  "{:client-id uuid :secret-hash bytes} das credenciais Basic, ou nil se não forem o base64 de um UUID e de um segredo
-  na forma emitida. Do segredo só sai o SHA-256 do texto ASCII."
-  [token68]
-  (try
-    (let [pair (String. (.decode (Base64/getDecoder) ^String token68) StandardCharsets/ISO_8859_1)
-          [_ user password] (re-matches #"([^:]*):([^:]*)" pair)
-          ;; UUID canônico: 36 caracteres. Segredo emitido: 43.
-          client-id (some-> user (form-decoded 36) client-uuid)
-          secret (some-> password (form-decoded 43))]
-      (when (and client-id secret (re-matches secret-pattern secret))
-        {:client-id client-id
-         :secret-hash (.digest (MessageDigest/getInstance "SHA-256")
-                               (.getBytes ^String secret StandardCharsets/US_ASCII))}))
-    ;; Fora do alfabeto base64.
-    (catch IllegalArgumentException _ nil)))
-
 (defn- authentication
   "{} sem Authorization, {:basic cliente} com Basic legível, ou a resposta de recusa. Bearer não autentica cliente.
   Outra forma, inclusive cabeçalhos repetidos (que o adaptador junta com vírgula), é 400, e nada do valor volta."
@@ -131,7 +87,7 @@
         "basic" (if (contains? headers "origin")
                   ;; Cliente confidencial é de servidor: com Origin a credencial nem é lida, e não há CORS.
                   (refused 400 "invalid_request" nil)
-                  (if-let [basic (basic-client token68)]
+                  (if-let [basic (server-basic/basic-client token68)]
                     {:basic basic}
                     (challenged "basic" nil)))))))
 
@@ -175,7 +131,7 @@
 (defn- grant-of
   "O grant do resgate. Com Basic, o client_id vem dele e o :secret-hash acompanha."
   [fields basic]
-  (merge {:client-id (client-uuid (fields "client_id"))
+  (merge {:client-id (server-basic/client-uuid (fields "client_id"))
           :redirect-uri (fields "redirect_uri")
           :code (fields "code")
           :code-verifier (fields "code_verifier")
@@ -252,7 +208,7 @@
         (refused 503 "temporarily_unavailable" allowed)))))
 
 (defn handle
-  "Responde um pedido em que realm-of deu realm-id. deps:
+  "Responde um pedido em que routes/token-realm deu realm-id. deps:
 
   :ds :origin (IDP_PUBLIC_ORIGIN)
   :signer-for     (fn [realm-id]) -> issue! do realm, ou nil sem chave configurada
@@ -280,7 +236,7 @@
              :else
              ;; Com Basic não há Origin: authentication já a recusou.
              (let [allowed (when sent
-                             (allowed-origin deps realm-id (client-uuid (fields "client_id")) sent))]
+                             (allowed-origin deps realm-id (server-basic/client-uuid (fields "client_id")) sent))]
                (if (and sent (not allowed))
                  (refused 400 "invalid_request" nil)
                  (guarded correlation allowed #(answer deps realm-id fields basic allowed)))))))))))

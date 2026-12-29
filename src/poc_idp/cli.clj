@@ -387,12 +387,12 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
                           (Thread. (fn []
                                      (server/begin-draining!)
                                      (try
-                                       (.stop instance)
+                                       (server/stop! instance)
                                        (catch Exception _
                                          (emit! "warn" "server_drain_deadline" {"deadline_ms" 5000}))
                                        (finally
                                          (db/close! ds))))))
-        (.join instance))
+        (server/join! instance))
       (let [data (json-value (execute args))]
         (emit! "info" "command_complete"
                (cond-> {"ok" true "data" data}

@@ -7,9 +7,6 @@
             [poc-idp.oauth.request :as oauth-request])
   (:import [java.io IOException InputStream]))
 
-(def ^:private path-pattern
-  #"/realms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/userinfo")
-
 (def ^:private uuid-pattern #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 ;; RFC 9110 §11.1: o esquema é o token do começo. RFC 6750 §2.1: "Bearer" 1*SP b64token, que não é decodificado aqui.
@@ -17,12 +14,6 @@
 (def ^:private bearer-pattern #"(?i)bearer +([A-Za-z0-9._~+/-]+=*)")
 
 (def ^:private challenge "Bearer realm=\"poc-idp\"")
-
-(defn realm-of
-  "O realm de um GET ou POST /realms/<uuid>/userinfo, ou nil em qualquer outro pedido."
-  [{:keys [request-method uri]}]
-  (when (contains? #{:get :post} request-method)
-    (some-> (re-matches path-pattern (str uri)) second parse-uuid)))
 
 ;; --- respostas --------------------------------------------------------------
 
@@ -90,7 +81,7 @@
           (refused 400 "invalid_request"))))))
 
 (defn handle
-  "Responde um pedido em que realm-of deu realm-id. deps:
+  "Responde um pedido em que routes/userinfo-realm deu realm-id. deps:
 
   :ds :origin (IDP_PUBLIC_ORIGIN)
   :signing-keys  o retorno de signing/load-keys, ou nil

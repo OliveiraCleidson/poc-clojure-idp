@@ -11,17 +11,8 @@
            [java.nio.charset StandardCharsets]
            [java.util Arrays]))
 
-(def ^:private path-pattern
-  #"/realms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/end-session(?:/(confirm|cancel))?")
-
 ;; 32 bytes em base64url sem padding, a forma do CSRF que logout-proof aceita. Outro valor de cookie é trocado.
 (def ^:private csrf-pattern #"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
-
-(defn route-of
-  "[realm-id ação] de um dos três caminhos do logout, com qualquer método, ou nil. ação é :start, :confirm ou :cancel."
-  [{:keys [uri]}]
-  (when-let [[_ realm-id action] (re-matches path-pattern (str uri))]
-    [(parse-uuid realm-id) (if action (keyword action) :start)]))
 
 ;; --- respostas --------------------------------------------------------------
 
@@ -201,7 +192,7 @@
 ;; --- entrada ----------------------------------------------------------------
 
 (defn handle
-  "Responde um pedido em que route-of deu route. Sem :proof-key ou sem emissor HTTPS, e em método fora do contrato, é
+  "Responde um pedido em que routes/logout-route deu route. Sem :proof-key ou sem emissor HTTPS, e em método fora do contrato, é
   404 sem ler o corpo. Nos demais o corpo tem o teto de :max-body-bytes, também no GET, que não o interpreta. deps:
 
   :ds :origin (IDP_PUBLIC_ORIGIN) :secure?
