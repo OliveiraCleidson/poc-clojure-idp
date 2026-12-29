@@ -140,7 +140,8 @@
                        "https://attacker.example.test" "null"]]
           (holds (= [400 "invalid_request" nil] (outcome (post wrong))))))
       (testing "outro realm, outra API e outro ambiente não trocam o código"
-        (holds (= [400 "invalid_grant" nil] (outcome (token-post app (:realm neighbour) fields nil))))
+        ;; No outro realm o cliente não existe: a V020 não o distingue de um confidencial sem credencial.
+        (holds (= [401 "invalid_client" nil] (outcome (token-post app (:realm neighbour) fields nil))))
         (holds (= [400 "invalid_request" nil] (outcome (token-post app (:realm neighbour) fields app-origin))))
         (holds (= [400 "invalid_target" app-origin] (outcome (post app-origin {"resource" other-api}))))
         (holds (= [400 "invalid_target" app-origin] (outcome (post app-origin {"resource" other-environment})))))

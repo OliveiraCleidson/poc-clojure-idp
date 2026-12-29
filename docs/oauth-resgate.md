@@ -1,34 +1,35 @@
 # Resgate do código de autorização (OAuth-06 e OAuth-07 parciais, RES-11 parcial)
 
-A V018 e o adaptador `poc-idp.oauth.redemption` trocam, uma única vez, o código da [decisão](oauth-intencao.md) pelos dados que um assinador precisará. O cliente é o público da V008, sem segredo: a prova é o PKCE S256.
+A V018 e o adaptador `poc-idp.oauth.redemption` trocam, uma única vez, o código da [decisão](oauth-intencao.md) pelos dados que um assinador precisará. A prova do código é o PKCE S256; o [cliente confidencial](oauth-confidencial.md) (V020) precisa além disso do segredo dele.
 
-As [rotas do pedido](oauth-intencao.md#rotas) entregam o código e o [endpoint de token](oauth-token.md) chama o resgate; o CORS e a assinatura ficam fora dele. Não há refresh. O runtime não ganha acesso a tabela: só `EXECUTE` em `idp_api.redeem_oauth_code`.
+As [rotas do pedido](oauth-intencao.md#rotas) entregam o código e o [endpoint de token](oauth-token.md) chama o resgate; o CORS e a assinatura ficam fora dele. Não há refresh. O runtime não ganha acesso a tabela: só `EXECUTE` nas entradas do resgate. O adaptador usa `idp_api.redeem_oauth_code_v2`; `idp_api.redeem_oauth_code` fica para o servidor anterior.
 
 ## Contrato
 
-`(redeem! tx realm-id grant)`, com `grant` = `{:client-id uuid :redirect-uri :code :code-verifier :resource}` e `:resource` `nil` quando o pedido não o traz.
+`(redeem! tx realm-id grant)`, com `grant` = `{:client-id uuid :redirect-uri :code :code-verifier :resource}` e `:resource` `nil` quando o pedido não o traz. `:secret-hash`, os 32 bytes do SHA-256 do segredo, entra só quando o pedido traz autenticação; sem ele o cliente tem de ser público. Credencial ilegível é recusada por quem chama e não chega como ausente.
 
 `tx` é a transação `READ COMMITTED` do caso de uso. Conexão em autocommit é recusada (`:transaction-required`), outro isolamento é recusado pelo banco (`25000`) e conexão que possa registrar parâmetros é recusada antes do envio (`:unsafe-database-logging`).
 
 | Retorno | Quando | Efeito |
 | --- | --- | --- |
 | `{:status :ok …}` | primeiro uso, tudo válido | grava o resgate |
-| `{:status :invalid-grant}` | realm, código, cliente, `redirect_uri` ou PKCE divergentes | nenhum |
+| `{:status :invalid-client}` | autenticação que não serve ao cliente: cliente ausente no realm, confidencial sem segredo ou com segredo que não vale, público com segredo | nenhum; o código não é consultado |
+| `{:status :invalid-grant}` | código, cliente, `redirect_uri` ou PKCE divergentes, ou fora da forma | nenhum |
 | `{:status :invalid-grant}` | prova correta e código já trocado, mesmo vencido, com qualquer `resource` | grava a revogação daquele resgate |
 | `{:status :invalid-grant}` | primeiro uso com código vencido, ou sessão, conta, realm, cliente, acesso ou escopos que não sustentam mais a decisão | nenhum |
 | `{:status :invalid-target}` | primeiro uso elegível e `resource` diferente, texto a texto, da audiência autorizada | nenhum: o código não é consumido |
 
-A ordem é a da tabela. A prova de uso do código é realm, cliente, código, URI e PKCE. `resource` não faz parte dela: só restringe o destino, e é a última conferência antes de gravar o resgate. Por isso um alvo errado nunca esconde a revogação de uma repetição nem transforma um código morto em `invalid-target`.
+A ordem é a da tabela, exceto que `client_id`, `redirect_uri`, código ou verifier fora da forma dão `invalid-grant` sem ir ao banco, qualquer que seja a credencial. A prova de uso do código é realm, cliente, código, URI e PKCE, depois da autenticação. `resource` não faz parte dela: só restringe o destino, e é a última conferência antes de gravar o resgate. Por isso um alvo errado nunca esconde a revogação de uma repetição nem transforma um código morto em `invalid-target`.
 
 Com `:ok` vêm, além de `:status`: `:sub` (conta), `:client-id`, `:audience`, `:scopes` (só os consentidos), `:openid?`, `:nonce` (literal, ou `nil`), `:jti` (identificador aleatório da emissão), `:issued-at` (relógio do banco depois da trava) e `:intent-id` (liga a emissão ao resgate).
 
-Ao banco vão `realm`, `client_id`, `redirect_uri`, o SHA-256 do código, o `code_challenge` derivado no processo por `request/s256-challenge` e o `resource`. Código e verifier não saem do processo. Verifier fora de 43 a 128 caracteres não reservados é recusado como recebido, sem aparar.
+Ao banco vão `realm`, `client_id`, o `:secret-hash` ou `NULL`, `redirect_uri`, o SHA-256 do código, o `code_challenge` derivado no processo por `request/s256-challenge` e o `resource`. Código, verifier e segredo não saem do processo. Verifier fora de 43 a 128 caracteres não reservados é recusado como recebido, sem aparar.
 
 ## O que o caso de uso precisa fazer
 
 1. Abrir a transação e chamar `redeem!`.
 2. Em `:ok`, assinar **dentro** dela e confirmar. Se a assinatura falhar, lançar: o `rollback` desfaz o consumo e o código continua valendo até o prazo. Só responder depois do commit.
-3. Em `:invalid-grant`, **confirmar**, sem lançar: é nessa transação que a repetição válida grava a revogação.
+3. Em `:invalid-grant`, **confirmar**, sem lançar: é nessa transação que a repetição válida grava a revogação. `:invalid-target` e `:invalid-client` não gravam nada.
 
 A trava do realm fica com a transação até o fim. A assinatura precisa ser local e rápida, sem E/S de rede.
 
@@ -52,7 +53,7 @@ Tudo é lido depois da trava do realm, com o relógio do banco medido depois da 
 
 A tabela `oauth_redemptions` tem um registro por `intent_id`: identificador da emissão, instante e, depois de uma repetição válida, `revoked_at`. Só a primeira repetição escreve; as seguintes são recusadas sem tocar na linha. Nenhum token é guardado.
 
-Só revoga quem repete a prova de uso: mesmo realm, cliente, código, `redirect_uri` e prova PKCE (o verifier). `resource` não entra nela: a repetição revoga sem ele ou com qualquer valor. Um código interceptado, sem o verifier, não derruba a emissão legítima.
+Só revoga quem repete a prova de uso: mesmo realm, cliente, código, `redirect_uri` e prova PKCE (o verifier); o confidencial, também autenticado. `resource` não entra nela: a repetição revoga sem ele ou com qualquer valor. Um código interceptado, sem o verifier, não derruba a emissão legítima.
 
 ## Privilégios
 

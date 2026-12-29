@@ -17,9 +17,13 @@
     (println line)
     (flush)))
 
-(.setLevel (java.util.logging.Logger/getLogger "org.postgresql") java.util.logging.Level/OFF)
-(.setUseParentHandlers (java.util.logging.Logger/getLogger "org.postgresql") false)
-(.setLevel (java.util.logging.Logger/getLogger "org.postgresql.ssl.PGjdbcHostnameVerifier") java.util.logging.Level/OFF)
+;; O JUL guarda os loggers por referência fraca: sem estas, uma coleta leva junto o nível e o corte de propagação, e o
+;; driver volta a entregar, parâmetros inclusive, ao que a raiz tiver.
+(def ^:private driver-loggers
+  (mapv #(java.util.logging.Logger/getLogger %) ["org.postgresql" "org.postgresql.ssl.PGjdbcHostnameVerifier"]))
+
+(run! #(.setLevel ^java.util.logging.Logger % java.util.logging.Level/OFF) driver-loggers)
+(.setUseParentHandlers ^java.util.logging.Logger (first driver-loggers) false)
 ;; pgJDBC's hostname verifier can retain a JUL logger created before its
 ;; package logger is configured. Keep JUL handlers silent; application events
 ;; use log-json! and remain the only stdout/stderr contract.

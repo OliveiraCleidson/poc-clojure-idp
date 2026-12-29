@@ -1,5 +1,5 @@
 (ns poc-idp.oauth.exchange
-  "Caso de uso da troca do código de autorização (OAuth-06 e OAuth-07 parciais): abre a transação, resgata pela V018 e
+  "Caso de uso da troca do código de autorização (OAuth-06 e OAuth-07 parciais): abre a transação, resgata pela V020 e
   chama o assinador dentro dela. Não valida o pedido HTTP, não assina, não grava token, não registra log e não responde
   HTTP."
   (:require [clojure.data.json :as json]
@@ -74,11 +74,11 @@
   recebidos, mais openid quando pedido, um espaço entre eles, em qualquer ordem. Só o claim scope do JWT de acesso omite
   openid.
 
-  {:status :ok :body json} só depois do commit. {:status :invalid-grant} e {:status :invalid-target} também são
-  confirmados e não chamam issue!. Exception ou AssertionError de issue! (:issuance-failed), resposta incompleta ou
-  com outro scope (:incomplete-issuance), os demais Error e falha do banco lançam: nada é entregue e nada é repetido.
-  Antes do commit o código segue válido; se a falha for no próprio commit, o resultado é desconhecido e uma nova troca
-  pode ser repetição."
+  {:status :ok :body json} só depois do commit. {:status :invalid-grant}, {:status :invalid-target} e
+  {:status :invalid-client} também são confirmados e não chamam issue!. Exception ou AssertionError de issue!
+  (:issuance-failed), resposta incompleta ou com outro scope (:incomplete-issuance), os demais Error e falha do banco
+  lançam: nada é entregue e nada é repetido. Antes do commit o código segue válido; se a falha for no próprio commit, o
+  resultado é desconhecido e uma nova troca pode ser repetição."
   [ds realm-id grant issue!]
   (require-own-transaction! ds)
   (jdbc/with-transaction [tx ds {:isolation :read-committed}]

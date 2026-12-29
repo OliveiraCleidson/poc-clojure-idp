@@ -1,8 +1,8 @@
 # Entrada HTTP da troca do código (OAuth-07, parcial)
 
-`POST /realms/<uuid>/token` troca um código de autorização por token para o cliente público da V008, com PKCE S256. `poc-idp.server.token-endpoint` lê o pedido, decide CORS e traduz o resultado. Quem resgata o código e monta a resposta é `poc-idp.oauth.exchange/exchange!`; quem assina é o `issue!` de `poc-idp.oauth.signing/signer`.
+`POST /realms/<uuid>/token` troca um código de autorização por token, com PKCE S256, para o cliente público e para o [confidencial](oauth-confidencial.md), que se autentica por `client_secret_basic`. `poc-idp.server.token-endpoint` lê o pedido, decide CORS e traduz o resultado. Quem resgata o código e monta a resposta é `poc-idp.oauth.exchange/exchange!`; quem assina é o `issue!` de `poc-idp.oauth.signing/signer`.
 
-**Estado.** Conferido por testes sobre o handler Ring e o PostgreSQL, do `authorize` ao token (`oauth_emission_test.clj`, foco `--oauth-emission-tests`). Não há prova em navegador, com TLS real ou dessa jornada por HTTP na rede. Sem `IDP_SIGNING_KEYS_DIR` toda troca válida responde 503 e nenhum código é consumido.
+**Estado.** Conferido por testes sobre o handler Ring e o PostgreSQL, do `authorize` ao token (`oauth_emission_test.clj`, foco `--oauth-emission-tests`); o confidencial, do código ao token (`oauth_confidential_token_test.clj`, foco `--oauth-confidential-token-tests`). Exige o esquema V020 e a matriz reaplicada. Não há prova em navegador, com TLS real ou dessa jornada por HTTP na rede. Sem `IDP_SIGNING_KEYS_DIR` toda troca válida responde 503 e nenhum código é consumido.
 
 ## Configuração
 
@@ -22,7 +22,7 @@ A recusa é a mesma em todos os casos e não registra caminho, conteúdo, `:reas
 
 | Regra | Recusa |
 | --- | --- |
-| sem cabeçalho `Authorization` | 401 `invalid_client` ou 400 `invalid_request` ([perfil](#cabeçalho-authorization)) |
+| `Authorization` ausente, ou `Basic` legível e sem `Origin` | 401 `invalid_client` ou 400 `invalid_request` ([perfil](#cabeçalho-authorization)) |
 | sem query string, nem vazia | 400 `invalid_request` |
 | `application/x-www-form-urlencoded`, sem charset ou com UTF-8 | 400 `invalid_request` |
 | corpo de até 8192 bytes, lido uma vez | 413 `invalid_request` |
@@ -32,30 +32,44 @@ Parâmetro vazio vale como omitido (RFC 6749 §3.2), inclusive `client_secret`. 
 
 | Campo | Regra | Recusa (400) |
 | --- | --- | --- |
-| `client_secret`, `client_assertion`, `client_assertion_type` | ausentes | `invalid_client` |
+| `client_secret`, `client_assertion`, `client_assertion_type` | ausentes | sem `Basic`: `invalid_client`; com `Basic`: `invalid_request` |
 | `grant_type` | `authorization_code` | ausente: `invalid_request`; outro: `unsupported_grant_type` |
-| `client_id` | UUID em minúsculas, como no `authorize` | `invalid_request` |
+| `client_id` | sem `Basic`: UUID em minúsculas, como no `authorize`; com `Basic`: ausente ou igual ao dele | `invalid_request` |
 | `redirect_uri` | literal, a troca compara | `invalid_request` se ausente |
 | `code`, `code_verifier` | a troca confere | `invalid_request` se ausentes |
 | `resource` | opcional, literal | decidido pela troca |
 
 ## Cabeçalho `Authorization`
 
-O cliente é público e não se autentica: qualquer `Authorization` é recusado antes de query, tipo, corpo e origem, sem ler o cadastro, sem consultar o assinador e sem resgatar o código.
+O cliente confidencial se autentica por `client_secret_basic` (RFC 6749 §2.3.1): `Basic` + base64 de `client_id:segredo`, cada parte em `application/x-www-form-urlencoded`. O `client_id` é o UUID em minúsculas e o segredo, o texto de 43 caracteres base64url sem padding que foi emitido. O cliente público não envia o cabeçalho. O cabeçalho é lido antes de query, tipo e corpo.
 
 | Valor | Status e `error` | `WWW-Authenticate` |
 | --- | --- | --- |
-| `Basic` + espaços + um token68, o esquema em qualquer caixa | 401 `invalid_client` | `Basic realm="poc-idp"` |
+| `Basic` legível, sem `Origin` | segue para o resgate, que autentica | conforme o resultado |
+| `Basic` com `Origin` | 400 `invalid_request` | ausente |
+| `Basic` com um token68 que não dá um `client_id` e um segredo nessa forma | 401 `invalid_client` | `Basic realm="poc-idp"` |
 | `Bearer` + espaços + um token68, o esquema em qualquer caixa | 401 `invalid_client` | `Bearer realm="poc-idp"` |
 | vazio, só o esquema, parâmetros `nome="valor"`, caractere ou espaço fora da forma, mais de um cabeçalho, outro esquema | 400 `invalid_request` | ausente |
 
-O desafio é uma constante: esquema, credencial, parâmetro e valor bruto nunca voltam nem vão ao log, e a credencial não é decodificada. O `realm` do desafio é o do HTTP (RFC 7235), fixo, e não o realm da rota.
+Nenhuma dessas recusas lê o cadastro, consulta o assinador ou resgata o código. O desafio é uma constante: esquema, credencial, parâmetro e valor bruto nunca voltam nem vão ao log. O `realm` do desafio é o do HTTP (RFC 7235), fixo, e não o realm da rota.
+
+Do segredo só o SHA-256 do texto ASCII segue para o resgate, como `:secret-hash`; o texto não sai da leitura do cabeçalho. O assinador não recebe nem o segredo nem o digest, e o resgate só envia o digest depois de conferir que a conexão não registra parâmetros.
+
+Com `Basic`, o corpo não pode trazer outra credencial nem um `client_id` diferente (RFC 6749 §2.3 e §5.2: `invalid_request`). `client_secret` vazio vale como omitido.
+
+O resgate responde `invalid_client` (401, com o desafio `Basic`) quando a autenticação não serve ao cliente: confidencial sem cabeçalho; segredo errado, retirado ou de outro cliente; público com `Basic`; cliente que o realm não tem; confidencial de realm desativado. Nada é consultado sobre o código, consumido ou revogado, e o motivo não se distingue.
+
+**Mudança em relação ao perfil só público:** um `client_id` desconhecido ou de outro realm, sem autenticação, respondia 400 `invalid_grant` e passa a responder 401 `invalid_client`. A V020 não o distingue de um confidencial sem credencial.
+
+`client_id`, `redirect_uri`, `code` ou `code_verifier` fora da forma respondem 400 `invalid_grant` sem ir ao banco, qualquer que seja a credencial.
 
 O RFC 6749 §5.2 pede 401 com o desafio do esquema usado, qualquer que ele seja. Este perfil cumpre isso para `Basic` e `Bearer`; um esquema diferente recebe 400, porque responder 401 com o mesmo nome exigiria repetir texto do pedido. Cabeçalhos `Authorization` repetidos chegam juntos, com vírgula, pelo adaptador do Ring, e caem no 400.
 
+**TLS.** O Jetty daqui fala HTTP: o TLS que protege o cabeçalho é o do proxy à frente dele. A troca exige `IDP_PUBLIC_ORIGIN` HTTPS, mas o servidor não vê por qual transporte o pedido chegou. Não expor a porta fora do proxy.
+
 ## CORS
 
-O pedido é uma requisição simples: não há preflight, e `OPTIONS` continua 404. `authorize` e as demais rotas não ganham CORS.
+Sem `Authorization`, o pedido é uma requisição simples: não há preflight, e `OPTIONS` continua 404. `authorize` e as demais rotas não ganham CORS. Não há CORS para `Basic`: o confidencial troca de servidor para servidor.
 
 - Sem `Origin`, o pedido segue e a resposta não traz `Access-Control-Allow-Origin`.
 - Com `Origin`, ela é conferida **antes** do resgate: uma só, e igual à origem da `redirect_uri` cadastrada (`client/read-client`, V016) para o realm e o `client_id`, por `same-origin?` (esquema e host sem diferenciar caixa, porta padrão equivalente à omitida).
@@ -63,7 +77,7 @@ O pedido é uma requisição simples: não há preflight, e `OPTIONS` continua 4
 - Conferida, a origem volta como veio, também nos erros seguintes e no 503.
 - Nunca há `Access-Control-Allow-Credentials`, e cookies não são lidos.
 
-As recusas anteriores à conferência (`Authorization`, query, tipo, limite, forma do corpo) não trazem CORS: o navegador não deixa a aplicação ler o corpo do erro.
+As recusas anteriores à conferência (`Authorization`, query, tipo, limite, forma do corpo) e as respostas a `Basic` não trazem CORS: o navegador não deixa a aplicação ler o corpo do erro.
 
 A conferência lê o cadastro do momento, fora da transação do resgate (realm desativado não tem cliente). Ela só decide CORS: a troca decide de novo tudo o que autoriza.
 
@@ -76,6 +90,7 @@ Sempre `Content-Type: application/json`, `Cache-Control: no-store`, `Pragma: no-
 | `{:status :ok :body json}` | 200, o `body` como veio |
 | `{:status :invalid-grant}` | 400 `invalid_grant` |
 | `{:status :invalid-target}` | 400 `invalid_target` |
+| `{:status :invalid-client}` | 401 `invalid_client`, `WWW-Authenticate: Basic realm="poc-idp"` |
 | `IDP_PUBLIC_ORIGIN` não HTTPS, ou realm sem chave | 503 `temporarily_unavailable`, troca não chamada |
 | exceção, `Error` que não seja da JVM, ou `:status` desconhecido | 503 `temporarily_unavailable` |
 
@@ -101,21 +116,23 @@ O que escapa da aplicação chega ao Jetty, cuja página padrão (11.0.21) traz 
 | `(token-endpoint/handle deps realm-id request correlation)` | resposta Ring, sem `x-correlation-id`, que o servidor acrescenta |
 | `deps` | `:ds :origin :signer-for :exchange! :same-origin? :form-type? :max-body-bytes` |
 | `(signer-for realm-id)` | o `issue!` do realm, ou `nil` sem chave configurada |
-| `(exchange! ds realm-id grant issue!)` | `{:status :ok :body json}`, `{:status :invalid-grant}` ou `{:status :invalid-target}` |
-| `grant` | `{:client-id UUID :redirect-uri :code :code-verifier :resource}`; `:resource` `nil` se ausente |
+| `(exchange! ds realm-id grant issue!)` | `{:status :ok :body json}`, `{:status :invalid-grant}`, `{:status :invalid-target}` ou `{:status :invalid-client}` |
+| `grant` | `{:client-id UUID :redirect-uri :code :code-verifier :resource}`; `:resource` `nil` se ausente; com `Basic`, também `:secret-hash` (32 bytes) |
 
 O `deps` é montado a cada pedido em `server.clj`.
 
 ## Log
 
-A linha `http_request` traz `status`, `correlation` e `csrf_match` nulo (não há CSRF: não há cookie). `origin_match` compara com a origem do próprio IdP, como nas demais rotas, e por isso é `false` numa troca legítima vinda da aplicação. Uma falha acrescenta `token_failure` com `correlation` e a classe (`internal`, `unsafe_database_logging` ou a do banco). Corpo, código, verifier, cabeçalhos e mensagem de exceção não são registrados.
+A linha `http_request` traz `status`, `correlation` e `csrf_match` nulo (não há CSRF: não há cookie). `origin_match` compara com a origem do próprio IdP, como nas demais rotas, e por isso é `false` numa troca legítima vinda da aplicação. Uma falha acrescenta `token_failure` com `correlation` e a classe (`internal`, `unsafe_database_logging` ou a do banco). Corpo, código, verifier, cabeçalhos, segredo, digest e mensagem de exceção não são registrados.
 
 ## Limites
 
-Não há limite de taxa, refresh token, introspecção nem revogação. A [descoberta e o JWKS](oauth-descoberta.md) são rotas de leitura à parte, sobre as mesmas chaves. O limite do corpo é conferido aqui, para o erro sair em JSON; o servidor não o aplica antes nesta rota.
+Não há limite de taxa, inclusive para tentativas de segredo, `client_credentials`, `client_secret_post`, refresh token, introspecção nem revogação. A [descoberta e o JWKS](oauth-descoberta.md) são rotas de leitura à parte, sobre as mesmas chaves. O limite do corpo é conferido aqui, para o erro sair em JSON; o servidor não o aplica antes nesta rota.
 
 ## Desligar e retirar
 
 Para desligar sem mudar código, remover `IDP_SIGNING_KEYS_DIR` e reiniciar todas as réplicas: a troca responde 503 sem consumir o código, e a [descoberta e o JWKS](oauth-descoberta.md) respondem 404. O `authorize` continua entregando códigos, que vencem sem uso. Tokens já emitidos valem até `exp` para quem só confere a assinatura com o JWKS em cache.
+
+Para voltar o servidor anterior, que não autentica cliente, mantendo a V020, [suspender antes os confidenciais](oauth-confidencial.md#recuo-do-servidor-mantendo-a-v020).
 
 Para retirar o código, remover os registros dos testes nos runners, depois as três rotas e a carga das chaves em `server.clj`, depois `server/token_endpoint.clj` e os testes. Não há migração: a V018 e os resgates gravados permanecem, com [reversão própria](oauth-resgate.md#implantação-e-reversão).

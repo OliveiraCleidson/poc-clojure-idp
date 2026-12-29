@@ -7,7 +7,8 @@
             [poc-idp.oauth.signing :as oauth-signing]
             [poc-idp.server :as server])
   (:import [java.io ByteArrayInputStream]
-           [java.nio.charset StandardCharsets]))
+           [java.nio.charset StandardCharsets]
+           [java.util Base64]))
 
 (def ^:private realm #uuid "00000000-0000-4000-8000-000000000001")
 (def ^:private sentinel "SENTINELA-rota")
@@ -115,6 +116,32 @@
             (is (get (:headers response) "x-correlation-id"))
             (is (not (str/includes? (str (:headers response) (:body response) (:log result)) sentinel)))))))
     (is (zero? @exchanged))))
+
+(deftest basic-goes-through-the-server-and-the-log-carries-nothing-of-it
+  (let [client-secret (str "SENTINELA_segredo-" (apply str (repeat 24 "x")) "A")
+        encoded (.encodeToString (Base64/getEncoder)
+                                 (.getBytes (str "00000000-0000-4000-8000-0000000000aa:" client-secret)
+                                            StandardCharsets/US_ASCII))
+        request (fn [] (assoc-in (token-request form-body) [:headers "authorization"] (str "Basic " encoded)))
+        printed #(str (:headers (:response %)) (:body (:response %)) (:log %))
+        digests (atom [])]
+    (with-redefs-fn {#'oauth-signing/signer (fn [& _] ::issue)
+                     #'oauth-exchange/exchange! (fn [_ds _realm grant _issue!]
+                                                  (swap! digests conj (count (:secret-hash grant)))
+                                                  {:status :invalid-client})}
+      (fn []
+        (let [refused (call (request) ::keys)
+              from-browser (call (assoc-in (request) [:headers "origin"] "https://app.example.test") ::keys)]
+          (is (= [401 "Basic realm=\"poc-idp\""]
+                 [(get-in refused [:response :status])
+                  (get-in refused [:response :headers "www-authenticate"])]))
+          (is (= ["http_request" 401 nil] (mapv (logged refused) ["event" "status" "csrf_match"])))
+          (is (get-in refused [:response :headers "x-correlation-id"]))
+          (is (= 400 (get-in from-browser [:response :status])))
+          (is (nil? (get-in from-browser [:response :headers "access-control-allow-origin"])))
+          (doseq [result [refused from-browser]]
+            (is (true? (not-any? #(str/includes? (printed result) %) [client-secret encoded])))))))
+    (is (= [32] @digests))))
 
 (deftest the-route-answers-its-own-refusals-in-json
   (testing "acima do limite do corpo"

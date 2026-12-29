@@ -1,24 +1,33 @@
 (ns poc-idp.server.token-endpoint
   "Entrada HTTP de POST /realms/<uuid>/token (OAuth-07 parcial): lê o pedido, decide CORS e traduz o resultado da troca.
-  Não lê cookie, não autentica cliente, não resgata e não assina. A troca e o assinador do realm chegam do chamador."
+  De client_secret_basic (RFC 6749 §2.3.1) tira só o client_id e o SHA-256 do segredo: quem autentica o cliente é o
+  resgate. Não lê cookie, não resgata e não assina. A troca e o assinador do realm chegam do chamador."
   (:require [clojure.data.json :as json]
             [poc-idp.db :as db]
             [poc-idp.oauth.client :as client]
             [poc-idp.oauth.request :as oauth-request])
   (:import [java.io InputStream]
+           [java.net URLDecoder]
            [java.nio.charset StandardCharsets]
+           [java.security MessageDigest]
            [java.sql SQLException]
            [java.time Instant]
-           [java.util Locale UUID]))
+           [java.util Base64 Locale UUID]))
 
 (def ^:private path-pattern #"/realms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/token")
 (def ^:private uuid-pattern #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 ;; RFC 9110 §11.4: esquema, espaços e um token68, a única forma das credenciais de Basic e de Bearer.
-(def ^:private authorization-pattern #"(?i)(basic|bearer) +[A-Za-z0-9._~+/-]+=*")
+(def ^:private authorization-pattern #"(?i)(basic|bearer) +([A-Za-z0-9._~+/-]+=*)")
 (def ^:private challenges {"basic" "Basic realm=\"poc-idp\"" "bearer" "Bearer realm=\"poc-idp\""})
 
-;; O cliente é público (V008): qualquer credencial no corpo é recusada.
+;; Cada parte das credenciais Basic vem em application/x-www-form-urlencoded: ASCII visível, com todo "%" seguido de
+;; dois hexadecimais, porque o URLDecoder aceitaria "%+1".
+(def ^:private form-encoded-pattern #"(?:[!-$&-~]|%[0-9A-Fa-f]{2})+")
+;; O segredo emitido: 32 bytes em base64url sem padding, 43 caracteres, o último com os dois bits baixos em zero.
+(def ^:private secret-pattern #"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
+
+;; client_secret_post e client_assertion não são aceitos: credencial no corpo é sempre recusada.
 (def ^:private credential-fields ["client_secret" "client_assertion" "client_assertion_type"])
 
 (defn realm-of
@@ -75,14 +84,55 @@
 
 ;; --- leitura do pedido ------------------------------------------------------
 
-(defn- refused-authorization
-  "RFC 6749 §5.2: quem tentou Basic ou Bearer recebe 401 com o desafio do mesmo esquema. Outra forma, inclusive
-  cabeçalhos repetidos (que o adaptador junta com vírgula), é 400. A credencial não é decodificada e nada volta."
-  [value]
-  (if-let [[_ scheme] (re-matches authorization-pattern (str value))]
-    (assoc-in (refused 401 "invalid_client" nil) [:headers "www-authenticate"]
-              (challenges (.toLowerCase ^String scheme Locale/ROOT)))
-    (refused 400 "invalid_request" nil)))
+(defn- challenged
+  "401 invalid_client com o desafio fixo do esquema (RFC 6749 §5.2)."
+  [scheme allowed]
+  (assoc-in (refused 401 "invalid_client" allowed) [:headers "www-authenticate"] (challenges scheme)))
+
+(defn- client-uuid [value]
+  (when (and value (re-matches uuid-pattern value))
+    (UUID/fromString value)))
+
+(defn- form-decoded
+  "O componente decodificado, ou nil. size é o tamanho aceito depois de decodificar: em percent-encoding integral são
+  até três caracteres por um. O que passa disso não chega à expressão regular, que empilha um quadro por caractere."
+  [^String part size]
+  (when (and (<= (count part) (* 3 size)) (re-matches form-encoded-pattern part))
+    (URLDecoder/decode part StandardCharsets/ISO_8859_1)))
+
+(defn- basic-client
+  "{:client-id uuid :secret-hash bytes} das credenciais Basic, ou nil se não forem o base64 de um UUID e de um segredo
+  na forma emitida. Do segredo só sai o SHA-256 do texto ASCII."
+  [token68]
+  (try
+    (let [pair (String. (.decode (Base64/getDecoder) ^String token68) StandardCharsets/ISO_8859_1)
+          [_ user password] (re-matches #"([^:]*):([^:]*)" pair)
+          ;; UUID canônico: 36 caracteres. Segredo emitido: 43.
+          client-id (some-> user (form-decoded 36) client-uuid)
+          secret (some-> password (form-decoded 43))]
+      (when (and client-id secret (re-matches secret-pattern secret))
+        {:client-id client-id
+         :secret-hash (.digest (MessageDigest/getInstance "SHA-256")
+                               (.getBytes ^String secret StandardCharsets/US_ASCII))}))
+    ;; Fora do alfabeto base64.
+    (catch IllegalArgumentException _ nil)))
+
+(defn- authentication
+  "{} sem Authorization, {:basic cliente} com Basic legível, ou a resposta de recusa. Bearer não autentica cliente.
+  Outra forma, inclusive cabeçalhos repetidos (que o adaptador junta com vírgula), é 400, e nada do valor volta."
+  [{:keys [headers]}]
+  (if-not (contains? headers "authorization")
+    {}
+    (let [[_ scheme token68] (re-matches authorization-pattern (str (get headers "authorization")))]
+      (case (some-> ^String scheme (.toLowerCase Locale/ROOT))
+        nil (refused 400 "invalid_request" nil)
+        "bearer" (challenged "bearer" nil)
+        "basic" (if (contains? headers "origin")
+                  ;; Cliente confidencial é de servidor: com Origin a credencial nem é lida, e não há CORS.
+                  (refused 400 "invalid_request" nil)
+                  (if-let [basic (basic-client token68)]
+                    {:basic basic}
+                    (challenged "basic" nil)))))))
 
 (defn- body-text
   "O corpo, lido uma vez, um caractere por byte; nil acima de limit."
@@ -94,26 +144,16 @@
     ""))
 
 (defn- read-fields
-  "{:fields campos-não-vazios}, ou a resposta de recusa. O corpo só é lido depois de Authorization, query e tipo."
+  "{:fields campos-não-vazios}, ou a resposta de recusa. O corpo só é lido depois de query e tipo."
   [{:keys [form-type? max-body-bytes]} request]
-  (cond
-    (contains? (:headers request) "authorization")
-    (refused-authorization (get (:headers request) "authorization"))
-
-    (or (some? (:query-string request)) (not (form-type? request)))
+  (if (or (some? (:query-string request)) (not (form-type? request)))
     (refused 400 "invalid_request" nil)
-
-    :else
     (if-let [text (body-text request max-body-bytes)]
       ;; read-form recusa o ambíguo antes de qualquer campo vazio ou desconhecido ser posto de lado.
       (if-let [fields (oauth-request/read-form text)]
         {:fields (into {} (remove (comp empty? val)) fields)}
         (refused 400 "invalid_request" nil))
       (refused 413 "invalid_request" nil))))
-
-(defn- client-uuid [value]
-  (when (and value (re-matches uuid-pattern value))
-    (UUID/fromString value)))
 
 (defn- allowed-origin
   "A Origin recebida, se for uma só e a do cadastro deste cliente neste realm; senão nil."
@@ -126,18 +166,28 @@
 
 ;; --- troca ------------------------------------------------------------------
 
-(defn- grant-of [fields]
-  {:client-id (client-uuid (fields "client_id"))
-   :redirect-uri (fields "redirect_uri")
-   :code (fields "code")
-   :code-verifier (fields "code_verifier")
-   :resource (fields "resource")})
+(defn- grant-of
+  "O grant do resgate. Com Basic, o client_id vem dele e o :secret-hash acompanha."
+  [fields basic]
+  (merge {:client-id (client-uuid (fields "client_id"))
+          :redirect-uri (fields "redirect_uri")
+          :code (fields "code")
+          :code-verifier (fields "code_verifier")
+          :resource (fields "resource")}
+         basic))
+
+(defn- conflicting?
+  "Um segundo método de autenticação no corpo, ou client_id diferente do Basic (RFC 6749 §2.3 e §5.2)."
+  [fields basic]
+  (boolean (or (some fields credential-fields)
+               (some-> (fields "client_id") (not= (str (:client-id basic)))))))
 
 (defn- answer
-  [{:keys [ds origin signer-for exchange!]} realm-id fields allowed]
-  (let [{:keys [client-id redirect-uri code code-verifier] :as grant} (grant-of fields)
+  [{:keys [ds origin signer-for exchange!]} realm-id fields basic allowed]
+  (let [{:keys [client-id redirect-uri code code-verifier] :as grant} (grant-of fields basic)
         grant-type (fields "grant_type")]
     (cond
+      (and basic (conflicting? fields basic)) (refused 400 "invalid_request" allowed)
       (some fields credential-fields) (refused 400 "invalid_client" allowed)
       (nil? grant-type) (refused 400 "invalid_request" allowed)
       (not= "authorization_code" grant-type) (refused 400 "unsupported_grant_type" allowed)
@@ -150,7 +200,8 @@
           (case status
             :ok (reply 200 body allowed)
             :invalid-grant (refused 400 "invalid_grant" allowed)
-            :invalid-target (refused 400 "invalid_target" allowed)))
+            :invalid-target (refused 400 "invalid_target" allowed)
+            :invalid-client (challenged "basic" allowed)))
         (refused 503 "temporarily_unavailable" allowed)))))
 
 (defn handle
@@ -159,7 +210,7 @@
   :ds :origin (IDP_PUBLIC_ORIGIN)
   :signer-for     (fn [realm-id]) -> issue! do realm, ou nil sem chave configurada
   :exchange!      (fn [ds realm-id grant issue!]) -> {:status :ok :body json} | {:status :invalid-grant}
-                  | {:status :invalid-target}
+                  | {:status :invalid-target} | {:status :invalid-client}
   :same-origin?   (fn [uri-cadastrada origin-recebida])
   :form-type?     (fn [request]) -> urlencoded em UTF-8
   :max-body-bytes limite do corpo"
@@ -167,12 +218,16 @@
   (guarded
    correlation nil
    (fn []
-     (let [{:keys [fields] :as outcome} (read-fields deps request)]
-       (if-not fields
-         outcome
-         (let [sent (get-in request [:headers "origin"])
-               allowed (when sent
-                         (allowed-origin deps realm-id (client-uuid (fields "client_id")) sent))]
-           (if (and sent (not allowed))
-             (refused 400 "invalid_request" nil)
-             (guarded correlation allowed #(answer deps realm-id fields allowed)))))))))
+     (let [{:keys [basic] :as identified} (authentication request)]
+       (if (:status identified)
+         identified
+         (let [{:keys [fields] :as outcome} (read-fields deps request)]
+           (if-not fields
+             outcome
+             ;; Com Basic não há Origin: authentication já a recusou.
+             (let [sent (get-in request [:headers "origin"])
+                   allowed (when sent
+                             (allowed-origin deps realm-id (client-uuid (fields "client_id")) sent))]
+               (if (and sent (not allowed))
+                 (refused 400 "invalid_request" nil)
+                 (guarded correlation allowed #(answer deps realm-id fields basic allowed)))))))))))

@@ -99,6 +99,13 @@ BEGIN
         GRANT EXECUTE ON FUNCTION idp_api.revoke_oauth_grant(uuid, bytea, uuid, uuid) TO idp_runtime;
     END IF;
 
+    -- V020: a web resgata também pela entrada que autentica o cliente; o núcleo fica com o dono. A gestão de
+    -- credencial é do operador e a concessão dela vem da migração.
+    IF to_regprocedure('idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)
+            TO idp_runtime;
+    END IF;
+
     -- O provisionador insere exatamente nas quatro colunas. Excesso conta o que herda, o que vem de PUBLIC e o
     -- que pode assumir por vínculo. A matriz não revoga concessão feita a terceiros: recusa.
     SELECT string_agg(a.attname, ', ' ORDER BY a.attnum) INTO v_wrong
@@ -153,10 +160,11 @@ BEGIN
         RAISE EXCEPTION 'grants: recuperação de senha: %', v_wrong USING ERRCODE = '42501';
     END IF;
 
-    -- V016 a V019: a leitura do cliente, a intenção, o resgate e as concessões são só do runtime: nenhum outro login
+    -- V016 a V020: a leitura do cliente, a intenção, o resgate e as concessões são só do runtime: nenhum outro login
     -- os alcança, por herança ou SET ROLE, e eles não se somam à autoridade de outro serviço.
     SELECT string_agg(DISTINCT CASE p.proname WHEN 'read_oauth_client' THEN 'leitura OAuth'
                                               WHEN 'redeem_oauth_code' THEN 'resgate OAuth'
+                                              WHEN 'redeem_oauth_code_v2' THEN 'resgate OAuth'
                                               WHEN 'list_oauth_grants' THEN 'concessão OAuth'
                                               WHEN 'revoke_oauth_grant' THEN 'concessão OAuth'
                                               ELSE 'intenção OAuth' END
@@ -166,7 +174,8 @@ BEGIN
       JOIN pg_roles r ON pg_has_role(r.oid, held.oid, 'MEMBER')
      WHERE p.pronamespace = to_regnamespace('idp_api')
        AND p.proname IN ('read_oauth_client', 'open_oauth_intent', 'prepare_oauth_intent', 'consume_oauth_login_proof',
-                         'decide_oauth_intent', 'redeem_oauth_code', 'list_oauth_grants', 'revoke_oauth_grant')
+                         'decide_oauth_intent', 'redeem_oauth_code', 'redeem_oauth_code_v2', 'list_oauth_grants',
+                         'revoke_oauth_grant')
        AND NOT r.rolsuper AND r.rolname <> 'idp_migrator'
        AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
             OR EXISTS (SELECT 1 FROM pg_roles g
@@ -174,6 +183,25 @@ BEGIN
                           AND pg_has_role(r.oid, g.oid, 'MEMBER')));
     IF v_wrong IS NOT NULL THEN
         RAISE EXCEPTION 'grants: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V020: o núcleo do resgate é só do dono, em guarda própria, fora das entradas do runtime. Recusa concessão a
+    -- qualquer outro papel ou a PUBLIC e quem alcança o dono; superusuários e idp_migrator são a manutenção confiável.
+    SELECT string_agg(s.name, ', ' ORDER BY s.name) INTO v_wrong
+      FROM (SELECT COALESCE(r.rolname::text, 'PUBLIC') AS name
+              FROM pg_proc p
+             CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+              LEFT JOIN pg_roles r ON r.oid = a.grantee
+             WHERE p.oid = to_regprocedure('idp_api.redeem_oauth_code_core(uuid, uuid, text, bytea, text, text)')
+               AND a.grantee <> p.proowner
+             UNION
+            SELECT r.rolname::text
+              FROM pg_proc p
+              JOIN pg_roles r ON pg_has_role(r.oid, p.proowner, 'MEMBER')
+             WHERE p.oid = to_regprocedure('idp_api.redeem_oauth_code_core(uuid, uuid, text, bytea, text, text)')
+               AND r.oid <> p.proowner AND NOT r.rolsuper AND r.rolname <> 'idp_migrator') AS s;
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: núcleo do resgate: EXECUTE além do dono: %', v_wrong USING ERRCODE = '42501';
     END IF;
 
     -- V017 a V019: nenhum serviço nem PUBLIC acessa a intenção, o consentimento, o resgate ou a auditoria da
@@ -199,16 +227,62 @@ BEGIN
         RAISE EXCEPTION 'grants: %', v_wrong USING ERRCODE = '42501';
     END IF;
 
-    -- V017 a V019: o dono da API não faz manutenção da intenção, do consentimento, do resgate nem da auditoria.
+    -- V017 a V020: o dono da API não faz manutenção da intenção, do consentimento, do resgate, da auditoria nem da
+    -- credencial.
     SELECT string_agg(DISTINCT t.name, ', ') INTO v_wrong
       FROM pg_roles r JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
      CROSS JOIN (VALUES ('oauth_intents', to_regclass('public.oauth_intents')),
                         ('oauth_consents', to_regclass('public.oauth_consents')),
                         ('oauth_redemptions', to_regclass('public.oauth_redemptions')),
-                        ('oauth_grant_revocations', to_regclass('public.oauth_grant_revocations'))) AS t(name, relation)
+                        ('oauth_grant_revocations', to_regclass('public.oauth_grant_revocations')),
+                        ('oauth_client_credentials', to_regclass('public.oauth_client_credentials')))
+                   AS t(name, relation)
      WHERE r.rolname = 'idp_api_owner' AND has_table_privilege(held.oid, t.relation, v_maintain);
     IF v_wrong IS NOT NULL THEN
         RAISE EXCEPTION 'grants: privilégio excessivo de MAINTAIN em %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V020: a gestão de credencial não fica ao alcance da web nem dos emissores, por herança ou SET ROLE.
+    SELECT string_agg(DISTINCT r.rolname::text, ', ') INTO v_wrong
+      FROM pg_proc p
+      JOIN pg_roles held ON has_function_privilege(held.oid, p.oid, 'EXECUTE')
+      JOIN pg_roles r ON pg_has_role(r.oid, held.oid, 'MEMBER')
+     WHERE p.pronamespace = to_regnamespace('idp_api')
+       AND p.proname IN ('add_oauth_client_credential', 'retire_oauth_client_credential')
+       AND NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+       AND EXISTS (SELECT 1 FROM pg_roles g
+                    WHERE g.rolname::text IN (v_runtime, 'idp_mailer', 'idp_recovery_issuer')
+                      AND pg_has_role(r.oid, g.oid, 'MEMBER'));
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: credencial OAuth: gestão ao alcance de %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V020: o verificador é só do dono da API. O operador lê o resto, sem repasse; nenhum outro serviço nem PUBLIC
+    -- acessa a tabela.
+    SELECT string_agg(DISTINCT s.label, ', ') INTO v_wrong
+      FROM (SELECT 'PUBLIC'::text AS label, 'public'::name AS held, false AS diagnosis
+            UNION ALL
+            SELECT r.rolname::text, h.rolname,
+                   pg_has_role(r.oid, 'idp_operator', 'MEMBER') AND NOT pg_has_role(r.oid, 'idp_runtime', 'MEMBER')
+                   AND NOT COALESCE(pg_has_role(r.oid, to_regrole('idp_mailer'), 'MEMBER'), false)
+                   AND NOT COALESCE(pg_has_role(r.oid, to_regrole('idp_recovery_issuer'), 'MEMBER'), false)
+              FROM pg_roles r JOIN pg_roles h ON pg_has_role(r.oid, h.oid, 'MEMBER')
+             WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+               AND EXISTS (SELECT 1 FROM pg_roles g
+                            WHERE (g.rolname IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
+                                   OR g.rolname::text = v_runtime)
+                              AND pg_has_role(r.oid, g.oid, 'MEMBER'))) s
+     WHERE EXISTS (SELECT 1 FROM pg_attribute a
+                    CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p
+                    WHERE a.attrelid = to_regclass('public.oauth_client_credentials')
+                      AND a.attnum > 0 AND NOT a.attisdropped
+                      AND has_column_privilege(s.held, a.attrelid, a.attnum, p)
+                      AND (has_column_privilege(s.held, a.attrelid, a.attnum, p || ' WITH GRANT OPTION')
+                           OR NOT (p = 'SELECT' AND s.diagnosis AND a.attname <> 'secret_hash')))
+        OR has_table_privilege(s.held, to_regclass('public.oauth_client_credentials'), 'DELETE, TRUNCATE, TRIGGER')
+        OR has_table_privilege(s.held, to_regclass('public.oauth_client_credentials'), v_maintain);
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: credencial OAuth: acesso direto de %', v_wrong USING ERRCODE = '42501';
     END IF;
 
     -- V008: o runtime lê o cliente só pela função; nem direto, nem por coluna, PUBLIC, herança ou SET ROLE.

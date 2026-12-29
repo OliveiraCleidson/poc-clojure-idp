@@ -177,6 +177,8 @@
                           ["challenge no lugar do verifier" fx {:code-verifier challenge}]
                           ["verifier ausente" fx {:code-verifier nil}]
                           ["realm vizinho" neighbour {}]]
+          ;; Cliente que o realm não tem: a V020 responde invalid_client antes de olhar o código.
+          unknown-client #{"cliente de outro realm" "cliente inexistente" "realm vizinho"}
           wrong-resources ["https://api.example.test/outra" (str audience "/") (str audience " ") ""
                            (str audience "\u0000")]
           wrong-bindings-refused
@@ -184,7 +186,8 @@
             (let [before (redemptions fx)]
               (doseq [[label realm changes] wrong-bindings
                       resource [nil audience "https://api.example.test/outra"]]
-                (is (= :invalid-grant (:status (redeem runtime-ds realm (merge grant changes {:resource resource}))))
+                (is (= (if (unknown-client label) :invalid-client :invalid-grant)
+                       (:status (redeem runtime-ds realm (merge grant changes {:resource resource}))))
                     (str label " / " (some? resource))))
               (check "nada mudou" (= before (redemptions fx)))))]
       (testing "antes do primeiro uso, o alvo errado também não consome"

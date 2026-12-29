@@ -12,7 +12,8 @@
             [poc-idp.resources :as resources]
             [poc-idp.server :as server]
             [poc-idp.test-support :as test-support]
-            [poc-idp.user-contract :as user-contract]))
+            [poc-idp.user-contract :as user-contract])
+  (:import [java.util.logging Handler Level LogRecord Logger]))
 
 (deftest email-normalization-and-validation
   (testing "trims and lowercases valid addresses"
@@ -741,3 +742,55 @@
     (is (= :session-invalid
            (try (attempt) nil
                 (catch clojure.lang.ExceptionInfo exception (:code (ex-data exception))))))))
+
+(defn- reached
+  "Para cada sentinela, se chegou a um handler novo na raiz, com a raiz em ALL, enquanto f rodava. Mensagem alheia é
+  descartada já no publish e só saem booleanos: uma falha não despeja log no relatório."
+  [sentinels f]
+  (let [wanted (set sentinels)
+        seen (atom #{})
+        root (Logger/getLogger "")
+        level (.getLevel root)
+        handler (proxy [Handler] []
+                  (publish [record]
+                    (let [message (.getMessage ^LogRecord record)]
+                      (when (contains? wanted message)
+                        (swap! seen conj message))))
+                  (flush [])
+                  (close []))]
+    (try
+      (.setLevel handler Level/ALL)
+      (.addHandler root handler)
+      (.setLevel root Level/ALL)
+      (f)
+      (mapv #(contains? @seen %) sentinels)
+      (finally
+        (.removeHandler root handler)
+        (.setLevel root level)))))
+
+;; A referência que db guarda é o que mantém a configuração: o JUL segura os loggers só por referência fraca.
+(deftest the-jdbc-driver-stays-silent
+  (let [held (some-> (ns-resolve 'poc-idp.db 'driver-loggers) deref)
+        package (Logger/getLogger "org.postgresql")
+        verifier (Logger/getLogger "org.postgresql.ssl.PGjdbcHostnameVerifier")]
+    (testing "db guarda o logger do pacote, o mesmo que o JUL devolve"
+      (is (some? (first held)))
+      (is (identical? package (first held))))
+    (testing "e o do verificador de hostname"
+      (is (some? (second held)))
+      (is (identical? verifier (second held))))
+    (testing "os dois desligados, e o do pacote sem propagação"
+      (is (= Level/OFF (.getLevel package)))
+      (is (= Level/OFF (.getLevel verifier)))
+      (is (false? (.getUseParentHandlers package))))
+    (testing "o logger da aplicação é visto; o driver, em nenhum nível"
+      (let [application (str "sentinela-aplicacao-" (random-uuid))
+            driver (str "sentinela-driver-" (random-uuid))]
+        (is (= [true false]
+               (reached [application driver]
+                        (fn []
+                          (.finest (Logger/getLogger "controle.aplicacao") application)
+                          (doseq [^Logger logger [package verifier
+                                                  (Logger/getLogger "org.postgresql.core.v3.QueryExecutorImpl")]]
+                            (.finest logger driver)
+                            (.severe logger driver))))))))))

@@ -331,7 +331,8 @@
                                 "api_resource_scopes" []
                                 "client_scope_sets" ["id" "realm_id" "application_id" "client_id" "resource_id"]
                                 "client_scope_set_items" ["set_id" "realm_id" "resource_id" "scope"]
-                                "application_clients" ["id" "realm_id" "application_id" "redirect_uri"]}]
+                                "application_clients" ["id" "realm_id" "application_id" "redirect_uri" "client_type"
+                                                       "suspended_at"]}]
         (is (= (set (for [column readable] [column "SELECT"]))
                (set (map (juxt :column_name :privilege)
                          (it/independent-query "SELECT a.attname::text AS column_name, p AS privilege FROM pg_attribute a CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p WHERE a.attrelid = ?::regclass AND a.attnum > 0 AND NOT a.attisdropped AND has_column_privilege('idp_api_owner', a.attrelid, a.attnum, p)"

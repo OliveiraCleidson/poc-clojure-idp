@@ -28,7 +28,7 @@ Com `issuer` = `<IDP_PUBLIC_ORIGIN>/realms/<uuid>`:
 | `response_types_supported`, `response_modes_supported` | `["code"]`, `["query"]` |
 | `grant_types_supported` | `["authorization_code"]` |
 | `code_challenge_methods_supported` | `["S256"]` |
-| `token_endpoint_auth_methods_supported` | `["none"]` |
+| `token_endpoint_auth_methods_supported` | `["none", "client_secret_basic"]` |
 | `subject_types_supported` | `["public"]` |
 | `id_token_signing_alg_values_supported` | `["RS256"]` |
 | `scopes_supported` | `["openid"]` |

@@ -422,7 +422,9 @@
                 (bootstrap! database login)
                 (is (migrate! database (url-of database (str "options=-c%20idp.runtime_login%3D" login))))
                 (is (= [{:allowed true}]
-                       (d/query root "SELECT has_function_privilege(?, 'idp_api.accept_invite(uuid, uuid, text, uuid)', 'EXECUTE') AS allowed" login))))
+                       (d/query root "SELECT has_function_privilege(?, 'idp_api.accept_invite(uuid, uuid, text, uuid)', 'EXECUTE') AS allowed" login)))
+                (is (= [{:allowed true}]
+                       (d/query root "SELECT has_function_privilege(?, 'idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)', 'EXECUTE') AS allowed" login))))
               (testing "sem a configuração, os parâmetros de log não bastam para o aceite"
                 (let [[state message] (failure #(migrate! database))]
                   (is (= "42501" state))
@@ -680,6 +682,7 @@
                 "REVOKE EXECUTE ON FUNCTION idp_api.consume_oauth_login_proof(uuid, uuid, bytea, bytea) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.decide_oauth_intent(uuid, uuid, bytea, bytea, bytea, boolean, bytea) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.list_oauth_grants(uuid, bytea) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.revoke_oauth_grant(uuid, bytea, uuid, uuid) FROM idp_runtime")
           (doseq [[label login bootstrap-state migrate-state]
@@ -690,8 +693,10 @@
               (doseq [[path expected apply!]
                       [["bootstrap" bootstrap-state #(bootstrap! database login)]
                        ["migrate" migrate-state #(migrate! database (configured-url login))]]]
-                (let [[state _] (failure apply!)]
+                (let [[state message] (failure apply!)
+                      pela-acl? (str/includes? (str message) (str "ACL inesperada em accept_invite: " login))]
                   (is (= expected state) (str label ", " path))
+                  (is pela-acl? (str label ", " path ", recusa pela ACL do aceite"))
                   (is (= before (d/query root boundary-state)) (str label ", " path ", catálogo preservado"))))
               (sql! root (str "REVOKE EXECUTE ON FUNCTION " accept " FROM " login))))
           (testing "login alternativo com ACL própria permanece válido após os dois caminhos"
@@ -704,7 +709,11 @@
               (is (= [{:allowed true}]
                      (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" alternate accept)))
               (is (= [{:allowed false}]
-                     (d/query root "SELECT has_function_privilege('idp_runtime', ?, 'EXECUTE') AS allowed" logout)))))))
+                     (d/query root "SELECT has_function_privilege('idp_runtime', ?, 'EXECUTE') AS allowed" logout)))
+              (is (= [{:allowed false}]
+                     (d/query root "SELECT has_function_privilege('idp_runtime', ?, 'EXECUTE') AS allowed"
+                              "idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)"))
+                  "o login anterior não fica com a troca nova")))))
       (finally
         (with-open [root (d/superuser)]
           (sql! root

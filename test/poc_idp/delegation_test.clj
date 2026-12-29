@@ -605,7 +605,15 @@
                         (columns "application_access_events" "INSERT"
                                  ["realm_id" "application_id" "user_id" "action" "changed" "actor_role"
                                   "connection_role" "correlation" "invitation_id"])
-                        (columns "application_clients" "SELECT" ["id" "realm_id" "application_id" "redirect_uri"])
+                        (columns "application_clients" "SELECT"
+                                 ["id" "realm_id" "application_id" "redirect_uri" "client_type" "suspended_at"])
+                        (columns "oauth_client_credentials" "SELECT"
+                                 ["id" "realm_id" "application_id" "client_id" "slot" "secret_hash" "retired_at"])
+                        (columns "oauth_client_credentials" "INSERT"
+                                 ["id" "realm_id" "application_id" "client_id" "slot" "secret_hash" "actor_role"
+                                  "connection_role" "correlation" "created_at"])
+                        (columns "oauth_client_credentials" "UPDATE"
+                                 ["retired_at" "retired_actor_role" "retired_connection_role" "retire_correlation"])
                         (columns "api_resources" "SELECT" ["id" "realm_id" "resource_key" "environment" "audience_uri"])
                         (columns "client_scope_sets" "SELECT" ["id" "realm_id" "application_id" "client_id" "resource_id"])
                         (columns "client_scope_set_items" "SELECT" ["set_id" "realm_id" "resource_id" "scope"])])
@@ -624,7 +632,12 @@
                        [(columns "realm_sessions" "SELECT" ["realm_id" "user_id"])
                         (columns "applications" "INSERT" ["id" "realm_id" "name" "responsible_user_id"])
                         (columns "application_registrations" "INSERT" ["realm_id" "application_id" "correlation"])
-                        (columns "application_clients" "INSERT" ["id" "realm_id" "application_id" "redirect_uri"])
+                        (columns "application_clients" "INSERT"
+                                 ["id" "realm_id" "application_id" "redirect_uri" "client_type"])
+                        (columns "oauth_client_credentials" "SELECT"
+                                 ["id" "realm_id" "application_id" "client_id" "slot" "actor_role" "connection_role"
+                                  "correlation" "created_at" "retired_at" "retired_actor_role"
+                                  "retired_connection_role" "retire_correlation"])
                         (columns "application_client_registrations" "INSERT" ["realm_id" "application_id" "client_id" "correlation"])
                         (columns "application_access_events" "INSERT"
                                  ["realm_id" "application_id" "user_id" "action" "changed" "correlation"])
@@ -649,16 +662,18 @@
         (doseq [role ["idp_runtime" "idp_admin" "idp_cli_operator"]]
           (is (= [{:owner false}] (query root "SELECT pg_has_role(?, 'idp_api_owner', 'MEMBER') AS owner" role)) role))
         (is (= [{:operator false}] (query root "SELECT pg_has_role('idp_runtime', 'idp_operator', 'MEMBER') AS operator"))))
-      (testing "só as vinte e três funções privilegiadas, sem PUBLIC e com search_path fixo"
+      (testing "só as vinte e sete funções privilegiadas, sem PUBLIC e com search_path fixo"
         (is (= (mapv (fn [name] {:proname name :owner "idp_api_owner" :prosecdef true :provolatile "v"
                                  :config "search_path=pg_catalog, pg_temp"})
-                     ["accept_invite" "account_write" "change_password" "check_password_recovery"
+                     ["accept_invite" "account_write" "add_oauth_client_credential" "change_password"
+                      "check_password_recovery"
                       "claim_invitation_delivery" "claim_password_recovery" "consume_oauth_login_proof"
                       "consume_password_recovery" "decide_oauth_intent" "finish_invitation_delivery"
                       "finish_password_recovery" "list_oauth_grants" "logout_all" "oauth_grant_eligible"
                       "oauth_scope_mark" "open_oauth_intent"
                       "prepare_oauth_intent" "prepare_password_recovery" "read_oauth_client"
-                      "redeem_oauth_code" "request_password_recovery" "retry_invitation_delivery" "revoke_oauth_grant"])
+                      "redeem_oauth_code" "redeem_oauth_code_core" "redeem_oauth_code_v2" "request_password_recovery"
+                      "retire_oauth_client_credential" "retry_invitation_delivery" "revoke_oauth_grant"])
                (query root "SELECT proname::text, proowner::regrole::text AS owner, prosecdef, provolatile::text, array_to_string(proconfig, ';') AS config FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace ORDER BY 1")))
         (is (= {"account_write" #{"idp_api_owner" "idp_operator" "idp_runtime"}
                 "accept_invite" #{"idp_api_owner" "idp_runtime"}
@@ -682,7 +697,11 @@
                 "redeem_oauth_code" #{"idp_api_owner" "idp_runtime"}
                 "oauth_grant_eligible" #{"idp_api_owner"}
                 "list_oauth_grants" #{"idp_api_owner" "idp_runtime"}
-                "revoke_oauth_grant" #{"idp_api_owner" "idp_runtime"}}
+                "revoke_oauth_grant" #{"idp_api_owner" "idp_runtime"}
+                "redeem_oauth_code_core" #{"idp_api_owner"}
+                "redeem_oauth_code_v2" #{"idp_api_owner" "idp_runtime"}
+                "add_oauth_client_credential" #{"idp_api_owner" "idp_operator"}
+                "retire_oauth_client_credential" #{"idp_api_owner" "idp_operator"}}
                (update-vals (group-by :proname (query root "SELECT p.proname::text, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.pronamespace = 'idp_api'::regnamespace"))
                             #(set (map :grantee %))))))
       (testing "escrita direta e SET ROLE negados"

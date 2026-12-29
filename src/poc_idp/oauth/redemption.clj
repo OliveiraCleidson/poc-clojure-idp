@@ -1,6 +1,7 @@
 (ns poc-idp.oauth.redemption
-  "Resgate do código de autorização (OAuth-06 e OAuth-07 parciais, RES-11 parcial), pela função da V018. Só o digest
-  do código e o S256 do verifier vão ao banco. Não abre transação, não assina nem grava token e não responde HTTP."
+  "Resgate do código de autorização (OAuth-06 e OAuth-07 parciais, RES-11 parcial), pela função da V020, que autentica
+  o cliente confidencial e aplica as regras da V018. Do código e do segredo do cliente só vão ao banco os digests, e do
+  verifier o S256. Não abre transação, não assina nem grava token e não responde HTTP."
   (:require [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs]
             [poc-idp.db :as db]
@@ -27,14 +28,17 @@
 (defn redeem!
   "Troca o código na transação tx do chamador (READ COMMITTED), que fica com a trava do realm até o fim. grant é o
   que o cliente enviou: {:client-id uuid :redirect-uri :code :code-verifier :resource}, com :resource nil quando
-  ausente.
+  ausente, e :secret-hash, os 32 bytes do SHA-256 do segredo, só quando o pedido traz autenticação. Sem ela o cliente
+  tem de ser público. Uma credencial ilegível é recusada por quem chama: nunca chega aqui como ausente.
 
   {:status :ok :sub :client-id :audience :scopes :openid? :nonce :jti :issued-at :intent-id}: o chamador assina dentro
   de tx e só responde depois do commit; lançar antes dele desfaz o consumo. :intent-id liga a emissão ao resgate.
   {:status :invalid-grant}: confirmar tx, porque a repetição com a prova correta, com qualquer resource, grava a
   revogação nela.
-  {:status :invalid-target}: primeiro uso elegível com resource diferente da audiência autorizada; nada muda."
-  [^Connection tx realm-id {:keys [client-id redirect-uri code code-verifier resource]}]
+  {:status :invalid-target}: primeiro uso elegível com resource diferente da audiência autorizada; nada muda.
+  {:status :invalid-client}: a autenticação não serve ao cliente; o código nem é consultado. client_id, redirect_uri,
+  code ou verifier fora da forma respondem :invalid-grant antes dela, sem ir ao banco."
+  [^Connection tx realm-id {:keys [client-id redirect-uri code code-verifier resource secret-hash]}]
   (when (.getAutoCommit tx)
     (throw (ex-info "O resgate exige a transação do chamador" {:code :transaction-required})))
   (let [challenge (request/s256-challenge code-verifier)]
@@ -49,9 +53,9 @@
                    tx
                    [(str "SELECT redemption_status, redemption_intent, redemption_issuance, redemption_issued_at, "
                          "redemption_subject, redemption_client, redemption_audience, redemption_scopes, "
-                         "redemption_openid, redemption_nonce FROM idp_api.redeem_oauth_code("
-                         "?::uuid, ?::uuid, ?::text, ?::bytea, ?::text, ?::text)")
-                    realm-id client-id redirect-uri (digest code) challenge
+                         "redemption_openid, redemption_nonce FROM idp_api.redeem_oauth_code_v2("
+                         "?::uuid, ?::uuid, ?::bytea, ?::text, ?::bytea, ?::text, ?::text)")
+                    realm-id client-id secret-hash redirect-uri (digest code) challenge
                     ;; Um resource que nenhuma audiência pode ter segue como "": o banco decide quando ele importa.
                     (when (some? resource) (or (stored-uri resource) ""))]
                    {:builder-fn rs/as-unqualified-lower-maps})]
@@ -67,4 +71,5 @@
                   :issued-at (.toInstant ^Timestamp (:redemption_issued_at row))
                   :intent-id (:redemption_intent row)}
             "invalid_target" {:status :invalid-target}
+            "invalid_client" {:status :invalid-client}
             "invalid_grant" invalid-grant))))))

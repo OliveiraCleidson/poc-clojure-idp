@@ -36,6 +36,10 @@
   clojure -M -m poc-idp.cli app get <realm-uuid> <app-uuid>
   clojure -M -m poc-idp.cli client create <realm-uuid> <app-uuid> <redirect-uri>
   clojure -M -m poc-idp.cli client get <realm-uuid> <app-uuid> <client-uuid>
+  clojure -M -m poc-idp.cli client create-confidential <realm-uuid> <app-uuid> <redirect-uri>
+  clojure -M -m poc-idp.cli client add-credential <realm-uuid> <app-uuid> <client-uuid> <arquivo-novo>
+  clojure -M -m poc-idp.cli client list-credentials <realm-uuid> <app-uuid> <client-uuid>
+  clojure -M -m poc-idp.cli client retire-credential <realm-uuid> <app-uuid> <client-uuid> <credencial-uuid>
   clojure -M -m poc-idp.cli resource create <realm-uuid> <chave> <ambiente> <audiencia-uri>
   clojure -M -m poc-idp.cli resource get <realm-uuid> <recurso-uuid>
   clojure -M -m poc-idp.cli resource find <realm-uuid> <chave> <ambiente>
@@ -128,19 +132,23 @@
               (throw (ex-info "Uso inválido" {:code :usage}))))
     "client" (let [[_ operation & [realm-id application-id target :as values]] args]
                (when-not (case operation
-                           ("create" "get") (= 3 (count values))
+                           ("create" "create-confidential" "get" "list-credentials") (= 3 (count values))
                            "set-scopes" (<= 4 (count values))
-                           "get-scopes" (= 4 (count values))
+                           ("get-scopes" "add-credential" "retire-credential") (= 4 (count values))
                            false)
                  (throw (ex-info "Uso inválido" {:code :usage})))
                (realms/parse-id realm-id)
                (realms/parse-id application-id)
-               (if (= "create" operation)
+               (if (#{"create" "create-confidential"} operation)
                  (clients/validate-redirect-uri target)
                  (realms/parse-id target))
-               (when-let [[resource-id & scopes] (seq (drop 3 values))]
-                 (realms/parse-id resource-id)
-                 (run! resources/validate-scope scopes)))
+               (case operation
+                 ("set-scopes" "get-scopes") (let [[resource-id & scopes] (drop 3 values)]
+                                               (realms/parse-id resource-id)
+                                               (run! resources/validate-scope scopes))
+                 "retire-credential" (realms/parse-id (nth values 3))
+                 ;; O quarto argumento de add-credential é um caminho, conferido na operação.
+                 nil))
     "resource" (let [[_ operation & [realm-id a b c :as values]] args]
                  (when-not (= ({"create" 4 "get" 2 "find" 3 "add-scope" 3} operation) (count values))
                    (throw (ex-info "Uso inválido" {:code :usage})))
@@ -248,7 +256,11 @@
                      "create" (clients/create! ds realm-id application-id target)
                      "get" (clients/get-by-id ds realm-id application-id target)
                      "set-scopes" (resources/set-client-scopes! ds realm-id application-id target resource-id scopes)
-                     "get-scopes" (resources/get-client-scopes ds realm-id application-id target resource-id)))
+                     "get-scopes" (resources/get-client-scopes ds realm-id application-id target resource-id)
+                     "create-confidential" (clients/create-confidential! ds realm-id application-id target)
+                     "add-credential" (clients/add-credential! ds realm-id application-id target (nth args 5))
+                     "list-credentials" (clients/list-credentials ds realm-id application-id target)
+                     "retire-credential" (clients/retire-credential! ds realm-id application-id target (nth args 5))))
         "resource" (let [[_ operation realm-id a b c] args]
                      (case operation
                        "create" (resources/create! ds realm-id a b c)
@@ -300,6 +312,15 @@
       ;; O mesmo código público, sem atribuir a ausência ao realm.
       :catalog-not-found {:code "not_found" :message "Cadastro não encontrado no escopo informado." :exit 4}
       :unsafe-database-logging {:code "unsafe_database_logging" :message "Desative o log de parâmetros para o login do emissor." :exit 5}
+      :unsafe-operator-logging {:code "unsafe_database_logging" :message "Desative o log de parâmetros para o login do operador. Nenhuma credencial foi criada." :exit 5}
+      :unconfirmed-record {:code "unconfirmed_record" :message "A releitura não confirmou a gravação. Nada foi alterado." :exit 5}
+      :credential-limit {:code "credential_limit" :message "O cliente já tem duas credenciais vigentes; retire uma antes. Nada foi alterado." :exit 4}
+      :secret-destination {:code "secret_destination_error" :message "Destino recusado: use um arquivo novo num diretório seu, modo 0700, sem link no caminho, sem ACL que conceda acesso a outros e com ancestrais que só você ou o root possam trocar. Nada foi alterado." :exit 3}
+      :secret-file-exists {:code "secret_file_exists" :message "O arquivo do segredo já existe e não foi alterado. Nenhuma credencial foi criada; use um caminho novo." :exit 4}
+      :secret-delivery-failed {:code "secret_delivery_error" :message "Falha ao gravar o segredo. Nenhuma credencial foi criada; se o arquivo ficou no destino, descarte-o." :exit 5}
+      :client-commit-unknown {:code "commit_unknown" :message (str "Commit sem confirmação do cadastro do cliente " (:client (ex-data exception)) ". Rode client list-credentials com esse ID: se responder, o cadastro foi gravado; com not_found, não foi.") :exit 5}
+      :credential-add-unknown {:code "commit_unknown" :message (str "Commit sem confirmação da credencial " (:credential (ex-data exception)) ". Guarde o arquivo e rode client list-credentials: o ID na lista confirma o registro, e o segredo só vale com retired_at vazio. Sem o ID, descarte o arquivo.") :exit 5}
+      :credential-retire-unknown {:code "commit_unknown" :message (str "Commit sem confirmação da retirada da credencial " (:credential (ex-data exception)) ". Rode client list-credentials: com retired_at preenchido a retirada vale; vazio, repita client retire-credential.") :exit 5}
       :delivery-not-found {:code "delivery_not_found" :message "Entrega não encontrada no realm." :exit 4}
       :delivery-not-failed {:code "delivery_not_failed" :message "Só uma entrega com falha pode ser reprocessada." :exit 4}
       :delivery-exhausted {:code "delivery_exhausted" :message "Sem tentativas restantes; emita um novo convite." :exit 4}
@@ -337,7 +358,7 @@
                (cond-> {"ok" true "data" data}
                  ;; Só a escrita publica no envelope a correlação gravada; consulta tem a própria.
                  (or (and (= "user" (first args)) (account-writes (second args)))
-                     (contains? #{["app" "create"] ["client" "create"] ["client" "set-scopes"] ["resource" "create"] ["resource" "add-scope"] ["access" "grant"] ["access" "revoke"] ["access" "invite"] ["delivery" "retry"]}
+                     (contains? #{["app" "create"] ["client" "create"] ["client" "create-confidential"] ["client" "add-credential"] ["client" "retire-credential"] ["client" "set-scopes"] ["resource" "create"] ["resource" "add-scope"] ["access" "grant"] ["access" "revoke"] ["access" "invite"] ["delivery" "retry"]}
                                 (vec (take 2 args))))
                  (assoc "correlation" (get data "correlation"))))))
     (catch Exception exception

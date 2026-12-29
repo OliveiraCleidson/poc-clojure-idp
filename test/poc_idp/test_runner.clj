@@ -3,6 +3,7 @@
             [clojure.test :as test]
             [poc-idp.access-test]
             [poc-idp.application-test]
+            [poc-idp.client-credential-test]
             [poc-idp.client-test]
             [poc-idp.db :as db]
             [poc-idp.delegation-test]
@@ -13,6 +14,8 @@
             [poc-idp.migrations :as migrations]
             [poc-idp.oauth-authorization-test]
             [poc-idp.oauth-client-test]
+            [poc-idp.oauth-confidential-test]
+            [poc-idp.oauth-confidential-token-test]
             [poc-idp.oauth-discovery-db-test]
             [poc-idp.oauth-emission-test]
             [poc-idp.oauth-exchange-signing-test]
@@ -191,10 +194,16 @@
                                                  (test/run-tests 'poc-idp.oauth-discovery-db-test)
                                                  ["--oauth-emission-tests"]
                                                  (test/run-tests 'poc-idp.oauth-emission-test)
+                                                 ["--oauth-confidential-token-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-confidential-token-test)
                                                  ["--oauth-grants-route-tests"]
                                                  (test/run-tests 'poc-idp.grants-route-db-test)
                                                  ["--oauth-jetty-tests"]
                                                  (test/run-tests 'poc-idp.token-jetty-test)
+                                                 ["--oauth-confidential-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-confidential-test)
+                                                 ["--oauth-confidential-cli-tests"]
+                                                 (test/run-tests 'poc-idp.client-credential-test)
                                                  ["--recovery-tests"] (test/run-tests 'poc-idp.recovery-test
                                                                                       'poc-idp.recovery-authority-test
                                                                                       'poc-idp.recovery-delivery-test)
@@ -208,6 +217,7 @@
                                                  (test/run-tests 'poc-idp.integration-test 'poc-idp.operator-account-test
                                                                  'poc-idp.delegation-test 'poc-idp.protection-test
                                                                  'poc-idp.application-test 'poc-idp.client-test
+                                                                 'poc-idp.client-credential-test
                                                                  'poc-idp.access-test 'poc-idp.invitation-test
                                                                  'poc-idp.password-test 'poc-idp.delivery-test
                                                                  'poc-idp.recovery-test
@@ -224,8 +234,10 @@
                                                                  'poc-idp.oauth-routes-test
                                                                  'poc-idp.oauth-discovery-db-test
                                                                  'poc-idp.oauth-emission-test
+                                                                 'poc-idp.oauth-confidential-token-test
                                                                  'poc-idp.grants-route-db-test
-                                                                 'poc-idp.token-jetty-test)))]
+                                                                 'poc-idp.token-jetty-test
+                                                                 'poc-idp.oauth-confidential-test)))]
                     (pos? (+ fail error)))
                   (finally
                     (try

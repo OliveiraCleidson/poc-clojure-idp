@@ -217,7 +217,7 @@ Só depois do recuo acima, e antes de [reverter a V018](oauth-resgate.md#implant
 - `oauth_redemptions` só é apagada depois de exportada e recuperada com as mesmas exigências da auditoria.
 - A auditoria referencia o resgate: sem as linhas dele, o roteiro de restauração não se aplica. Manter a cópia guardada.
 
-O recuo à revisão anterior é provado fora do produto, contra os arquivos originais dela, num banco descartável com dados sintéticos. Nela o armazenamento externo é simulado por diretórios do próprio contêiner, e o `psql` roda nele: não prova guarda, cifra, controle de acesso nem transporte reais. A conexão dela é local, sem TLS: a conexão verificada e a proteção do log também ficam por conta de quem opera, e a segunda checagem de runtime, a de antes do commit, não é exercitada.
+O recuo à revisão anterior é provado fora do produto, contra os arquivos originais dela, num banco descartável com dados sintéticos. Nela o armazenamento externo é simulado por diretórios do próprio contêiner, e o `psql` roda nele: não prova guarda, cifra, controle de acesso nem transporte reais. A conexão dela é local, sem TLS: a conexão verificada e a proteção do log também ficam por conta de quem opera. A segunda checagem de runtime, a de antes do commit, é exercitada com uma conexão aberta enquanto o roteiro espera a trava da auditoria, depois da primeira; uma conexão aberta depois da segunda e antes do commit não é vista.
 
 ## Limites
 
