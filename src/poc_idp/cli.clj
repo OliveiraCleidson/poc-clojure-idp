@@ -2,7 +2,9 @@
   (:require [clojure.data.json :as json]
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs]
+            [poc-idp.applications :as applications]
             [poc-idp.auth :as auth]
+            [poc-idp.clients :as clients]
             [poc-idp.db :as db]
             [poc-idp.migrations :as migrations]
             [poc-idp.realms :as realms]
@@ -27,6 +29,10 @@
   clojure -M -m poc-idp.cli user revoke-admin <realm-uuid> <user-uuid>
   clojure -M -m poc-idp.cli user events <realm-uuid>
   clojure -M -m poc-idp.cli user event <realm-uuid> <event-uuid>
+  clojure -M -m poc-idp.cli app create <realm-uuid> <nome> <responsavel-uuid>
+  clojure -M -m poc-idp.cli app get <realm-uuid> <app-uuid>
+  clojure -M -m poc-idp.cli client create <realm-uuid> <app-uuid> <redirect-uri>
+  clojure -M -m poc-idp.cli client get <realm-uuid> <app-uuid> <client-uuid>
   clojure -M -m poc-idp.cli serve")
 
 (def ^:private account-writes #{"suspend" "reactivate" "grant-admin" "revoke-admin"})
@@ -95,6 +101,23 @@
                           (realms/parse-id realm-id)
                           (throw (ex-info "Uso inválido" {:code :usage})))
                (throw (ex-info "Uso inválido" {:code :usage}))))
+    "app" (let [[_ operation & [realm-id target responsible-id :as values]] args]
+            (case operation
+              "create" (if (= 3 (count values))
+                         (do (realms/parse-id realm-id) (realms/validate-name target) (realms/parse-id responsible-id))
+                         (throw (ex-info "Uso inválido" {:code :usage})))
+              "get" (if (= 2 (count values))
+                      (do (realms/parse-id realm-id) (realms/parse-id target))
+                      (throw (ex-info "Uso inválido" {:code :usage})))
+              (throw (ex-info "Uso inválido" {:code :usage}))))
+    "client" (let [[_ operation & [realm-id application-id target :as values]] args]
+               (when-not (and (#{"create" "get"} operation) (= 3 (count values)))
+                 (throw (ex-info "Uso inválido" {:code :usage})))
+               (realms/parse-id realm-id)
+               (realms/parse-id application-id)
+               (if (= "create" operation)
+                 (clients/validate-redirect-uri target)
+                 (realms/parse-id target)))
     (throw (ex-info "Uso inválido" {:code :usage}))))
 
 (defn- require-operator! [ds]
@@ -113,7 +136,7 @@
   (let [purpose (if (= "migrate" (first args)) :migration :admin)
         ds (db/datasource purpose)]
     (try
-      (when (= "user" (first args)) (require-operator! ds))
+      (when (#{"user" "app" "client"} (first args)) (require-operator! ds))
       (case (first args)
         "migrate" (if (= 1 (count args)) (migrations/migrate! ds) (throw (ex-info "Uso inválido" {:code :usage})))
         "realm" (let [[_ operation & values] args]
@@ -139,6 +162,14 @@
                               {:realm_id (realms/parse-id realm-id) :events events :count (count events)})
                    "event" (auth/get-user-event ds realm-id target)
                    (throw (ex-info "Uso inválido" {:code :usage}))))
+        "app" (let [[_ operation realm-id target responsible-id] args]
+                (case operation
+                  "create" (applications/create! ds realm-id target responsible-id)
+                  "get" (applications/get-by-id ds realm-id target)))
+        "client" (let [[_ operation realm-id application-id target] args]
+                   (case operation
+                     "create" (clients/create! ds realm-id application-id target)
+                     "get" (clients/get-by-id ds realm-id application-id target)))
         (throw (ex-info "Uso inválido" {:code :usage})))
       (finally (db/close! ds)))))
 
@@ -149,6 +180,7 @@
       :invalid-uuid {:code "invalid_uuid" :message "UUID inválido." :exit 3}
       :invalid-name {:code "invalid_name" :message "O nome deve ser uma string não vazia." :exit 3}
       :invalid-email {:code "invalid_email" :message "E-mail inválido." :exit 3}
+      :invalid-redirect-uri {:code "invalid_redirect_uri" :message "A URI de redirecionamento deve ser HTTPS absoluta, com host, sem credenciais, fragmento ou curinga." :exit 3}
       :realm-unavailable {:code "realm_unavailable" :message "Realm desativado durante a autenticação." :exit 4}
       :account-unavailable {:code "account_unavailable" :message "Conta suspensa ou autenticação obsoleta." :exit 4}
       :operator-required {:code "operator_required" :message "A role SQL não tem autoridade operacional." :exit 4}
@@ -192,8 +224,9 @@
       (let [data (json-value (execute args))]
         (emit! "info" "command_complete"
                (cond-> {"ok" true "data" data}
-                 ;; Só a escrita de conta publica no envelope a correlação gravada; consulta tem a própria.
-                 (and (= "user" (first args)) (account-writes (second args)))
+                 ;; Só a escrita publica no envelope a correlação gravada; consulta tem a própria.
+                 (or (and (= "user" (first args)) (account-writes (second args)))
+                     (contains? #{["app" "create"] ["client" "create"]} (vec (take 2 args))))
                  (assoc "correlation" (get data "correlation"))))))
     (catch Exception exception
       (let [{:keys [code message exit]} (error-info exception)]

@@ -43,7 +43,7 @@
 
 (defn set-active! [ds id active]
   (let [id (parse-id id)]
-    (jdbc/with-transaction [tx ds]
+    (jdbc/with-transaction [tx ds {:isolation :read-committed}]
       (auth/lock-realm! tx id)
       (let [row (jdbc/execute-one! tx
                                    ["UPDATE realms SET session_epoch = CASE WHEN active = TRUE AND ? = FALSE THEN session_epoch + 1 ELSE session_epoch END, active = ? WHERE id = ? RETURNING id, display_name, active, created_at"

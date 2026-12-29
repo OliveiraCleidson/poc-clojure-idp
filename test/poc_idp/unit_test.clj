@@ -5,8 +5,10 @@
             [next.jdbc :as jdbc]
             [poc-idp.auth :as auth]
             [poc-idp.cli :as cli]
+            [poc-idp.clients :as clients]
             [poc-idp.db :as db]
             [poc-idp.realms :as realms]
+            [poc-idp.redirect-uris :as redirect-uris]
             [poc-idp.server :as server]
             [poc-idp.test-support :as test-support]
             [poc-idp.user-contract :as user-contract]))
@@ -89,14 +91,46 @@
                                                         "cookie" csrf-cookie
                                                         "content-type" "application/x-www-form-urlencoded"}
                                               :body (java.io.ByteArrayInputStream.
-                                                     (.getBytes (str "csrf=" csrf "&email=a%40example.test&password=x") "UTF-8"))})]
-                           (reset! responses {:login login :post post :rejected rejected}))))]
+                                                     (.getBytes (str "csrf=" csrf "&email=a%40example.test&password=x") "UTF-8"))})
+                               mismatched (app {:request-method :post
+                                                :uri (str path "/login")
+                                                :headers {"origin" "https://idp.example.test"
+                                                          "cookie" csrf-cookie
+                                                          "content-type" "application/x-www-form-urlencoded"}
+                                                :body (java.io.ByteArrayInputStream.
+                                                       (.getBytes "csrf=other-token&email=a%40example.test&password=x" "UTF-8"))})]
+                           (reset! responses {:login login :post post :rejected rejected :mismatched mismatched}))))]
         (is (.contains (get-in @responses [:login :headers "set-cookie"]) "; Secure"))
         (is (= 303 (get-in @responses [:post :status])))
         (is (.contains (get-in @responses [:post :headers "set-cookie"]) "; Secure"))
         (is (= 403 (get-in @responses [:rejected :status])))
+        (is (= 403 (get-in @responses [:mismatched :status])))
         (is (string? captured)))
       (finally (java.util.Locale/setDefault previous-locale)))))
+
+(defn- parsed-csrf-input-values [html]
+  (let [values (atom [])
+        callback (proxy [javax.swing.text.html.HTMLEditorKit$ParserCallback] []
+                   (handleSimpleTag [tag attributes _]
+                     (when (= javax.swing.text.html.HTML$Tag/INPUT tag)
+                       (when (= "csrf" (.getAttribute attributes javax.swing.text.html.HTML$Attribute/NAME))
+                         (swap! values conj (.getAttribute attributes javax.swing.text.html.HTML$Attribute/VALUE))))))]
+    (.parse (javax.swing.text.html.parser.ParserDelegator.) (java.io.StringReader. html) callback true)
+    @values))
+
+(deftest login-form-escapes-csrf-value-for-html-attribute
+  (let [render-login (ns-resolve 'poc-idp.server 'login-form)
+        realm-id (java.util.UUID/randomUUID)
+        valid (render-login "Realm" realm-id "csrf-safe_123")
+        injected (render-login "Realm" realm-id "\" autofocus onfocus=\"run()&<x>")
+        valid-body (:body valid)
+        injected-body (:body injected)]
+    (is (= 200 (:status valid)))
+    (is (str/includes? valid-body "value=\"csrf-safe_123\""))
+    (is (str/includes? injected-body "value=\"&quot; autofocus onfocus=&quot;run()&amp;&lt;x&gt;\""))
+    (is (not (str/includes? injected-body "value=\" autofocus")))
+    (is (= ["\" autofocus onfocus=\"run()&<x>"] (parsed-csrf-input-values injected-body))
+        "o parser HTML recupera o valor lógico original em um único campo CSRF")))
 
 (deftest disposable-database-preflight
   (let [url "jdbc:postgresql://127.0.0.1:55432/poc_idp_local_test"
@@ -290,6 +324,16 @@
                    (cli/-main "user" operation realm-id target)))))]
     (doseq [operation ["suspend" "reactivate" "grant-admin" "revoke-admin"]]
       (is (= (str recorded) (get (run operation) "correlation")) operation))
+    (is (= (str recorded)
+           (get (json/read-str (with-out-str (with-redefs [cli/execute (fn [_] {:correlation recorded})]
+                                               (cli/-main "app" "create" realm-id "Portal" target))))
+                "correlation"))
+        "cadastro de aplicação")
+    (is (= (str recorded)
+           (get (json/read-str (with-out-str (with-redefs [cli/execute (fn [_] {:correlation recorded})]
+                                               (cli/-main "client" "create" realm-id target "https://app.example.test/cb"))))
+                "correlation"))
+        "cadastro de cliente")
     (let [first-query (run "event")
           second-query (run "event")]
       (is (= (str recorded)
@@ -299,12 +343,31 @@
       (is (= 3 (count (set [(str recorded) (get first-query "correlation") (get second-query "correlation")])))
           "cada consulta tem a própria correlação no envelope"))))
 
+(deftest redirect-uri-is-https-absolute-and-returned-literally
+  (doseq [value redirect-uris/accepted]
+    (is (identical? value (clients/validate-redirect-uri value)) value))
+  (doseq [value (conj redirect-uris/rejected nil)]
+    (is (= :invalid-redirect-uri
+           (try (clients/validate-redirect-uri value) :accepted
+                (catch clojure.lang.ExceptionInfo exception (:code (ex-data exception)))))
+        (pr-str value))))
+
 (deftest cli-rejects-usage-before-opening-a-database
   (doseq [[args expected] [[["realm" "unknown"] :usage]
                            [["realm" "get" "not-a-uuid"] :invalid-uuid]
                            [["realm" "create"] :usage]
                            [["user" "provision" "not-a-uuid" "a@example.test"] :invalid-uuid]
-                           [["user" "wrong" "00000000-0000-0000-0000-000000000000" "a@example.test"] :usage]]]
+                           [["user" "wrong" "00000000-0000-0000-0000-000000000000" "a@example.test"] :usage]
+                           [["app" "list" "00000000-0000-0000-0000-000000000000"] :usage]
+                           [["app" "create" "00000000-0000-0000-0000-000000000000" "Portal"] :usage]
+                           [["app" "create" "00000000-0000-0000-0000-000000000000" " " "00000000-0000-0000-0000-000000000000"] :invalid-name]
+                           [["app" "create" "00000000-0000-0000-0000-000000000000" "Portal" "not-a-uuid"] :invalid-uuid]
+                           [["app" "get" "00000000-0000-0000-0000-000000000000" "not-a-uuid"] :invalid-uuid]
+                           [["client" "list" "00000000-0000-0000-0000-000000000000"] :usage]
+                           [["client" "create" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000"] :usage]
+                           [["client" "create" "00000000-0000-0000-0000-000000000000" "not-a-uuid" "https://app.example.test/cb"] :invalid-uuid]
+                           [["client" "create" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "http://app.example.test/cb"] :invalid-redirect-uri]
+                           [["client" "get" "00000000-0000-0000-0000-000000000000" "00000000-0000-0000-0000-000000000000" "not-a-uuid"] :invalid-uuid]]]
     (let [error (try
                   (with-redefs [db/datasource (fn [& _] (throw (ex-info "datasource reached" {:code :database})))
                                 db/close! (fn [& _] nil)]

@@ -112,7 +112,7 @@
 (defn- login-form [realm-name id csrf]
   (html (str "<main><h1>Entrar em " (escape-html realm-name)
              "</h1><form method=\"post\" action=\"/realms/" id
-             "/login\"><input type=\"hidden\" name=\"csrf\" value=\"" csrf
+             "/login\"><input type=\"hidden\" name=\"csrf\" value=\"" (escape-html csrf)
              "\"><label>E-mail<input name=\"email\" type=\"email\" maxlength=\"254\" autocomplete=\"username\" required></label>"
              "<label>Senha<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>"
              "<button>Entrar</button></form></main>")))
@@ -293,7 +293,9 @@
                                                         "correlation" correlation "reason" (name (db/failure-kind exception))}))
                          {:status 503 :headers {"content-type" "text/plain; charset=utf-8" "cache-control" "no-store"} :body "Serviço temporariamente indisponível."})
                        (catch Exception exception
-                         (let [category (db/failure-kind exception)]
+                         (let [category (if (db/idle-transaction-termination? exception)
+                                          :database-unavailable
+                                          (db/failure-kind exception))]
                            (cond
                              (= :authentication-overloaded (:code (ex-data exception)))
                              {:status 503 :headers {"content-type" "text/plain; charset=utf-8" "cache-control" "no-store"}

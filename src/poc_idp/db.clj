@@ -3,9 +3,10 @@
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs])
   (:import [com.zaxxer.hikari HikariConfig HikariDataSource]
-           [java.sql Connection]
+           [java.sql Connection SQLException]
            [org.postgresql PGConnection]
-           [org.postgresql.jdbc PreferQueryMode]))
+           [org.postgresql.jdbc PreferQueryMode]
+           [org.postgresql.util PSQLException]))
 
 (def ^:private log-lock (Object.))
 
@@ -47,6 +48,19 @@
       (and state (or (str/starts-with? state "08") (str/starts-with? state "55P") (str/starts-with? state "57P"))) :database-unavailable
       (and text (str/includes? text "no pg_hba.conf entry")) :database-access-policy
       :else :database)))
+
+(defn idle-transaction-termination?
+  "O PostgreSQL encerrou o backend por ociosidade com a transação aberta (25P03) e o rollback também falhou?
+  Reconhece só o invólucro que o next.jdbc monta nesse caso: ex-info sem causa, com :handling e :rollback, em que
+  a primária é PSQLException 25P03. Não consulta mensagem, estado do rollback nem exceções seguintes."
+  [exception]
+  (and (instance? clojure.lang.ExceptionInfo exception)
+       (nil? (ex-cause exception))
+       (let [{:keys [handling rollback] :as data} (ex-data exception)]
+         (and (= 2 (count data))
+              (instance? PSQLException handling)
+              (instance? SQLException rollback)
+              (= "25P03" (.getSQLState ^PSQLException handling))))))
 
 ;; Canais medidos no PostgreSQL 17.6 em que um parâmetro vinculado chega ao log do servidor.
 (def ^:private parameter-settings

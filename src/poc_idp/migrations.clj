@@ -8,7 +8,9 @@
                  "migrations/V003__realm_session_epoch.sql"
                  "migrations/V004__realm_user_session_fk.sql"
                  "migrations/V005__user_lifecycle_audit.sql"
-                 "migrations/V006__realm_administrators.sql"])
+                 "migrations/V006__realm_administrators.sql"
+                 "migrations/V007__applications.sql"
+                 "migrations/V008__application_clients.sql"])
 
 (defn migrate! [ds]
   (jdbc/with-transaction [tx ds]

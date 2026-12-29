@@ -1,9 +1,12 @@
 (ns poc-idp.test-runner
   (:require [clojure.string :as str]
             [clojure.test :as test]
+            [poc-idp.application-test]
+            [poc-idp.client-test]
             [poc-idp.db :as db]
             [poc-idp.delegation-test]
             [poc-idp.integration-test]
+            [poc-idp.operator-account-test]
             [poc-idp.migrations :as migrations]
             [poc-idp.protection-test :as protection-test])
   (:import [java.sql DriverManager]
@@ -96,6 +99,19 @@
         (test/do-report summary)
         summary))))
 
+(defn- run-t4-isolation-tests []
+  (let [test-ns (the-ns 'poc-idp.integration-test)
+        vars (mapv #(ns-resolve test-ns %)
+                   ['issue-session-rechecks-account-after-advisory-wait
+                    'set-active-revokes-session-committed-after-advisory-wait])]
+    (binding [test/*report-counters* (ref test/*initial-report-counters*)]
+      (test/do-report {:type :begin-test-ns :ns test-ns})
+      (test/test-vars vars)
+      (test/do-report {:type :end-test-ns :ns test-ns})
+      (let [summary (assoc @test/*report-counters* :type :summary)]
+        (test/do-report summary)
+        summary))))
+
 (defn -main [& args]
   (let [container (doto (PostgreSQLContainer. "postgres:17.6")
                     (.withDatabaseName "poc_idp_local_test"))
@@ -104,9 +120,12 @@
                   (configure-container! container)
                   (reset! protection-test/server-log #(.getLogs container))
                   (let [{:keys [fail error]} (with-redefs [db/datasource test-datasource]
-                                               (if (= ["--upgrade-tests-reversed"] args)
-                                                 (run-upgrade-tests-reversed)
-                                                 (test/run-tests 'poc-idp.integration-test 'poc-idp.delegation-test 'poc-idp.protection-test)))]
+                                               (case args
+                                                 ["--upgrade-tests-reversed"] (run-upgrade-tests-reversed)
+                                                 ["--t4-isolation-tests"] (run-t4-isolation-tests)
+                                                 (test/run-tests 'poc-idp.integration-test 'poc-idp.operator-account-test
+                                                                 'poc-idp.delegation-test 'poc-idp.protection-test
+                                                                 'poc-idp.application-test 'poc-idp.client-test)))]
                     (pos? (+ fail error)))
                   (finally
                     (try

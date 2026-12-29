@@ -158,6 +158,16 @@
         (doseq [invalid ["limit=0" "limit=-1" "limit=x" "offset=-1" "limit=1&limit=2" "q=a&q=b"]]
           (is (= [400 "invalid_request"] (error-code (page invalid))) invalid)))
       (testing "pesquisa usa o mesmo alcance; mesmo e-mail em B não aparece"
+        (let [listed (first (get-in (page "q=ANA-") [:json "users"]))
+              detail (api-get app realm-a token (str "/" (:id ana)))
+              user (get-in detail [:json "user"])]
+          (is (= 200 (:status detail)) "GET de detalhe do próprio alvo autorizado")
+          (is (= (str (:id ana)) (get user "id")) "o detalhe retorna o mesmo ID da pesquisa")
+          (is (= (select-keys listed ["id" "email" "active" "created_at"])
+                 (select-keys user ["id" "email" "active" "created_at"]))
+              "os campos do detalhe preservam os valores retornados na lista")
+          (is (= #{"id" "email" "active" "created_at"} (set (keys user)))
+              "o detalhe não expõe campos adicionais"))
         (is (= [(str (:id ana))] (ids (page "q=ANA-"))))
         (is (= [] (ids (page "q=chefe"))))
         (is (= 0 (get-in (page "q=inexistente") [:json "total"])))
@@ -555,8 +565,13 @@
         (is (= [{:member "idp_migrator" :inherit_option false :set_option true :admin_option false}]
                (query root "SELECT member::regrole::text AS member, inherit_option, set_option, admin_option FROM pg_auth_members WHERE roleid = 'idp_api_owner'::regrole"))))
       (testing "o operador perdeu a escrita direta e conserva o restante"
-        (is (= (into #{"realms:SELECT" "realm_users:SELECT" "realm_sessions:DELETE" "user_admin_events:SELECT"}
-                     (columns "realm_sessions" "SELECT" ["realm_id" "user_id"]))
+        (is (= (reduce into #{"realms:SELECT" "realm_users:SELECT" "realm_sessions:DELETE" "user_admin_events:SELECT"
+                              "applications:SELECT" "application_clients:SELECT"}
+                       [(columns "realm_sessions" "SELECT" ["realm_id" "user_id"])
+                        (columns "applications" "INSERT" ["id" "realm_id" "name" "responsible_user_id"])
+                        (columns "application_registrations" "INSERT" ["realm_id" "application_id" "correlation"])
+                        (columns "application_clients" "INSERT" ["id" "realm_id" "application_id" "redirect_uri"])
+                        (columns "application_client_registrations" "INSERT" ["realm_id" "application_id" "client_id" "correlation"])])
                (set (map :grant_name (granted "idp_operator"))))))
       (testing "nenhum papel de aplicação tem repasse ou chega ao dono"
         (doseq [role ["idp_api_owner" "idp_operator" "idp_runtime"]]

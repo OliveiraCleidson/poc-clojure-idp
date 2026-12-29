@@ -12,6 +12,7 @@
     poc-idp.auth/valid-email?
     poc-idp.realms/parse-id
     poc-idp.realms/validate-name
+    poc-idp.clients/validate-redirect-uri
     poc-idp.db/failure-kind
     poc-idp.server/same-origin?
     poc-idp.server/valid-origin?
@@ -24,6 +25,25 @@
   #"(com\.zaxxer|org\.eclipse\.jetty|org\.postgresql|org\.testcontainers|de\.mkammerer)\..*|java\.sql\.DriverManager|java\.net\.(Server)?Socket|java\.lang\.(System|ProcessBuilder)")
 (def ^:private effect-vars '#{slurp spit println prn print read-line})
 (def ^:private browser-or-container-lib #"(?i).*(playwright|etaoin|webdriver|selenium|puppeteer).*")
+
+;; Contratos por símbolo: require assegura caminhos permitidos; forbid assegura fronteiras.
+(def ^:private project-symbol-rules
+  [{:root 'poc-idp.server/handler
+    :require '#{poc-idp.auth/authenticate! poc-idp.auth/delegated-get
+                poc-idp.auth/delegated-list poc-idp.auth/delegated-write!
+                poc-idp.auth/lock-realm!}
+    :forbid '#{poc-idp.server/start! poc-idp.cli/execute poc-idp.cli/-main
+               poc-idp.auth/operator-write! poc-idp.auth/set-user-active!
+               poc-idp.realms/set-active! poc-idp.auth/provision!
+               poc-idp.migrations/migrate!}}
+   {:root 'poc-idp.cli/execute
+    :require '#{poc-idp.auth/operator-write! poc-idp.auth/set-user-active!
+                poc-idp.realms/set-active! poc-idp.auth/provision!
+                poc-idp.migrations/migrate!}
+    :forbid '#{poc-idp.server/handler}}
+   {:root 'poc-idp.cli/-main
+    :require '#{poc-idp.server/start! poc-idp.auth/delegated-write!}
+    :forbid #{}}])
 
 (defn- violation [rule message] {:rule rule :message message})
 
@@ -103,6 +123,27 @@
                      (and (namespace node) (not (own node)) (adapter? node)))]
        (violation :regra-pura-alcanca-adaptador (str/join " -> " path))))))
 
+(defn- symbol-path-violations [analysis rules]
+  (let [own (set (map (fn [d] (symbol (str (:ns d)) (str (:name d))))
+                      (:var-definitions analysis)))
+        edges (reduce (fn [m {:keys [from from-var to name]}]
+                        (let [source (when from-var (symbol (str from) (str from-var)))
+                              target (symbol (str to) (str name))]
+                          (if (and (own source) (own target))
+                            (update m source (fnil conj #{}) target)
+                            m)))
+                      {} (:var-usages analysis))]
+    (mapcat
+     (fn [{:keys [root require forbid]}]
+       (let [paths (reachable edges root)]
+         (concat
+          (for [target require :when (not (contains? paths target))]
+            (violation :simbolo-permitido-ausente (str root " não alcança " target)))
+          (for [target forbid :when (contains? paths target)]
+            (violation :simbolo-proibido-alcancado
+                       (str/join " -> " (get paths target)))))))
+     rules)))
+
 ;; --- entradas de regressão ---------------------------------------------------
 
 (defn- literals
@@ -153,7 +194,7 @@
 
 (defn check
   "Devolve as violações do projeto em root."
-  [root {:keys [pure-rules only-src?]}]
+  [root {:keys [pure-rules only-src? symbol-rules]}]
   (let [root (str (.getCanonicalPath (io/file root)) "/")
         files (cond->> (clj-files root)
                 only-src? (filter #(str/starts-with? % (str root "src/"))))
@@ -168,6 +209,8 @@
        (for [c (cycles (ns-edges analysis))]
          (violation :ciclo (str/join " <-> " (sort c))))
        (pure-violations analysis rules)
+       (when-not only-src?
+         (symbol-path-violations analysis (or symbol-rules project-symbol-rules)))
        (when-not only-src?
          (let [deps (edn/read-string (slurp (str root "deps.edn")))]
            (concat
@@ -192,7 +235,11 @@
    "test/poc_idp/unit_runner.clj" "(ns poc-idp.unit-runner (:require [app.rules]))"
    "test/poc_idp/test_runner.clj" "(ns poc-idp.test-runner (:require [app.store]) (:import [org.testcontainers.postgresql PostgreSQLContainer]))\n(defn -main [] (PostgreSQLContainer. \"x\"))"
    "test/poc_idp/integration_test.clj" "(ns poc-idp.integration-test)"
-   "test/poc_idp/browser_fixture.clj" "(ns poc-idp.browser-fixture)"})
+   "test/poc_idp/browser_fixture.clj" "(ns poc-idp.browser-fixture)"
+   "src/poc_idp/auth.clj" "(ns poc-idp.auth)\n(defn authenticate! [] :ok)\n(defn delegated-get [] :ok)\n(defn delegated-list [] :ok)\n(defn delegated-write! [] :ok)\n(defn lock-realm! [] :ok)\n(defn operator-write! [] :ok)\n(defn set-user-active! [] :ok)\n(defn provision! [] :ok)"
+   "src/poc_idp/realms.clj" "(ns poc-idp.realms)\n(defn set-active! [] :ok)"
+   "src/poc_idp/migrations.clj" "(ns poc-idp.migrations)\n(defn migrate! [] :ok)"
+   "src/poc_idp/server.clj" "(ns poc-idp.server (:require [poc-idp.auth :as auth]))\n(defn start! [] :ok)\n(defn handler [] [(auth/authenticate!) (auth/delegated-get) (auth/delegated-list) (auth/delegated-write!) (auth/lock-realm!)])"})
 
 (def fixtures
   "nome -> [arquivos substituídos, regras violadas esperadas]"
@@ -201,6 +248,10 @@
             #{:ciclo}]
    "pura-adaptador-transitivo"
    [{"src/app/rules.clj" "(ns app.rules (:require [next.jdbc :as jdbc]))\n(defn- lookup [s] (jdbc/execute! nil [s]))\n(defn valid? [s] (lookup s))"}
+    #{:regra-pura-alcanca-adaptador}]
+   "pura-ring-indireto"
+   [{"src/app/rules.clj" "(ns app.rules (:require [app.render :as render]))\n(defn valid? [s] (render/page s))"
+     "src/app/render.clj" "(ns app.render (:require [ring.util.response :as response]))\n(defn page [s] (response/response s))"}
     #{:regra-pura-alcanca-adaptador}]
    "pura-ambiente"
    [{"src/app/rules.clj" "(ns app.rules)\n(defn valid? [s] (= s (System/getenv \"X\")))"}
@@ -222,7 +273,41 @@
     #{:entrada-e2e}]
    "sql-carrega-navegador"
    [{"test/poc_idp/test_runner.clj" "(ns poc-idp.test-runner (:require [poc-idp.browser-fixture]))"}
-    #{:entrada-cruzada}]})
+    #{:entrada-cruzada}]
+   "simbolo-proibido-indireto"
+   [{"src/app/install.clj" "(ns app.install)\n(defn start! [] :started)"
+     "src/app/web.clj" "(ns app.web (:require [app.install :as install]))\n(defn helper [] (install/start!))\n(defn handler [] (helper))"}
+    #{:simbolo-proibido-alcancado}]
+   "simbolo-permitido"
+   [{"src/app/auth.clj" "(ns app.auth)\n(defn login! [] :ok)"
+     "src/app/web.clj" "(ns app.web (:require [app.auth :as auth]))\n(defn handler [] (auth/login!))"}
+    #{}]
+   "http-five-paths-positive" [{} #{}]
+   "http-operator-write-direct"
+   [{"src/poc_idp/server.clj" "(ns poc-idp.server (:require [poc-idp.auth :as auth]))\n(defn start! [] :ok)\n(defn handler [] [(auth/authenticate!) (auth/delegated-get) (auth/delegated-list) (auth/delegated-write!) (auth/lock-realm!) (auth/operator-write!)])"}
+    #{[:simbolo-proibido-alcancado "poc-idp.server/handler -> poc-idp.auth/operator-write!"]}]
+   "http-operator-write-indirect"
+   [{"src/poc_idp/server.clj" "(ns poc-idp.server (:require [poc-idp.auth :as auth]))\n(defn start! [] :ok)\n(defn- helper [] (auth/operator-write!))\n(defn handler [] [(auth/authenticate!) (auth/delegated-get) (auth/delegated-list) (auth/delegated-write!) (auth/lock-realm!) (helper)])"}
+    #{[:simbolo-proibido-alcancado "poc-idp.server/handler -> poc-idp.server/helper -> poc-idp.auth/operator-write!"]}]
+   "http-set-user-active-direct"
+   [{"src/poc_idp/server.clj" "(ns poc-idp.server (:require [poc-idp.auth :as auth]))\n(defn start! [] :ok)\n(defn handler [] [(auth/authenticate!) (auth/delegated-get) (auth/delegated-list) (auth/delegated-write!) (auth/lock-realm!) (auth/set-user-active!)])"}
+    #{[:simbolo-proibido-alcancado "poc-idp.server/handler -> poc-idp.auth/set-user-active!"]}]
+   "http-set-user-active-indirect"
+   [{"src/poc_idp/server.clj" "(ns poc-idp.server (:require [poc-idp.auth :as auth]))\n(defn start! [] :ok)\n(defn- helper [] (auth/set-user-active!))\n(defn handler [] [(auth/authenticate!) (auth/delegated-get) (auth/delegated-list) (auth/delegated-write!) (auth/lock-realm!) (helper)])"}
+    #{[:simbolo-proibido-alcancado "poc-idp.server/handler -> poc-idp.server/helper -> poc-idp.auth/set-user-active!"]}]
+   "http-realm-set-active-direct"
+   [{"src/poc_idp/server.clj" "(ns poc-idp.server (:require [poc-idp.auth :as auth] [poc-idp.realms :as realms]))\n(defn start! [] :ok)\n(defn handler [] [(auth/authenticate!) (auth/delegated-get) (auth/delegated-list) (auth/delegated-write!) (auth/lock-realm!) (realms/set-active!)])"}
+    #{[:simbolo-proibido-alcancado "poc-idp.server/handler -> poc-idp.realms/set-active!"]}]
+   "http-realm-set-active-indirect"
+   [{"src/poc_idp/server.clj" "(ns poc-idp.server (:require [poc-idp.auth :as auth] [poc-idp.realms :as realms]))\n(defn start! [] :ok)\n(defn- helper [] (realms/set-active!))\n(defn handler [] [(auth/authenticate!) (auth/delegated-get) (auth/delegated-list) (auth/delegated-write!) (auth/lock-realm!) (helper)])"}
+    #{[:simbolo-proibido-alcancado "poc-idp.server/handler -> poc-idp.server/helper -> poc-idp.realms/set-active!"]}]
+   "cli-e-serve-permitidos"
+   [{"src/app/auth.clj" "(ns app.auth)\n(defn operator-write! [] :ok)\n(defn set-user-active! [] :ok)\n(defn delegated-write! [] :ok)"
+     "src/app/realms.clj" "(ns app.realms)\n(defn set-active! [] :ok)"
+     "src/app/web.clj" "(ns app.web (:require [app.auth :as auth]))\n(defn handler [] (auth/delegated-write!))"
+     "src/app/server.clj" "(ns app.server (:require [app.web :as web]))\n(defn start! [] (web/handler))"
+     "src/app/cli.clj" "(ns app.cli (:require [app.auth :as auth] [app.realms :as realms] [app.server :as server]))\n(defn execute [] [(auth/operator-write!) (auth/set-user-active!) (realms/set-active!)])\n(defn main [] (server/start!))"}
+    #{}]})
 
 (defn- check-fixture [name]
   (let [[overrides _] (fixtures name)
@@ -233,7 +318,25 @@
         (let [f (io/file dir path)]
           (io/make-parents f)
           (spit f content)))
-      (check dir {:pure-rules '[app.rules/valid?]})
+      (check dir {:pure-rules '[app.rules/valid?]
+                  :symbol-rules
+                  (case name
+                    "simbolo-proibido-indireto" [{:root 'app.web/handler :require #{}
+                                                  :forbid '#{app.install/start!}}]
+                    "simbolo-permitido" [{:root 'app.web/handler :require '#{app.auth/login!} :forbid #{}}]
+                    "http-five-paths-positive" [(first project-symbol-rules)]
+                    "http-operator-write-direct" [(first project-symbol-rules)]
+                    "http-operator-write-indirect" [(first project-symbol-rules)]
+                    "http-set-user-active-direct" [(first project-symbol-rules)]
+                    "http-set-user-active-indirect" [(first project-symbol-rules)]
+                    "http-realm-set-active-direct" [(first project-symbol-rules)]
+                    "http-realm-set-active-indirect" [(first project-symbol-rules)]
+                    "cli-e-serve-permitidos" [{:root 'app.cli/execute
+                                               :require '#{app.auth/operator-write! app.auth/set-user-active! app.realms/set-active!}
+                                               :forbid #{}}
+                                              {:root 'app.cli/main :require '#{app.auth/delegated-write!}
+                                               :forbid #{}}]
+                    [])})
       (finally
         (doseq [f (reverse (file-seq dir))]
           (io/delete-file f))))))
@@ -247,7 +350,10 @@
 (defn- self-test []
   (let [failed (count
                 (for [[name [_ expected]] (sort fixtures)
-                      :let [actual (set (map :rule (check-fixture name)))
+                      :let [violations (check-fixture name)
+                            actual (if (str/starts-with? name "http-")
+                                     (set (map (juxt :rule :message) violations))
+                                     (set (map :rule violations)))
                             ok? (= expected actual)
                             _ (println (if ok? "ok  " "FALHA") name "esperado" expected "obtido" actual)]
                       :when (not ok?)]

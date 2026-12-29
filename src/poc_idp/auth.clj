@@ -111,7 +111,7 @@
         _ (.nextBytes random token-bytes)
         token (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) token-bytes)
         hash (digest token)]
-    (jdbc/with-transaction [tx ds]
+    (jdbc/with-transaction [tx ds {:isolation :read-committed}]
       (lock-realm! tx realm-id)
       (when-not (jdbc/execute-one! tx ["SELECT id FROM realms WHERE id = ? AND active = TRUE AND session_epoch = ?" realm-id expected-epoch])
         (throw (ex-info "Realm indisponível" {:code :realm-unavailable})))
@@ -149,7 +149,7 @@
 (defn revoke-realm-sessions! [tx realm-id]
   (jdbc/execute! tx ["DELETE FROM realm_sessions WHERE realm_id = ?" realm-id]))
 
-(defn- realm-active! [tx realm-id]
+(defn realm-active! [tx realm-id]
   (when-not (jdbc/execute-one! tx ["SELECT id FROM realms WHERE id = ? AND active = TRUE" realm-id])
     (throw (ex-info "Realm indisponível" {:code :realm-unavailable}))))
 

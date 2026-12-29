@@ -5,6 +5,11 @@ COPY deps.edn ./
 RUN clojure -P
 COPY src ./src
 COPY resources ./resources
+# O COPY preserva o modo do contexto: montado com umask 077, o usuário 10001 não leria estes arquivos.
+# Só o que o processo lê; o dono continua root (--chown abaixo), sem escrita para o runtime.
+RUN chmod 0644 deps.edn \
+    && find src resources -type d -exec chmod 0755 {} + \
+    && find src resources -type f -exec chmod 0644 {} +
 RUN set -eu; \
     case "$TARGETARCH" in \
       arm64) native_arch=linux-aarch64 ;; \

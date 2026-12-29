@@ -1,0 +1,46 @@
+(ns poc-idp.redirect-uris
+  "URIs sintéticas compartilhadas pela unidade (validador) e pela integração (piso no banco).")
+
+(def accepted
+  ["https://app.example.test"
+   "https://app.example.test/callback"
+   "HTTPS://App.Example.TEST:443/Callback/"
+   "https://app.example.test:8443/cb/%7e/../x//y?b=2&a=1&a=&next=%2Fhome&plus=a+b"
+   "https://app.example.test?state=fixo"
+   "https://app.example.test/cb?"
+   "https://app.example.test/a@b?mail=c@d.example.test"
+   "https://127.0.0.1/cb"
+   "https://[::1]:8443/cb"])
+
+(def rejected
+  [""
+   "  "
+   "/callback"
+   "//app.example.test/cb"
+   "app.example.test/cb"
+   "http://app.example.test/cb"
+   "custom.app:/cb"
+   "https:app.example.test"
+   "https:/cb"
+   "https:///cb"
+   "https://"
+   "https://:443/cb"
+   "https://user@app.example.test/cb"
+   "https://user:segredo@app.example.test/cb"
+   "https://@app.example.test/cb"
+   "https://app.example.test/cb#"
+   "https://app.example.test/cb#fragmento"
+   "https://*.example.test/cb"
+   "https://app.example.test/*"
+   "https://app.example.test/cb?next=*"
+   "https://app.example.test/com espaço"
+   "https://app.example.test/cb "
+   " https://app.example.test/cb"
+   "https://app.example.test/cb\n"
+   "https://exemplo-ç.test/cb"
+   "https://app.example.test/%zz"
+   "https://app_interno.example.test/cb"
+   "https://app.example.test\\@outro.example.test/cb"
+   "https://app.example.test:0/cb"
+   "https://app.example.test:65536/cb"
+   "https://app.example.test:porta/cb"])
