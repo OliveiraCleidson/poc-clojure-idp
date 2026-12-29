@@ -1,0 +1,12 @@
+{
+  "name": "poc-idp-admin-client-consumidor",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "@poc-idp/admin-client": "file:poc-idp-admin-client-0.0.0.tgz"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.8",
+    "typescript": "~5.8.3"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "version": "1.0",
+  "plugins": {
+    "openapi": {
+      "service": "poc.idp.contracts#RealmAdminService",
+      "protocol": "aws.protocols#restJson1",
+      "useIntegerType": true
+    },
+    "typescript-codegen": {
+      "service": "poc.idp.contracts#RealmAdminService",
+      "package": "@poc-idp/admin-client",
+      "packageVersion": "0.0.0"
+    }
+  }
+}

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Só resolve o classpath do gerador de contratos. Não faz parte do runtime (deps.edn). -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>local.poc-idp</groupId>
+  <artifactId>smithy-tooling</artifactId>
+  <version>0</version>
+  <packaging>pom</packaging>
+
+  <properties>
+    <smithy.version>1.73.0</smithy.version>
+    <smithy.typescript.version>0.55.0</smithy.typescript.version>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>software.amazon.smithy</groupId>
+      <artifactId>smithy-cli</artifactId>
+      <version>${smithy.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>software.amazon.smithy</groupId>
+      <artifactId>smithy-aws-traits</artifactId>
+      <version>${smithy.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>software.amazon.smithy</groupId>
+      <artifactId>smithy-openapi</artifactId>
+      <version>${smithy.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>software.amazon.smithy.typescript</groupId>
+      <artifactId>smithy-aws-typescript-codegen</artifactId>
+      <version>${smithy.typescript.version}</version>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <directory>${idp.run.dir}/maven-target</directory>
+  </build>
+</project>
