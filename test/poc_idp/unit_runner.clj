@@ -1,6 +1,7 @@
 (ns poc-idp.unit-runner
   (:require [clojure.test :as test]
             [poc-idp.discovery-route-test]
+            [poc-idp.grants-route-test]
             [poc-idp.oauth-discovery-test]
             [poc-idp.oauth-request-test]
             [poc-idp.oauth-signing-test]
@@ -16,6 +17,7 @@
                                              'poc-idp.oauth-discovery-test
                                              'poc-idp.token-endpoint-test
                                              'poc-idp.token-route-test
-                                             'poc-idp.discovery-route-test)]
+                                             'poc-idp.discovery-route-test
+                                             'poc-idp.grants-route-test)]
     (when (pos? (+ fail error))
       (System/exit 1))))

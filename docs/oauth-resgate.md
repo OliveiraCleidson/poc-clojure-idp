@@ -36,7 +36,7 @@ A trava do realm fica com a transação até o fim. A assinatura precisa ser loc
 
 ## Regras do primeiro uso
 
-Tudo é lido depois da trava do realm, com o relógio do banco medido depois da espera.
+Tudo é lido depois da trava do realm, com o relógio do banco medido depois da espera. Fora o prazo, a conferência é a de `idp_api.oauth_grant_eligible`, interna, que a [lista de concessões](oauth-concessoes.md) usa também.
 
 - Código dentro dos 60 s.
 - A sessão da decisão ainda existe e está nos dois prazos; o titular está ativo.
@@ -56,13 +56,13 @@ Só revoga quem repete a prova de uso: mesmo realm, cliente, código, `redirect_
 
 ## Privilégios
 
-A tabela é do migrador. Nenhum serviço nem `PUBLIC` a acessa; o dono da API lê `intent_id`, `issuance_id` e `revoked_at`, insere `intent_id`, `realm_id` e `redeemed_at` e altera só `revoked_at`. Para o resgate ele passa a ler também `nonce` e `code_challenge` da intenção e, do consentimento, `intent_id`, `realm_id`, `user_id`, `session_hash`, `access_mark`, `scope_mark`, `code_hash` e `code_expires_at`. A fronteira da V006 (repetida no `api-bootstrap.sql`), a matriz `grants.sql` e as conferências de ACL da V017 e da V018 recusam alcance indevido; no PostgreSQL 17 ou superior, também `MAINTAIN`.
+A tabela é do migrador. Nenhum serviço nem `PUBLIC` a acessa; o dono da API lê `intent_id`, `issuance_id` e `revoked_at` (e, pela V019, `redeemed_at`), insere `intent_id`, `realm_id` e `redeemed_at` e altera só `revoked_at`. Para o resgate ele passa a ler também `nonce` e `code_challenge` da intenção e, do consentimento, `intent_id`, `realm_id`, `user_id`, `session_hash`, `access_mark`, `scope_mark`, `code_hash` e `code_expires_at`. A fronteira da V006 (repetida no `api-bootstrap.sql`), a matriz `grants.sql` e as conferências de ACL da V017 e da V018 recusam alcance indevido; no PostgreSQL 17 ou superior, também `MAINTAIN`.
 
 ## Implantação e reversão
 
 Aplicar `migrate` e depois reaplicar a matriz. Reaplicar é seguro e preserva os dados.
 
-Para reverter, parar o uso pelo runtime, **esperar 60 s** e, como `idp_migrator`, numa transação (o teste `reapplies-populated-refuses-undue-reach-and-reverts-to-v017` a executa):
+Para reverter, com a V019 aplicada, [recuar a V019 antes](oauth-concessoes.md#recuo-à-revisão-anterior) e ler o que o [recuo além da V018](oauth-concessoes.md#recuo-além-da-v018) exige. Depois, parar o uso pelo runtime, **esperar 60 s** e, como `idp_migrator`, numa transação (o teste `reapplies-populated-refuses-undue-reach-and-reverts-to-v017` a executa):
 
 ```sql
 SET LOCAL ROLE idp_api_owner;
@@ -73,12 +73,12 @@ REVOKE SELECT (nonce, code_challenge) ON public.oauth_intents FROM idp_api_owner
 REVOKE SELECT (intent_id, realm_id, user_id, session_hash, access_mark, scope_mark, code_hash, code_expires_at) ON public.oauth_consents FROM idp_api_owner;
 ```
 
-**A tabela é a memória dos códigos gastos.** Apagá-la e reaplicar a V018 antes de os códigos vencerem permitiria trocar de novo um código já trocado; por isso a espera. Ela também apaga os resgates e as revogações: exportar antes, se precisar deles. Só então voltar o código (migração, fronteira, matriz, guarda da V017 e adaptador): a fronteira anterior recusa a função que não conhece.
+**A tabela é a memória dos códigos gastos.** Apagá-la e reaplicar a V018 antes de os códigos vencerem permitiria trocar de novo um código já trocado; por isso a espera. Ela também apaga os resgates e as revogações: antes, exportar com acesso restrito e verificar a recuperação. Os tokens de acesso já emitidos valem até `exp` para quem só confere a assinatura. Só então voltar o código (migração, fronteira, matriz, guarda da V017 e adaptador): a fronteira anterior recusa a função que não conhece.
 
 ## Limites
 
 - **Recuperação e invalidação.** Sair, trocar ou recuperar a senha, suspender a conta ou desativar o realm apagam a sessão da decisão, e o código não trocado deixa de valer; o usuário recomeça o pedido.
-- **Nada consulta `revoked_at` ainda.** Sem introspecção nem refresh, um token já assinado continua aceito por quem só confere a assinatura, até expirar.
+- **Só a [lista de concessões](oauth-concessoes.md) consulta `revoked_at`.** Sem introspecção nem refresh, um token já assinado continua aceito por quem só confere a assinatura, até expirar.
 - O adaptador não distingue parâmetro ausente de inválido: o endpoint precisará responder `invalid_request` ao que faltar antes de chamá-lo.
 - Não há limite de taxa nas tentativas de troca.
 - Resgates não são apagados.

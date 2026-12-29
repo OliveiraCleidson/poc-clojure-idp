@@ -561,7 +561,9 @@
                         (columns "oauth_consents" "SELECT"
                                  ["intent_id" "realm_id" "user_id" "session_hash" "access_mark" "scope_mark"
                                   "code_hash" "code_expires_at"])
-                        (columns "oauth_redemptions" "SELECT" ["intent_id" "issuance_id" "revoked_at"])
+                        (columns "oauth_redemptions" "SELECT" ["intent_id" "issuance_id" "revoked_at" "redeemed_at"])
+                        (columns "oauth_grant_revocations" "INSERT"
+                                 ["intent_id" "realm_id" "user_id" "reason" "changed" "correlation" "occurred_at"])
                         (columns "oauth_redemptions" "INSERT" ["intent_id" "realm_id" "redeemed_at"])
                         (columns "oauth_redemptions" "UPDATE" ["revoked_at"])
                         (columns "oauth_intents" "INSERT"
@@ -647,15 +649,16 @@
         (doseq [role ["idp_runtime" "idp_admin" "idp_cli_operator"]]
           (is (= [{:owner false}] (query root "SELECT pg_has_role(?, 'idp_api_owner', 'MEMBER') AS owner" role)) role))
         (is (= [{:operator false}] (query root "SELECT pg_has_role('idp_runtime', 'idp_operator', 'MEMBER') AS operator"))))
-      (testing "só as vinte funções privilegiadas, sem PUBLIC e com search_path fixo"
+      (testing "só as vinte e três funções privilegiadas, sem PUBLIC e com search_path fixo"
         (is (= (mapv (fn [name] {:proname name :owner "idp_api_owner" :prosecdef true :provolatile "v"
                                  :config "search_path=pg_catalog, pg_temp"})
                      ["accept_invite" "account_write" "change_password" "check_password_recovery"
                       "claim_invitation_delivery" "claim_password_recovery" "consume_oauth_login_proof"
                       "consume_password_recovery" "decide_oauth_intent" "finish_invitation_delivery"
-                      "finish_password_recovery" "logout_all" "oauth_scope_mark" "open_oauth_intent"
+                      "finish_password_recovery" "list_oauth_grants" "logout_all" "oauth_grant_eligible"
+                      "oauth_scope_mark" "open_oauth_intent"
                       "prepare_oauth_intent" "prepare_password_recovery" "read_oauth_client"
-                      "redeem_oauth_code" "request_password_recovery" "retry_invitation_delivery"])
+                      "redeem_oauth_code" "request_password_recovery" "retry_invitation_delivery" "revoke_oauth_grant"])
                (query root "SELECT proname::text, proowner::regrole::text AS owner, prosecdef, provolatile::text, array_to_string(proconfig, ';') AS config FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace ORDER BY 1")))
         (is (= {"account_write" #{"idp_api_owner" "idp_operator" "idp_runtime"}
                 "accept_invite" #{"idp_api_owner" "idp_runtime"}
@@ -676,7 +679,10 @@
                 "prepare_oauth_intent" #{"idp_api_owner" "idp_runtime"}
                 "consume_oauth_login_proof" #{"idp_api_owner" "idp_runtime"}
                 "decide_oauth_intent" #{"idp_api_owner" "idp_runtime"}
-                "redeem_oauth_code" #{"idp_api_owner" "idp_runtime"}}
+                "redeem_oauth_code" #{"idp_api_owner" "idp_runtime"}
+                "oauth_grant_eligible" #{"idp_api_owner"}
+                "list_oauth_grants" #{"idp_api_owner" "idp_runtime"}
+                "revoke_oauth_grant" #{"idp_api_owner" "idp_runtime"}}
                (update-vals (group-by :proname (query root "SELECT p.proname::text, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.pronamespace = 'idp_api'::regnamespace"))
                             #(set (map :grantee %))))))
       (testing "escrita direta e SET ROLE negados"

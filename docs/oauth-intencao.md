@@ -73,6 +73,18 @@ O login do pedido é uma tela própria, que volta ao pedido em vez de ir a `/ses
 
 Cookie de um desses nomes repetido ou sem `=`, ou qualquer vírgula no cabeçalho `Cookie`, recusa: outra aplicação no mesmo host que grave cookie com vírgula impede as telas do pedido.
 
+### Ampliação de permissões (RES-10)
+
+Pedir mais do que antes é um pedido novo, com `state` e verifier próprios, e `nonce` quando leva `openid` (sem `openid`, o `nonce` é recusado). A intenção dele nasce ao abrir o pedido, e a decisão é nova:
+
+- A tela apresenta o conjunto inteiro pedido, não só o que foi acrescentado.
+- Recusar não altera a concessão anterior: o consentimento, o resgate e o token já emitido continuam como estavam.
+- Aprovar gera outro consentimento, outro código e outros tokens, só com o conjunto daquela intenção. Nada se soma entre concessões: um pedido menor, feito depois de um maior, recebe só o menor.
+- `include_granted_scopes` só é aceito ausente, vazio ou `false`. Com `true`, a resposta é `invalid_request` e nenhum pedido é aberto.
+- Se o conjunto permitido ao cliente for reduzido entre a tela e a decisão, e algum escopo pedido sair dele, a decisão é recusada com página local, sem código. Um pedido novo dentro do limite reduzido segue normalmente.
+
+Ampliar não substitui nem revoga o token anterior: ele vale, com o escopo que já tinha, até expirar. A API protegida decide pelo `scope` do token que recebeu.
+
 ### SSO e seus limites
 
 - Uma sessão vigente do realm, deste login ou do comum, leva direto à tela de decisão, para qualquer aplicação do realm, sem senha.
@@ -95,7 +107,7 @@ Cookie de um desses nomes repetido ou sem `=`, ou qualquer vírgula no cabeçalh
 | sair, encerrar todas as sessões, trocar ou recuperar a senha, suspender a conta | a sessão é apagada: o pedido volta a pedir login, a decisão recusa e o código ainda não trocado não vale |
 | desativar o realm | apaga as sessões; nada abre, prepara, decide ou troca |
 | revogar o acesso ou retirar escopo consentido | a decisão recusa; o [resgate](oauth-resgate.md) recusa o código |
-| repetir um código já trocado, com a mesma prova | marca o resgate como revogado; a sessão continua, e nada consulta `revoked_at` ainda |
+| repetir um código já trocado, com a mesma prova | marca o resgate como revogado; a sessão continua, e a concessão sai da [lista](oauth-concessoes.md) |
 
 ### Privilégio e o que não está provado
 
@@ -125,7 +137,7 @@ DROP TABLE public.oauth_consents;
 DROP TABLE public.oauth_intents;
 ```
 
-**Isso apaga o registro dos consentimentos:** exportar antes, se precisar dele. Só então voltar o código (migração, fronteira, matriz, adaptador e caso de uso): a fronteira anterior recusa funções que não conhece.
+**Isso apaga o registro dos consentimentos:** antes, exportar com acesso restrito e verificar a recuperação. Só então voltar o código (migração, fronteira, matriz, adaptador e caso de uso): a fronteira anterior recusa funções que não conhece.
 
 ## Fora desta etapa
 

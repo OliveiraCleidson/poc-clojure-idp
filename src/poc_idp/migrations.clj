@@ -20,7 +20,8 @@
                  "migrations/V015__api_resources.sql"
                  "migrations/V016__oauth_client_read.sql"
                  "migrations/V017__oauth_intents.sql"
-                 "migrations/V018__oauth_redemptions.sql"])
+                 "migrations/V018__oauth_redemptions.sql"
+                 "migrations/V019__oauth_grants.sql"])
 
 ;; A fronteira da V006, sem cópia: repetida depois de todas as migrações, confere os objetos recém-criados
 ;; antes do commit.

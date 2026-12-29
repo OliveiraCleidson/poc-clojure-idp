@@ -7,6 +7,7 @@
             [poc-idp.db :as db]
             [poc-idp.delegation-test]
             [poc-idp.delivery-test]
+            [poc-idp.grants-route-db-test]
             [poc-idp.integration-test]
             [poc-idp.invitation-test]
             [poc-idp.migrations :as migrations]
@@ -16,6 +17,7 @@
             [poc-idp.oauth-emission-test]
             [poc-idp.oauth-exchange-signing-test]
             [poc-idp.oauth-exchange-test]
+            [poc-idp.oauth-grants-test]
             [poc-idp.oauth-intent-test]
             [poc-idp.oauth-redemption-test]
             [poc-idp.oauth-routes-test]
@@ -177,6 +179,8 @@
                                                  (test/run-tests 'poc-idp.oauth-authorization-test)
                                                  ["--oauth-redemption-tests"]
                                                  (test/run-tests 'poc-idp.oauth-redemption-test)
+                                                 ["--oauth-grant-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-grants-test)
                                                  ["--oauth-exchange-tests"]
                                                  (test/run-tests 'poc-idp.oauth-exchange-test)
                                                  ["--oauth-exchange-signing-tests"]
@@ -187,6 +191,8 @@
                                                  (test/run-tests 'poc-idp.oauth-discovery-db-test)
                                                  ["--oauth-emission-tests"]
                                                  (test/run-tests 'poc-idp.oauth-emission-test)
+                                                 ["--oauth-grants-route-tests"]
+                                                 (test/run-tests 'poc-idp.grants-route-db-test)
                                                  ["--oauth-jetty-tests"]
                                                  (test/run-tests 'poc-idp.token-jetty-test)
                                                  ["--recovery-tests"] (test/run-tests 'poc-idp.recovery-test
@@ -212,11 +218,13 @@
                                                                  'poc-idp.oauth-intent-test
                                                                  'poc-idp.oauth-authorization-test
                                                                  'poc-idp.oauth-redemption-test
+                                                                 'poc-idp.oauth-grants-test
                                                                  'poc-idp.oauth-exchange-test
                                                                  'poc-idp.oauth-exchange-signing-test
                                                                  'poc-idp.oauth-routes-test
                                                                  'poc-idp.oauth-discovery-db-test
                                                                  'poc-idp.oauth-emission-test
+                                                                 'poc-idp.grants-route-db-test
                                                                  'poc-idp.token-jetty-test)))]
                     (pos? (+ fail error)))
                   (finally

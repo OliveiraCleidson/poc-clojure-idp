@@ -44,12 +44,13 @@
   "Realm sintético com a aplicação Lena, um cliente, uma API com três escopos, dois deles permitidos, e uma conta com
   acesso e sessão."
   [admin-ds runtime-ds label]
-  (let [{:keys [realm-id user-id tokens]} (it/account-fixture! admin-ds runtime-ds label)
+  (let [{:keys [realm-id user-id email password tokens]} (it/account-fixture! admin-ds runtime-ds label)
         realm (str realm-id)
         app (:id (applications/create! admin-ds realm "Lena" (str user-id)))
         client (:id (clients/create! admin-ds realm (str app) redirect))
         api (:id (resources/create! admin-ds realm "lena" "prod" audience))
-        fx {:realm-id realm-id :user-id user-id :session (first tokens) :app app :client client :api api}]
+        fx {:realm-id realm-id :user-id user-id :session (first tokens) :other-session (second tokens)
+            :email email :password password :app app :client client :api api}]
     (doseq [scope ["cursos:ler" "cursos:escrever" "cursos:apagar"]]
       (resources/add-scope! admin-ds realm (str api) scope))
     (permit! admin-ds fx client "cursos:ler" "cursos:escrever")
@@ -444,11 +445,17 @@
    "SELECT row_to_json(c)::text AS row FROM oauth_consents c ORDER BY c.intent_id"
    "SELECT row_to_json(r)::text AS row FROM oauth_redemptions r ORDER BY r.intent_id"])
 
-;; A reversão documentada em docs/oauth-resgate.md, como o idp_migrator a executa.
+;; A reversão documentada em docs/oauth-resgate.md, como o idp_migrator a executa, precedida do que a V019 exige
+;; (docs/oauth-concessoes.md): a auditoria dela referencia o resgate.
 (def ^:private revert-statements
   ["SET LOCAL ROLE idp_api_owner"
    "DROP FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text)"
+   "DROP FUNCTION idp_api.list_oauth_grants(uuid, bytea)"
+   "DROP FUNCTION idp_api.revoke_oauth_grant(uuid, bytea, uuid, uuid)"
+   "DROP FUNCTION idp_api.oauth_grant_eligible(uuid, uuid, timestamptz)"
    "RESET ROLE"
+   "DROP INDEX public.oauth_consents_owner_idx"
+   "DROP TABLE public.oauth_grant_revocations"
    "DROP TABLE public.oauth_redemptions"
    "REVOKE SELECT (nonce, code_challenge) ON public.oauth_intents FROM idp_api_owner"
    "REVOKE SELECT (intent_id, realm_id, user_id, session_hash, access_mark, scope_mark, code_hash, code_expires_at) ON public.oauth_consents FROM idp_api_owner"])
@@ -495,9 +502,9 @@
                   ["GRANT SELECT ON oauth_redemptions TO idp_operator"
                    "REVOKE SELECT ON oauth_redemptions FROM idp_operator"
                    "resgate OAuth: acesso direto de" [migrate matrix]]
-                  ["GRANT SELECT (redeemed_at) ON oauth_redemptions TO idp_api_owner"
-                   "REVOKE SELECT (redeemed_at) ON oauth_redemptions FROM idp_api_owner"
-                   "privilégio excessivo: oauth_redemptions.redeemed_at:SELECT" [migrate]]
+                  ["GRANT SELECT (realm_id) ON oauth_redemptions TO idp_api_owner"
+                   "REVOKE SELECT (realm_id) ON oauth_redemptions FROM idp_api_owner"
+                   "privilégio excessivo: oauth_redemptions.realm_id:SELECT" [migrate]]
                   ["GRANT DELETE ON oauth_redemptions TO idp_api_owner"
                    "REVOKE DELETE ON oauth_redemptions FROM idp_api_owner"
                    "privilégio excessivo: oauth_redemptions:DELETE" [migrate]]
@@ -534,7 +541,7 @@
             (is (:applied (migrate))))
           (matrix)
           (is (= [{:gone true}]
-                 (d/query root "SELECT to_regclass('public.oauth_redemptions') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'redeem_oauth_code') AND NOT has_column_privilege('idp_api_owner', 'public.oauth_consents', 'code_hash', 'SELECT') AND NOT has_column_privilege('idp_api_owner', 'public.oauth_intents', 'nonce', 'SELECT') AS gone")))
+                 (d/query root "SELECT to_regclass('public.oauth_redemptions') IS NULL AND to_regclass('public.oauth_grant_revocations') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname IN ('redeem_oauth_code', 'oauth_grant_eligible', 'list_oauth_grants', 'revoke_oauth_grant')) AND NOT has_column_privilege('idp_api_owner', 'public.oauth_consents', 'code_hash', 'SELECT') AND NOT has_column_privilege('idp_api_owner', 'public.oauth_intents', 'nonce', 'SELECT') AS gone")))
           (let [{:keys [grant]} (issue! runtime-ds fx)]
             (is (:applied (migrate)))
             (matrix)

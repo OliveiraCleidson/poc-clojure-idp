@@ -8,6 +8,7 @@
             [poc-idp.oauth.authorization :as oauth-authorization]
             [poc-idp.oauth.discovery :as oauth-discovery]
             [poc-idp.oauth.exchange :as oauth-exchange]
+            [poc-idp.oauth.grants :as oauth-grants]
             [poc-idp.oauth.request :as oauth-request]
             [poc-idp.oauth.signing :as oauth-signing]
             [poc-idp.realms :as realms]
@@ -22,7 +23,8 @@
            [java.nio ByteBuffer]
            [java.security MessageDigest SecureRandom]
            [java.sql SQLException]
-           [java.time Duration Instant]
+           [java.time Duration Instant ZoneOffset]
+           [java.time.format DateTimeFormatter]
            [java.net URI]
            [java.util Base64 Locale UUID]))
 
@@ -370,6 +372,118 @@
             (error-page status realm-name message)
             (throw exception)))))))
 
+;; --- concessões do titular (RES-08, RES-09) ---------------------------------
+
+(def ^:private grant-time
+  (.withZone (DateTimeFormatter/ofPattern "dd/MM/yyyy HH:mm:ss 'UTC'") ZoneOffset/UTC))
+
+(defn- grants-route-match
+  "[realm-id grant-id] da lista (grant-id nil) ou da revogação, ou nil. Só UUIDs em minúsculas."
+  [uri]
+  (when-let [[_ realm-id grant-id]
+             (re-matches #"/realms/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/grants(?:/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/revoke)?"
+                         uri)]
+    [(UUID/fromString realm-id) (some-> grant-id UUID/fromString)]))
+
+(defn- grants-path [realm-id]
+  (str "/realms/" realm-id "/grants"))
+
+(defn- grants-page
+  "Sem script: o formulário é enviado pelo navegador, e por isso a Referrer-Policy é a das telas do pedido, com a qual
+  o POST leva a Origin."
+  [status body]
+  (assoc (authorization-html body "") :status status))
+
+(defn- grants-refusal [status message href label]
+  (grants-page status (str "<main><h1>IdP local</h1><p class=\"error\" role=\"alert\">" (escape-html message)
+                           "</p><a href=\"" href "\">" label "</a></main>")))
+
+(defn- grant-section [realm-id csrf {:keys [grant-id client-id application-name resource-key environment audience
+                                            scopes openid? granted-at]}]
+  (str "<section><h2>" (escape-html application-name) "</h2><dl>"
+       ;; É o que separa duas concessões iguais; o botão o anuncia por aria-describedby.
+       "<dt>Identificador da concessão</dt><dd id=\"grant-" grant-id "\">" grant-id "</dd>"
+       (apply str (for [[label value] [["Aplicação" application-name]
+                                       ["Identificador de cliente" client-id]
+                                       ["Recurso (API)" resource-key]
+                                       ["Ambiente" environment]
+                                       ["Audiência" audience]
+                                       ["Identificação da conta (openid)" (if openid? "Sim" "Não")]
+                                       ["Concedida em" (.format ^DateTimeFormatter grant-time ^Instant granted-at)]]]
+                    (str "<dt>" label "</dt><dd>" (escape-html value) "</dd>")))
+       "</dl><h3>Escopos</h3><ul>"
+       (apply str (map #(str "<li>" (escape-html %) "</li>") (sort scopes)))
+       "</ul><form method=\"post\" action=\"" (grants-path realm-id) "/" grant-id "/revoke\">"
+       "<input type=\"hidden\" name=\"csrf\" value=\"" (escape-html csrf) "\">"
+       "<button type=\"submit\" aria-describedby=\"grant-" grant-id "\">Revogar</button></form></section>"))
+
+(defn- grants-list-page [realm-id realm-name csrf grants]
+  (grants-page
+   200
+   (str "<main><h1>Concessões em " (escape-html realm-name) "</h1>"
+        "<p>Acessos que você concedeu a aplicações e que continuam vigentes. Revogar encerra só a concessão escolhida: "
+        "você continua conectado e as outras concessões ficam. Tokens já emitidos podem continuar valendo até "
+        "expirar.</p>"
+        (if (seq grants)
+          (apply str (map #(grant-section realm-id csrf %) grants))
+          "<p>Nenhuma concessão vigente.</p>")
+        "<p><a href=\"/realms/" realm-id "/session\">Voltar à sessão</a></p></main>")))
+
+(defn- grants-cookies
+  "Sessão e CSRF enviados pelo navegador, ou nil quando algum dos dois é ambíguo."
+  [request realm-id]
+  (let [session (authorization-cookie-state request (str "idp_session_" realm-id))
+        csrf (authorization-cookie-state request (str "idp_csrf_" realm-id))]
+    (when-not (or (:ambiguous? session) (:ambiguous? csrf))
+      {:session (:value session) :csrf (present (:value csrf))})))
+
+(defn- grants-invalid [realm-id]
+  (grants-refusal 403 "A solicitação não pôde ser validada. Atualize a página de concessões e tente novamente."
+                  (grants-path realm-id) "Voltar às concessões"))
+
+(defn- grants-list
+  "Só lê. Sem sessão válida vai ao login, sem dado algum."
+  [ds secure? request realm-id realm-name]
+  (let [{:keys [session csrf] :as cookies} (grants-cookies request realm-id)]
+    (if-not (and cookies (nil? (:query-string request)))
+      (grants-invalid realm-id)
+      (let [{:keys [status grants]} (oauth-grants/list-grants ds realm-id session)]
+        (if-not (= :ok status)
+          {:status 303 :headers {"location" (str "/realms/" realm-id "/login") "cache-control" "no-store"} :body ""}
+          (let [value (or csrf (token))
+                response (grants-list-page realm-id realm-name value grants)]
+            (if csrf
+              response
+              (response-cookie response (csrf-cookie (str "idp_csrf_" realm-id) value (str "/realms/" realm-id "/")
+                                                     secure?)))))))))
+
+(defn- grants-revoke
+  "Origin, query, tipo e campos exatos do formulário, cookies sem ambiguidade e CSRF, nesta ordem, antes do banco. A
+  sessão e o dono da concessão são conferidos por revoke!; alheia e inexistente saem iguais."
+  [ds origin request realm-id grant-id correlation]
+  (let [fields (authorization-form origin request #{"csrf"})
+        {:keys [session csrf]} (grants-cookies request realm-id)]
+    ;; Cookie ambíguo não deixa csrf para comparar, e constant-equal? recusa o ausente.
+    (if-not (and fields (constant-equal? csrf (get fields "csrf")))
+      (grants-invalid realm-id)
+      (case (:status (oauth-grants/revoke! ds realm-id session grant-id correlation))
+        :ok (authorization-redirect (grants-path realm-id))
+        :not-found (grants-refusal 404 "Concessão não encontrada." (grants-path realm-id) "Voltar às concessões")
+        :session-invalid (grants-refusal 401 "Sessão inválida. Entre novamente." (str "/realms/" realm-id "/login")
+                                         "Voltar ao login")))))
+
+(defn- grants-handler [ds origin secure? request correlation realm-id grant-id]
+  (let [realm (realms/find-by-id ds realm-id)
+        login (str "/realms/" realm-id "/login")
+        method (:request-method request)]
+    (cond
+      (not realm) (grants-refusal 404 "Realm não encontrado." login "Voltar ao login")
+      (not (:active realm)) (grants-refusal 403 "Este realm está inativo." login "Voltar ao login")
+      (and (= :get method) (not grant-id)) (grants-list ds secure? request realm-id (:display_name realm))
+      (and (= :post method) grant-id) (grants-revoke ds origin request realm-id grant-id
+                                                     (UUID/fromString correlation))
+      :else (grants-refusal 404 "Página não encontrada." (grants-path realm-id) "Voltar às concessões"))))
+
 (defn- realm-handler [ds origin secure? request correlation id action]
   (if-let [realm (realm-row ds id)]
     (let [id (str (:id realm))
@@ -398,7 +512,8 @@
         (and (= :get method) (= "session" action))
         (if-let [session-user (auth/session-user ds (:id realm) (cookie request session-name))]
           (let [response (html (str "<main><h1>" (escape-html realm-name) "</h1><p>Você entrou como <strong>" (escape-html (:email session-user))
-                                    "</strong>.</p><form method=\"post\" action=\"/realms/" id "/logout\"><input type=\"hidden\" name=\"csrf\" value=\""
+                                    "</strong>.</p><p><a href=\"/realms/" id "/grants\">Concessões a aplicações</a></p>"
+                                    "<form method=\"post\" action=\"/realms/" id "/logout\"><input type=\"hidden\" name=\"csrf\" value=\""
                                     (escape-html csrf) "\"><button>Sair</button></form><form method=\"post\" action=\"/realms/" id
                                     "/logout-all\"><input type=\"hidden\" name=\"csrf\" value=\"" (escape-html csrf)
                                     "\"><button>Encerrar todas as minhas sessões</button></form></main>"))]
@@ -620,6 +735,10 @@
                              (let [[realm-id intent-id action] (authorization-route-match (:uri request))]
                                (authorization-route ds origin secure? request realm-id intent-id action))
 
+                             (grants-route-match (:uri request))
+                             (let [[realm-id grant-id] (grants-route-match (:uri request))]
+                               (grants-handler ds origin secure? request correlation realm-id grant-id))
+
                              (and (= :get (:request-method request)) (= "/assets/login.js" (:uri request)))
                              {:status 200 :headers {"content-type" "text/javascript; charset=utf-8" "cache-control" "public, max-age=300" "x-content-type-options" "nosniff"}
                               :body (slurp (io/resource "public/login.js"))}
@@ -686,6 +805,7 @@
                                            "origin_match" (or (not= :post (:request-method request))
                                                               (same-origin? origin (header request "origin")))
                                            "csrf_match" (when-not (or (authorization-uri? (:uri request))
+                                                                      (grants-route-match (:uri request))
                                                                       (token-endpoint/realm-of request))
                                                           (if (= :post (:request-method request))
                                                             (let [[_ realm-id route] (re-matches #"/realms/([^/]+)/(login|logout|logout-all|password|recovery|recovery-consume|admin|invitations)(?:/.*)?" (:uri request))]
@@ -699,7 +819,9 @@
     (wrap-request-body-limit
      (fn [request]
        ;; As rotas do pedido e a troca leem query e corpo por conta própria, com decodificação estrita.
-       (if (or (authorization-uri? (:uri request)) (token-endpoint/realm-of request))
+       (if (or (authorization-uri? (:uri request))
+               (grants-route-match (:uri request))
+               (token-endpoint/realm-of request))
          (dispatch request)
          (parsed request)))
      origin)))

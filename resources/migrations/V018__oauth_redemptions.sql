@@ -27,6 +27,47 @@ GRANT SELECT (intent_id, issuance_id, revoked_at), INSERT (intent_id, realm_id, 
 SELECT pg_catalog.set_config('poc_idp.invoker_role', pg_catalog.current_setting('role'), true);
 SET LOCAL ROLE idp_api_owner;
 
+-- Interna, sem EXECUTE para o serviço, comum ao resgate e à listagem de concessões (V019): o que sustentou a decisão
+-- ainda sustenta o consentimento. Sessão dela, titular, realm, cadastro, acesso e escopos; não olha o prazo do código
+-- nem o resgate. Quem chama já tomou a trava do realm.
+CREATE OR REPLACE FUNCTION idp_api.oauth_grant_eligible(p_realm uuid, p_intent uuid, p_now timestamptz)
+RETURNS boolean
+LANGUAGE sql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+    SELECT EXISTS (
+        SELECT 1
+          FROM public.oauth_consents k
+          JOIN public.oauth_intents o ON o.realm_id = k.realm_id AND o.id = k.intent_id
+         WHERE k.realm_id = p_realm AND k.intent_id = p_intent
+           -- A sessão da decisão, ainda vigente, do mesmo titular ativo.
+           AND EXISTS (SELECT 1 FROM public.realm_sessions s
+                         JOIN public.realm_users u ON u.realm_id = s.realm_id AND u.id = s.user_id
+                        WHERE s.realm_id = p_realm AND s.token_hash = k.session_hash
+                          AND s.user_id = k.user_id AND s.idle_expires_at > p_now
+                          AND s.absolute_expires_at > p_now AND u.active)
+           -- O cadastro sustenta o que sustentou a decisão: realm ativo, cliente, destino, API e escopos na última
+           -- versão.
+           AND idp_api.oauth_scope_mark(p_realm, o.application_id, o.client_id, o.resource_id, o.redirect_uri,
+                                        o.scopes) IS NOT NULL
+           -- Nos históricos, id > marca só segue a ordem dos commits porque a CLI toma a trava do realm antes de
+           -- inserir. V009: o acesso está concedido agora e não foi revogado depois da marca; conceder de novo não
+           -- apaga.
+           AND (SELECT e.action FROM public.application_access_events e
+                 WHERE e.realm_id = p_realm AND e.application_id = o.application_id AND e.user_id = k.user_id
+                 ORDER BY e.id DESC LIMIT 1) IS NOT DISTINCT FROM 'grant'
+           AND NOT EXISTS (SELECT 1 FROM public.application_access_events e
+                            WHERE e.realm_id = p_realm AND e.application_id = o.application_id
+                              AND e.user_id = k.user_id AND e.id > k.access_mark AND e.action = 'revoke')
+           -- V015: nenhuma versão posterior à marca sem algum escopo consentido, inclusive vazia e já substituída.
+           AND NOT EXISTS (SELECT 1 FROM public.client_scope_sets v
+                            WHERE v.realm_id = p_realm AND v.application_id = o.application_id
+                              AND v.client_id = o.client_id AND v.resource_id = o.resource_id AND v.id > k.scope_mark
+                              AND NOT o.scopes <@ ARRAY(SELECT i.scope FROM public.client_scope_set_items i
+                                                         WHERE i.set_id = v.id AND i.realm_id = p_realm
+                                                           AND i.resource_id = o.resource_id)))
+$function$;
+
 -- Troca o código uma única vez. redemption_status: 'ok', 'invalid_grant' ou 'invalid_target'; só 'ok' traz os dados
 -- de assinatura. A prova de uso é realm, código, cliente, redirect_uri e PKCE: divergência é invalid_grant, sem
 -- efeito. Com a prova correta, código já trocado grava a revogação daquele resgate, mesmo vencido e com qualquer
@@ -59,8 +100,7 @@ BEGIN
     v_now := clock_timestamp();
     redemption_status := 'invalid_grant';
 
-    SELECT o.id, o.application_id, o.resource_id, o.openid, o.nonce, o.scopes, a.audience_uri,
-           k.user_id, k.session_hash, k.access_mark, k.scope_mark, k.code_expires_at
+    SELECT o.id, o.openid, o.nonce, o.scopes, a.audience_uri, k.user_id, k.code_expires_at
       INTO v_grant
       FROM public.oauth_consents k
       JOIN public.oauth_intents o ON o.realm_id = k.realm_id AND o.id = k.intent_id
@@ -78,30 +118,7 @@ BEGIN
     END IF;
 
     IF v_grant.code_expires_at <= v_now
-       -- A sessão da decisão, ainda vigente, do mesmo titular ativo.
-       OR NOT EXISTS (SELECT 1 FROM public.realm_sessions s
-                        JOIN public.realm_users u ON u.realm_id = s.realm_id AND u.id = s.user_id
-                       WHERE s.realm_id = p_realm AND s.token_hash = v_grant.session_hash
-                         AND s.user_id = v_grant.user_id AND s.idle_expires_at > v_now
-                         AND s.absolute_expires_at > v_now AND u.active)
-       -- O cadastro sustenta o que sustentou a decisão: realm ativo, cliente, destino, API e escopos na última versão.
-       OR idp_api.oauth_scope_mark(p_realm, v_grant.application_id, p_client, v_grant.resource_id, p_redirect_uri,
-                                   v_grant.scopes) IS NULL
-       -- Nos históricos, id > marca só segue a ordem dos commits porque a CLI toma a trava do realm antes de inserir.
-       -- V009: o acesso está concedido agora e não foi revogado depois da marca; conceder de novo não apaga.
-       OR (SELECT e.action FROM public.application_access_events e
-            WHERE e.realm_id = p_realm AND e.application_id = v_grant.application_id AND e.user_id = v_grant.user_id
-            ORDER BY e.id DESC LIMIT 1) IS DISTINCT FROM 'grant'
-       OR EXISTS (SELECT 1 FROM public.application_access_events e
-                   WHERE e.realm_id = p_realm AND e.application_id = v_grant.application_id
-                     AND e.user_id = v_grant.user_id AND e.id > v_grant.access_mark AND e.action = 'revoke')
-       -- V015: nenhuma versão posterior à marca sem algum escopo consentido, inclusive vazia e já substituída.
-       OR EXISTS (SELECT 1 FROM public.client_scope_sets s
-                   WHERE s.realm_id = p_realm AND s.application_id = v_grant.application_id AND s.client_id = p_client
-                     AND s.resource_id = v_grant.resource_id AND s.id > v_grant.scope_mark
-                     AND NOT v_grant.scopes <@ ARRAY(SELECT i.scope FROM public.client_scope_set_items i
-                                                      WHERE i.set_id = s.id AND i.realm_id = p_realm
-                                                        AND i.resource_id = v_grant.resource_id)) THEN
+       OR NOT idp_api.oauth_grant_eligible(p_realm, v_grant.id, v_now) THEN
         RETURN;
     END IF;
 
@@ -127,6 +144,7 @@ BEGIN
 END
 $function$;
 
+REVOKE ALL ON FUNCTION idp_api.oauth_grant_eligible(uuid, uuid, timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text) FROM PUBLIC;
 
 SELECT pg_catalog.set_config('role', pg_catalog.current_setting('poc_idp.invoker_role'), true);
@@ -154,7 +172,9 @@ BEGIN
           FROM granted g LEFT JOIN pg_roles r ON r.oid = g.grantee
          WHERE g.grantee <> v_owner
            AND NOT COALESCE(r.rolname = 'idp_api_owner' AND NOT g.grantable AND CASE g.privilege
-                   WHEN 'SELECT' THEN g.column_name::text = ANY (ARRAY['intent_id', 'issuance_id', 'revoked_at'])
+                   WHEN 'SELECT' THEN g.column_name::text = ANY (ARRAY['intent_id', 'issuance_id', 'revoked_at',
+                                                                       -- V019: a listagem a lê.
+                                                                       'redeemed_at'])
                    WHEN 'INSERT' THEN g.column_name::text = ANY (ARRAY['intent_id', 'realm_id', 'redeemed_at'])
                    WHEN 'UPDATE' THEN g.column_name::text = 'revoked_at'
                END, false)

@@ -599,7 +599,8 @@
    "SELECT row_to_json(c)::text AS row FROM oauth_consents c ORDER BY c.intent_id"])
 
 ;; A reversão documentada em docs/oauth-intencao.md, como o idp_migrator a executa, precedida do que a V018 exige
-;; (docs/oauth-resgate.md): a tabela dela referencia o consentimento.
+;; (docs/oauth-resgate.md): a tabela dela referencia o consentimento. Antes dela, a auditoria da V019 referencia o
+;; resgate (docs/oauth-concessoes.md).
 (def ^:private revert-statements
   ["SET LOCAL ROLE idp_api_owner"
    "DROP FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text)"
@@ -608,7 +609,11 @@
    "DROP FUNCTION idp_api.prepare_oauth_intent(uuid, uuid, bytea, bytea, bytea)"
    "DROP FUNCTION idp_api.open_oauth_intent(uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea)"
    "DROP FUNCTION idp_api.oauth_scope_mark(uuid, uuid, uuid, uuid, text, text[])"
+   "DROP FUNCTION idp_api.list_oauth_grants(uuid, bytea)"
+   "DROP FUNCTION idp_api.revoke_oauth_grant(uuid, bytea, uuid, uuid)"
+   "DROP FUNCTION idp_api.oauth_grant_eligible(uuid, uuid, timestamptz)"
    "RESET ROLE"
+   "DROP TABLE public.oauth_grant_revocations"
    "DROP TABLE public.oauth_redemptions"
    "DROP TABLE public.oauth_consents"
    "DROP TABLE public.oauth_intents"])
@@ -673,5 +678,5 @@
           (doseq [statement revert-statements]
             (jdbc/execute! tx [statement]))
           (is (= [{:gone true}]
-                 (d/query tx "SELECT to_regclass('public.oauth_intents') IS NULL AND to_regclass('public.oauth_consents') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace AND (proname LIKE '%oauth\\_intent%' OR proname IN ('consume_oauth_login_proof', 'oauth_scope_mark'))) AS gone"))))
+                 (d/query tx "SELECT to_regclass('public.oauth_intents') IS NULL AND to_regclass('public.oauth_consents') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace AND (proname LIKE '%oauth\\_intent%' OR proname IN ('consume_oauth_login_proof', 'oauth_scope_mark', 'oauth_grant_eligible', 'list_oauth_grants', 'revoke_oauth_grant'))) AS gone"))))
         (check "catálogo e dados" (= installed (catalog)))))))
