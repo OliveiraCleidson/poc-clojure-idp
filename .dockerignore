@@ -6,3 +6,5 @@ reviews
 docs/reviews
 docs/revisao-*.md
 docs/regressao-clojure*.sha256
+
+demos/

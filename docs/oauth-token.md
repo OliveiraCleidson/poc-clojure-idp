@@ -2,7 +2,7 @@
 
 `POST /realms/<uuid>/token` troca um código de autorização por token, com PKCE S256, para o cliente público e para o [confidencial](oauth-confidencial.md), que se autentica por `client_secret_basic`. A mesma rota [gira o refresh token](#giro-do-refresh-token) do confidencial. `poc-idp.server.token-endpoint` lê o pedido, decide CORS e traduz o resultado. Quem resgata o código e monta a resposta é `poc-idp.oauth.exchange/exchange!`; quem assina é o `issue!` de `poc-idp.oauth.signing/signer`.
 
-**Estado.** Conferido por testes sobre o handler Ring e o PostgreSQL, do `authorize` ao token (`oauth_emission_test.clj`, foco `--oauth-emission-tests`); o confidencial, do código ao token (`oauth_confidential_token_test.clj`, foco `--oauth-confidential-token-tests`). O giro do refresh token entrou com a V022. A revisão atual vai até a V025: aplique o bootstrap, o `migrate` e a matriz desta revisão, [nesta ordem](oauth-userinfo.md#instalação-e-reaplicação). A subida não confere o esquema, e a falta do que uma rota usa só aparece na chamada dela. Quem vem da V021 segue também o [corte da V021 para a V022](oauth-renovacao.md#corte-da-v021-para-a-v022), escrito antes das migrações seguintes. As referências de teste deste parágrafo não cobrem o giro. Não há prova em navegador, com TLS real ou dessa jornada por HTTP na rede. Sem `IDP_SIGNING_KEYS_DIR` toda troca válida responde 503 e nenhum código é consumido.
+**Estado.** Conferido por testes sobre o handler Ring e o PostgreSQL, do `authorize` ao token (`oauth_emission_test.clj`, foco `--oauth-emission-tests`); o confidencial, do código ao token (`oauth_confidential_token_test.clj`, foco `--oauth-confidential-token-tests`). O giro do refresh token entrou com a V022. A revisão atual vai até a V026: aplique o bootstrap, o `migrate` e a matriz desta revisão, [nesta ordem](oauth-userinfo.md#instalação-e-reaplicação). A subida não confere o esquema, e a falta do que uma rota usa só aparece na chamada dela. Quem vem da V021 segue também o [corte da V021 para a V022](oauth-renovacao.md#corte-da-v021-para-a-v022), escrito antes das migrações seguintes. As referências de teste deste parágrafo não cobrem o giro. A [jornada local](../demos/README.md) usa HTTPS, sem navegador. Sem `IDP_SIGNING_KEYS_DIR`, a troca de código responde 503 sem consumi-lo. A [emissão de serviço](gestao-servico.md#token) usa um token opaco e independe do assinador.
 
 ## Configuração
 
@@ -33,7 +33,7 @@ Trecho vazio (`&` no começo, no fim ou dobrado) é ignorado e nome sem `=` tem 
 | Campo | Regra | Recusa (400) |
 | --- | --- | --- |
 | `client_secret`, `client_assertion`, `client_assertion_type` | ausentes | sem `Basic`: `invalid_client`; com `Basic`: `invalid_request` |
-| `grant_type` | `authorization_code`, ou `refresh_token` pelas regras do [giro](#giro-do-refresh-token) | ausente: `invalid_request`; outro: `unsupported_grant_type` |
+| `grant_type` | `authorization_code`, `refresh_token` pelas regras do [giro](#giro-do-refresh-token) ou `client_credentials` pelas regras de [serviço](gestao-servico.md#token) | ausente: `invalid_request`; outro: `unsupported_grant_type` |
 | `client_id` | sem `Basic`: UUID em minúsculas, como no `authorize`; com `Basic`: ausente ou igual ao dele | `invalid_request` |
 | `redirect_uri` | literal, a troca compara | `invalid_request` se ausente |
 | `code`, `code_verifier` | a troca confere | `invalid_request` se ausentes |
@@ -148,7 +148,7 @@ A linha `http_request` traz `status`, `correlation` e `csrf_match` nulo (não h�
 - **Taxa.** Não há limite de taxa em `/token`, na troca do código e no giro, nem em `/introspect`, inclusive para tentativas de segredo.
 - **Refresh token.** O [giro](#giro-do-refresh-token) existe só para o cliente confidencial, que se autentica por `client_secret_basic`.
 - **Introspecção.** É outra [rota](oauth-introspeccao.md#rota-http). Quem se autentica nela é a instância da API, com a [credencial própria](oauth-introspeccao-credenciais.md), e não o cliente. Ela não dá refresh token por ativo.
-- **O que não existe.** `client_credentials`, `client_secret_post` e endpoint de revogação.
+- **O que não existe.** `client_secret_post` e endpoint de revogação.
 - **Corpo de `/token`.** O próprio endpoint confere o teto, para o erro sair em JSON. O servidor não o aplica antes nessa rota.
 
 A [descoberta e o JWKS](oauth-descoberta.md) são rotas de leitura à parte, sobre as mesmas chaves.

@@ -1,13 +1,14 @@
 (ns poc-idp.server.token-endpoint
   "Entrada HTTP de POST /realms/<uuid>/token (OAuth-07 parcial): lê o pedido, decide CORS e traduz o resultado da troca.
   De client_secret_basic (RFC 6749 §2.3.1) tira só o client_id e o SHA-256 do segredo: quem autentica o cliente é o
-  resgate ou o giro. grant_type=refresh_token só vale com Basic e nunca tem CORS. Não lê cookie, não resgata, não gira
+  resgate, o giro ou a emissão de serviço. refresh_token e client_credentials exigem Basic e recusam Origin. Não lê cookie, não resgata, não gira
   e não assina. A troca e o assinador do realm chegam do chamador."
   (:require [clojure.data.json :as json]
             [poc-idp.db :as db]
             [poc-idp.oauth.client :as client]
             [poc-idp.oauth.request :as oauth-request]
-            [poc-idp.server.basic :as server-basic])
+            [poc-idp.server.basic :as server-basic]
+            [poc-idp.services :as services])
   (:import [java.io InputStream]
            [java.nio.charset StandardCharsets]
            [java.sql SQLException]
@@ -181,6 +182,21 @@
       :invalid-scope (refused 400 "invalid_scope" allowed)
       :invalid-client (challenged "basic" allowed))))
 
+(defn- service-token [{:keys [ds origin]} realm fields basic correlation]
+  (let [resource (services/audience origin realm)]
+    (cond
+      (not basic) (challenged "basic" nil)
+      (or (conflicting? fields basic)
+          (some fields ["code" "refresh_token" "redirect_uri" "code_verifier"])) (refused 400 "invalid_request" nil)
+      (nil? resource) (refused 503 "temporarily_unavailable" nil)
+      :else
+      (let [grant (assoc basic :resource (when (= resource (fields "resource")) resource) :scope (fields "scope"))
+            {:keys [error] :as result} (services/issue! ds realm grant (UUID/fromString correlation))]
+        (case error
+          nil (reply 200 (json/write-str result) nil)
+          "invalid_client" (challenged "basic" nil)
+          (refused 400 error nil))))))
+
 (defn- answer-refresh
   "O giro: só com client_secret_basic. authentication já recusou o Basic com Origin."
   [deps realm-id fields basic correlation]
@@ -230,6 +246,9 @@
                sent (get-in request [:headers "origin"])]
            (cond
              (not fields) outcome
+             (= "client_credentials" (fields "grant_type"))
+             (if sent (refused 400 "invalid_request" nil)
+                 (service-token deps realm-id fields basic correlation))
              (refresh? fields) (if sent
                                  (refused 400 "invalid_request" nil)
                                  (answer-refresh deps realm-id fields basic correlation))

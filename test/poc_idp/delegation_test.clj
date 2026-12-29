@@ -611,8 +611,15 @@
     (let [granted (fn [role] (query root acl-of role role))]
       (testing "o dono da função tem só o necessário, sem posse de tabela nem repasse"
         (is (= (reduce into #{"realm_sessions:DELETE" "realm_administrators:INSERT" "realm_administrators:DELETE"
-                              "user_admin_events:INSERT" "oauth_intents:DELETE"}
-                       [(columns "oauth_intents" "SELECT"
+                              "user_admin_events:INSERT" "oauth_intents:DELETE"
+                              "service_identities:SELECT" "service_credentials:SELECT"
+                              "service_tokens:SELECT" "service_tokens:INSERT" "service_tokens:DELETE"
+                              "service_events:INSERT" "service_events:SELECT"
+                              "applications.name:UPDATE" "service_credentials.last_used_at:UPDATE"
+                              "application_invitations.cancelled_at:SELECT" "application_invitations.cancelled_at:UPDATE"}
+                       [(columns "application_invitations" "INSERT"
+                                 ["realm_id" "application_id" "user_id" "access_mark" "correlation"])
+                        (columns "oauth_intents" "SELECT"
                                  ["id" "realm_id" "application_id" "client_id" "resource_id" "redirect_uri" "state"
                                   "openid" "scopes" "cookie_hash" "expires_at" "step" "proof_hash" "session_hash"
                                   "user_id" "decision" "nonce" "code_challenge" "presented_scope_mark"])
@@ -704,8 +711,15 @@
                               "applications:SELECT" "application_clients:SELECT"
                               "application_access_events:SELECT" "application_invitations:SELECT"
                               "api_resources:SELECT" "api_resource_scopes:SELECT"
-                              "client_scope_sets:SELECT" "client_scope_set_items:SELECT"}
-                       [(columns "realm_sessions" "SELECT" ["realm_id" "user_id"])
+                              "client_scope_sets:SELECT" "client_scope_set_items:SELECT"
+                              "service_identities:SELECT" "service_identities.suspended_at:UPDATE"
+                              "service_credentials.revoked_at:UPDATE"}
+                       [(columns "service_identities" "INSERT" ["id" "realm_id" "application_id" "scopes"])
+                        (columns "service_credentials" "INSERT" ["id" "service_id" "digest"])
+                        (columns "service_credentials" "SELECT" ["id" "service_id" "created_at" "last_used_at" "revoked_at"])
+                        (columns "service_events" "SELECT" ["correlation" "service_id" "actor" "action" "target" "occurred_at"])
+                        (columns "service_events" "INSERT" ["correlation" "service_id" "action" "target"])
+                        (columns "realm_sessions" "SELECT" ["realm_id" "user_id"])
                         (columns "applications" "INSERT" ["id" "realm_id" "name" "responsible_user_id"])
                         (columns "application_registrations" "INSERT" ["realm_id" "application_id" "correlation"])
                         (columns "application_clients" "INSERT"
@@ -742,7 +756,7 @@
         (doseq [role ["idp_runtime" "idp_admin" "idp_cli_operator"]]
           (is (= [{:owner false}] (query root "SELECT pg_has_role(?, 'idp_api_owner', 'MEMBER') AS owner" role)) role))
         (is (= [{:operator false}] (query root "SELECT pg_has_role('idp_runtime', 'idp_operator', 'MEMBER') AS operator"))))
-      (testing "só as quarenta funções privilegiadas, sem PUBLIC e com search_path fixo"
+      (testing "só as funções privilegiadas, sem PUBLIC e com search_path fixo"
         (is (= (mapv (fn [name] {:proname name :owner "idp_api_owner" :prosecdef true
                                  :provolatile (if (= "authenticate_oauth_resource" name) "s" "v")
                                  :config "search_path=pg_catalog, pg_temp"})
@@ -752,7 +766,8 @@
                       "claim_invitation_delivery" "claim_password_recovery" "consume_oauth_login_proof"
                       "consume_password_recovery" "decide_oauth_consent_core" "decide_oauth_consent_v2"
                       "decide_oauth_intent" "finish_invitation_delivery"
-                      "finish_password_recovery" "introspect_oauth_access" "list_oauth_grants" "logout_all"
+                      "finish_password_recovery" "introspect_oauth_access" "issue_service_access"
+                      "list_oauth_grants" "logout_all" "manage_application"
                       "oauth_grant_eligible"
                       "oauth_refresh_policy" "oauth_scope_mark" "open_oauth_intent"
                       "prepare_oauth_consent_core" "prepare_oauth_consent_v2"
@@ -777,6 +792,8 @@
                 "prepare_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}
                 "finish_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}
                 "read_oauth_client" #{"idp_api_owner" "idp_runtime"}
+                "issue_service_access" #{"idp_api_owner" "idp_runtime"}
+                "manage_application" #{"idp_api_owner" "idp_runtime"}
                 "read_oauth_userinfo" #{"idp_api_owner" "idp_runtime"}
                 "oauth_scope_mark" #{"idp_api_owner"}
                 "open_oauth_intent" #{"idp_api_owner" "idp_runtime"}

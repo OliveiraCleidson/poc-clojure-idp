@@ -177,6 +177,8 @@ BEGIN
 
     -- Obsoleto é cancelado em definitivo. Teto, conta ou realm inativos são falha que o operador pode avaliar.
     claim_reason := CASE
+        WHEN EXISTS (SELECT 1 FROM public.application_invitations i WHERE i.id=v_invitation AND i.cancelled_at IS NOT NULL)
+            THEN 'revoked'
         WHEN v_expires <= v_now THEN 'expired'
         WHEN EXISTS (SELECT 1 FROM public.application_access_events e WHERE e.invitation_id = v_invitation)
             THEN 'consumed'
@@ -316,6 +318,8 @@ BEGIN
     SELECT i.access_mark, i.expires_at INTO v_mark, v_expires
       FROM public.application_invitations i WHERE i.id = v_invitation;
     IF v_expires <= v_now
+       OR EXISTS (SELECT 1 FROM public.application_invitations i
+                   WHERE i.id = v_invitation AND i.cancelled_at IS NOT NULL)
        OR EXISTS (SELECT 1 FROM public.application_access_events e WHERE e.invitation_id = v_invitation)
        OR EXISTS (SELECT 1 FROM public.application_access_events e
                    WHERE e.realm_id = p_realm AND e.application_id = v_application AND e.user_id = v_user

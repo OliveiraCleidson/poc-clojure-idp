@@ -27,7 +27,8 @@
                  "migrations/V022__oauth_refresh_rotation.sql"
                  "migrations/V023__oauth_introspection_credentials.sql"
                  "migrations/V024__oauth_access_introspection.sql"
-                 "migrations/V025__oauth_userinfo.sql"])
+                 "migrations/V025__oauth_userinfo.sql"
+                 "migrations/V026__service_access.sql"])
 
 ;; A fronteira da V006, sem cópia: repetida depois de todas as migrações, confere os objetos recém-criados
 ;; antes do commit.

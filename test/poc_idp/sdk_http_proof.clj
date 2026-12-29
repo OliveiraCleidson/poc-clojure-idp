@@ -197,6 +197,10 @@
            (and (false? (get reply "ok")) (false? (get reply "temDados"))))
     (check case-name "status preservado"
            (preserved? status (get reply "status") (get-in reply ["resposta" "status"])))
+    (check case-name "exceção Smithy correspondente ao status"
+           (and (true? (get reply "classeTipada"))
+                (= ({400 "InvalidRequest" 401 "Unauthenticated" 403 "Forbidden"} status)
+                   (get reply "nome"))))
     (check case-name "error.code preservado" (preserved? expected-code (get reply "codigo")))
     (check case-name "x-correlation-id preservado"
            (preserved? correlation (get reply "correlationId") (get-in reply ["resposta" "correlationId"])))

@@ -139,8 +139,10 @@
                  (it/independent-query "SELECT has_any_column_privilege(?, ?, 'SELECT, INSERT, UPDATE') OR has_table_privilege(?, ?, 'DELETE') AS allowed"
                                        role table role table))
               (str role " " table)))
-        ;; V013: o dono da API lê o nome da aplicação para compor a entrega, sem escrever nem ler o cadastro.
-        (doseq [[table privileges] [["applications" "INSERT, UPDATE"]
+        ;; V026: a API pode atualizar apenas o nome da aplicação.
+        (is (= [{:attname "name"}]
+               (it/independent-query "SELECT attname FROM pg_attribute WHERE attrelid='applications'::regclass AND attnum>0 AND has_column_privilege('idp_api_owner','applications',attname,'UPDATE')")))
+        (doseq [[table privileges] [["applications" "INSERT"]
                                     ["application_registrations" "SELECT, INSERT, UPDATE"]]]
           (is (= [{:allowed false}]
                  (it/independent-query "SELECT has_any_column_privilege('idp_api_owner', ?, ?) OR has_table_privilege('idp_api_owner', ?, 'DELETE') AS allowed"

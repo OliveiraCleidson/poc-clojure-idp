@@ -12,12 +12,18 @@
             [poc-idp.realms :as realms]
             [poc-idp.resources :as resources]
             [poc-idp.server :as server]
+            [poc-idp.services :as services]
             [poc-idp.smtp :as smtp])
   (:import [java.time Instant]
            [java.util UUID]))
 
 (def usage "Uso:
   clojure -M -m poc-idp.cli migrate
+  clojure -M -m poc-idp.cli service create <realm> <app> <escopos>
+  clojure -M -m poc-idp.cli service rotate <realm> <service> <arquivo-novo>
+  clojure -M -m poc-idp.cli service revoke <realm> <service> <credencial>
+  clojure -M -m poc-idp.cli service suspend <realm> <service>
+  clojure -M -m poc-idp.cli service history <realm> <service>
   clojure -M -m poc-idp.cli realm create <nome>
   clojure -M -m poc-idp.cli realm get <uuid>
   clojure -M -m poc-idp.cli realm list
@@ -99,6 +105,7 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
 
 (defn- validate-command! [args]
   (case (first args)
+    "service" (services/validate! (rest args))
     "migrate" (when-not (= 1 (count args)) (throw (ex-info "Uso inválido" {:code :usage})))
     "realm" (let [[_ operation & values] args]
               (case operation
@@ -245,8 +252,9 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
         purpose (case (first args) "migrate" :migration "mailer" :mailer :admin)
         ds (db/datasource purpose)]
     (try
-      (when (#{"user" "app" "client" "resource" "access" "delivery"} (first args)) (db/require-operator! ds))
+      (when (#{"user" "app" "client" "resource" "access" "delivery" "service"} (first args)) (db/require-operator! ds))
       (case (first args)
+        "service" (services/operate! ds (rest args))
         "migrate" (if (= 1 (count args)) (migrations/migrate! ds) (throw (ex-info "Uso inválido" {:code :usage})))
         "realm" (let [[_ operation & values] args]
                   (case operation
@@ -323,6 +331,7 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
       :invalid-resource-key {:code "invalid_resource_key" :message "A chave do recurso deve ter de 1 a 63 letras minúsculas, dígitos ou hífen, sem começar por hífen." :exit 3}
       :invalid-environment {:code "invalid_environment" :message "O ambiente deve ter de 1 a 63 letras minúsculas, dígitos ou hífen, sem começar por hífen." :exit 3}
       :invalid-audience-uri {:code "invalid_audience_uri" :message "A URI de audiência deve ser HTTPS absoluta, com host, sem credenciais, query, fragmento ou curinga, com até 2048 bytes." :exit 3}
+      :invalid-service-scope {:code "invalid_scope" :message "Informe escopos de serviço conhecidos e sem repetições, separados por um espaço." :exit 3}
       :invalid-scope {:code "invalid_scope" :message "O escopo deve ter de 1 a 128 caracteres ASCII visíveis, sem espaço, aspas, barra invertida ou asterisco, e não ser openid, offline_access, profile, email, address ou phone." :exit 3}
       :resource-exists {:code "resource_exists" :message "Esta chave já tem cadastro neste ambiente." :exit 4}
       :audience-in-use {:code "audience_in_use" :message "A URI de audiência já está em uso no realm." :exit 4}
@@ -398,6 +407,7 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
                (cond-> {"ok" true "data" data}
                  ;; Só a escrita publica no envelope a correlação gravada; consulta tem a própria.
                  (or (and (= "user" (first args)) (account-writes (second args)))
+                     (and (= "service" (first args)) (get data "correlation"))
                      (contains? #{["app" "create"] ["client" "create"] ["client" "create-confidential"] ["client" "add-credential"] ["client" "retire-credential"] ["client" "set-scopes"] ["resource" "create"] ["resource" "add-scope"] ["resource" "add-introspection-credential"] ["resource" "retire-introspection-credential"] ["access" "grant"] ["access" "revoke"] ["access" "invite"] ["delivery" "retry"]}
                                 (vec (take 2 args))))
                  (assoc "correlation" (get data "correlation"))

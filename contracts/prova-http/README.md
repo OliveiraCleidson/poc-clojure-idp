@@ -1,6 +1,6 @@
 # Prova de consumo da SDK contra o IdP local
 
-Chama `ListRealmUsers` com a SDK compilada contra o handler de produção no Jetty real, em `127.0.0.1` e porta efêmera, com PostgreSQL 17.6 descartável e contas sintéticas em dois realms. Fora dela, nenhuma suíte depende da SDK.
+Chama `ListRealmUsers` com a SDK compilada contra o handler de produção no Jetty real, em `127.0.0.1` e porta efêmera, com PostgreSQL 17.6 descartável e contas sintéticas em dois realms. A [jornada das demos](../../demos/README.md) também usa a SDK. Ambas são opcionais.
 
 ## Condições do ensaio
 
@@ -90,6 +90,6 @@ Cada caso imprime uma linha com status, código, nome do erro, se a classe é ti
 
 ## Limites
 
-- A SDK é usada como gerada. O relatório mostra se os erros chegam tipados, e isso não reprova a prova.
+- A SDK é usada como gerada. A prova exige as classes InvalidRequest, Unauthenticated e Forbidden para os erros JSON 400, 401 e 403 exercitados.
 - O cookie é injetado pelo transporte do cliente, depois de conferir protocolo, host, porta, método e rota do realm.
 - Não cobre 404, 503, TLS, navegador nem outros clientes.

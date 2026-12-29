@@ -162,7 +162,7 @@
              ["client_assertion" (request-of (with {"client_assertion" sentinel})) 400 "invalid_client"]
              ["client_assertion_type" (request-of (with {"client_assertion_type" "urn:x"})) 400 "invalid_client"]
              ["sem grant_type" (request-of (without "grant_type")) 400 "invalid_request"]
-             ["outro grant_type" (request-of (with {"grant_type" "client_credentials"})) 400 "unsupported_grant_type"]
+             ["outro grant_type" (request-of (with {"grant_type" "device_code"})) 400 "unsupported_grant_type"]
              ["sem client_id" (request-of (without "client_id")) 400 "invalid_request"]
              ["client_id fora da forma" (request-of (with {"client_id" sentinel})) 400 "invalid_request"]
              ["sem redirect_uri" (request-of (without "redirect_uri")) 400 "invalid_request"]
@@ -468,7 +468,7 @@
 (deftest basic-keeps-the-other-refusals-and-needs-a-key
   (doseq [[label body doubles status error]
           [["sem grant_type" (dissoc valid "grant_type") {} 400 "invalid_request"]
-           ["outro grant_type" (assoc valid "grant_type" "client_credentials") {} 400 "unsupported_grant_type"]
+           ["outro grant_type" (assoc valid "grant_type" "device_code") {} 400 "unsupported_grant_type"]
            ["refresh sem refresh_token" (assoc valid "grant_type" "refresh_token") {} 400 "invalid_request"]
            ["sem code" (dissoc valid "code") {} 400 "invalid_request"]
            ["sem chave" valid {:signer (fn [_] nil)} 503 "temporarily_unavailable"]

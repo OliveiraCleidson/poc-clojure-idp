@@ -525,7 +525,21 @@
       (testing "obsoleta não volta à fila"
         (root! "UPDATE invitation_deliveries SET status = 'failed' WHERE delivery_id = ?" delivery)
         (access/revoke! admin-ds (str a) (str portal) (str (:id ana)))
-        (is (= "delivery_obsolete" (refusal a)))))))
+        (is (= "delivery_obsolete" (refusal a))))
+      (testing "convite cancelado pela gestão não altera a entrega ao recusar retry"
+        (let [{:keys [a ana portal]} (world! admin-ds "Convite cancelado na gestão")
+              {:keys [invitation delivery]} (invite! admin-ds portal ana)]
+          (with-collector [server {:rcpt "550 no"}]
+            (run-mailer mailer-ds server))
+          (root! "UPDATE application_invitations SET cancelled_at = clock_timestamp() WHERE id = ?" invitation)
+          (let [before (row delivery)]
+            (is (= "failed" (:status before)))
+            (is (< (:attempts before) 5))
+            (is (= :delivery-obsolete
+                   (try (delivery/retry! admin-ds (str a) (str delivery))
+                        (catch clojure.lang.ExceptionInfo e (:code (ex-data e)))))
+                "a gestão recebe delivery_obsolete")
+            (is (= before (row delivery)) "a recusa não altera a entrega")))))))
 
 (deftest database-limits-each-credential-to-its-delivery-operations
   (with-open [admin-ds (db/datasource :admin)

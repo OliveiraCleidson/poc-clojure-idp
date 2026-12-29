@@ -433,7 +433,9 @@
                                  "idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
                                  "idp_api.authenticate_oauth_resource(uuid, uuid, bytea)"
                                  "idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid)"
-                                 "idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid)"]]
+                                 "idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid)"
+                                 "idp_api.issue_service_access(uuid, uuid, bytea, text, text, bytea, uuid)"
+                                 "idp_api.manage_application(uuid, uuid, bytea, text, text, uuid, text, uuid, integer, integer, uuid)"]]
                   (is (= [{:allowed true}]
                          (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" login routine))
                       routine)
@@ -676,7 +678,9 @@
                  "idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
                  "idp_api.authenticate_oauth_resource(uuid, uuid, bytea)"
                  "idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid)"
-                 "idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid)"]
+                 "idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid)"
+                 "idp_api.issue_service_access(uuid, uuid, bytea, text, text, bytea, uuid)"
+                 "idp_api.manage_application(uuid, uuid, bytea, text, text, uuid, text, uuid, integer, integer, uuid)"]
         acl-state "SELECT proacl::text AS acl FROM pg_proc WHERE oid = 'idp_api.accept_invite(uuid, uuid, text, uuid)'::regprocedure"
         configured-url (fn [login]
                          (url-of database (str "options=-c%20idp.runtime_login%3D" login)))]
@@ -711,7 +715,9 @@
                 "REVOKE EXECUTE ON FUNCTION idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.authenticate_oauth_resource(uuid, uuid, bytea) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid) FROM idp_runtime")
+                "REVOKE EXECUTE ON FUNCTION idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.issue_service_access(uuid, uuid, bytea, text, text, bytea, uuid) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.manage_application(uuid, uuid, bytea, text, text, uuid, text, uuid, integer, integer, uuid) FROM idp_runtime")
           (doseq [[label login bootstrap-state migrate-state]
                   [["operador configurado" "idp_operator" "42501" "42501"]
                    ["papel sem login" no-login "42501" "42501"]]]
@@ -859,7 +865,8 @@
         (testing "a V025 só acrescenta três rotinas, sem privilégio de relação e sem mudar as anteriores"
           (let [routines (d/query root d/userinfo-routines)
                 privileges (d/query root d/userinfo-privileges)]
-            (is (migrate! database))
+            (with-redefs [migrations/migrations (vec (take 25 migrations/migrations))]
+              (is (migrate! database)))
             (let [upgraded (d/query root d/userinfo-routines)]
               (is (= #{"public.guard_userinfo_resource" "public.guard_userinfo_dependency"
                        "idp_api.read_oauth_userinfo"}

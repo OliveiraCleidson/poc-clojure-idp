@@ -1,4 +1,4 @@
-# Convenções de ListRealmUsers
+# Convenções das APIs próprias
 
 ## Operação e formato
 
@@ -10,7 +10,7 @@ O contrato formal está em [`list-realm-users.smithy`](list-realm-users.smithy).
 
 ## Erros, correlação e sessão
 
-Os erros JSON de domínio usam `{ "error": { "code": "..." } }`: 400 `invalid_request`, 401 `unauthenticated`, 403 `forbidden` e 404 `not_found`. No GET, 403 significa sessão válida sem mandato. `protected_by_operator` é de escrita e não pertence à lista. Correlação, quando presente, é o cabeçalho `x-correlation-id`, não um campo JSON.
+Os erros JSON de domínio usam `{ "error": { "code": "..." } }`: 400 `invalid_request`, 401 `unauthenticated`, 403 `forbidden` e 404 `not_found`. Em `ListRealmUsers`, 401 significa sessão humana ausente ou inválida e 403 significa sessão válida sem mandato administrativo. Na gestão delegada, 401 significa Bearer ausente, inválido, expirado ou revogado, ou serviço ou realm que deixou de estar ativo. O 403 significa token válido sem o escopo da operação ou de outra aplicação. `protected_by_operator` é de escrita e não pertence à lista. Correlação, quando presente, é o cabeçalho `x-correlation-id`, não um campo JSON.
 
 Há dois casos distintos de HTTP 400. Paginação inválida na lista retorna JSON `invalid_request`. Já um formulário com charset não suportado, que o middleware não consegue ler, recebe corpo em texto simples. O exemplo específico desse segundo caso foi conferido no handler Ring em memória, com resposta antes da consulta do realm. O exemplo de 503 textual foi conferido da mesma forma, com falha de conexão simulada na primeira consulta ao realm. Os dois exemplos conferidos trazem correlação e não trazem `error.code`. Foi uma verificação pontual, fora da suíte, que não vale para outras falhas de parsing ou de banco, para o Jetty, para a SDK nem para uma indisponibilidade real. 503 textual, 500 HTML e respostas não JSON não são códigos de erro de domínio conhecidos.
 
@@ -18,9 +18,9 @@ A sessão humana do realm é necessária e vem de fora do modelo e dos exemplos.
 
 ## Projeção e limites do cliente
 
-A operação própria `ListRealmUsers` é o que foi gerado. O ensaio HTTP observou 17 cenários, com uma tentativa por caso. Isso limita a afirmação ao ensaio feito e não estabelece política geral de repetição. O GET é idempotente, mas a repetição pode retornar dados diferentes se a lista mudar.
+O serviço inclui `ListRealmUsers` com sessão humana e as [operações de gestão delegada](../docs/gestao-servico.md) com token de serviço. A lista humana contém somente contas comuns do realm. Administradores ficam fora do detalhe, da busca, da página e do total. A gestão de aplicação inclui qualquer conta vinculada à aplicação, mesmo administradora, mas não expõe nem altera seu mandato. A [jornada das demos](../demos/README.md) exercita ambas as formas de autenticação. O ensaio HTTP observou 17 cenários, com uma tentativa por caso. Isso limita a afirmação ao ensaio feito e não estabelece política geral de repetição. O GET é idempotente, mas a repetição pode retornar dados diferentes se a lista mudar.
 
-Nesta versão, os casos HTTP 400, 401 e 403 chegaram como erro `Unknown`, com status e `error.code`; a correlação ficou somente em `$response.headers`. É uma observação desta versão, não requisito nem promessa de tipagem. Não se deve inferir `error.code` apenas pelo status nem expor a resposta bruta em diagnóstico. Falha de transporte é distinta de resposta HTTP. A prova HTTP não exercitou 404 nem respostas não JSON, portanto esses comportamentos não são caracterizados por ela.
+O IdP identifica o tipo no cabeçalho `x-amzn-errortype` das respostas JSON administrativas. A prova de `ListRealmUsers` exige as classes Smithy `InvalidRequest`, `Unauthenticated` e `Forbidden`, preservando status, `error.code` e correlação. Não se deve inferir `error.code` apenas pelo status nem expor a resposta bruta em diagnóstico. Falha de transporte é distinta de resposta HTTP. A prova HTTP não exercitou 404 nem respostas não JSON, portanto esses comportamentos não são caracterizados por ela.
 
 Na projeção TypeScript, `total`, `limit` e `offset` são números JavaScript. `Number` representa inteiros com precisão exata até `2^53 - 1`. Acima disso, um consumidor precisa de representação e conversão explícitas para não arredondar contagens. O tipo Smithy `Long` por si só não elimina esse limite do runtime JavaScript.
 

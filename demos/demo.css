@@ -1,0 +1,12 @@
+body { margin: 0; color: #142f39; background: #f3f7f6; font: 1rem/1.5 system-ui, sans-serif; }
+main { max-width: 36rem; margin: 7vh auto; padding: 1.5rem; overflow-wrap: anywhere; }
+h1 { margin: .3rem 0; font-size: clamp(1.9rem, 6vw, 2.6rem); letter-spacing: -.04em; }
+small { color: #16675e; font-weight: 700; letter-spacing: .12em; }
+code { display: block; color: #44616b; }
+section { background: white; border-left: 4px solid #16786c; padding: 1.3rem; margin: 1.7rem 0; }
+section p { margin: .45rem 0; }
+form { display: inline-block; margin: .3rem .5rem .3rem 0; }
+button { background: #105f57; color: white; border: 1px solid #105f57; border-radius: .4rem; padding: .65rem 1rem; font: inherit; cursor: pointer; }
+section button { background: white; color: #105f57; }
+button:hover { background: #143f3c; color: white; }
+a { color: #135f69; text-underline-offset: .2em; }

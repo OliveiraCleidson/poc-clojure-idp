@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS public.application_invitations (
         FOREIGN KEY (realm_id, user_id) REFERENCES public.realm_users (realm_id, id)
 );
 
+-- A V026 permite cancelar o convite sem remover a concessão do usuário.
+ALTER TABLE public.application_invitations ADD COLUMN IF NOT EXISTS cancelled_at timestamptz;
 ALTER TABLE public.application_access_events ADD COLUMN IF NOT EXISTS invitation_id UUID;
 
 DO $$
@@ -52,7 +54,7 @@ GRANT SELECT ON public.application_invitations TO idp_operator;
 GRANT INSERT (realm_id, application_id, user_id, access_mark, correlation)
     ON public.application_invitations TO idp_operator;
 
-GRANT SELECT (id, realm_id, application_id, user_id, access_mark, expires_at)
+GRANT SELECT (id, realm_id, application_id, user_id, access_mark, expires_at, cancelled_at)
     ON public.application_invitations TO idp_api_owner;
 GRANT SELECT (id, realm_id, application_id, user_id, action, invitation_id),
       INSERT (realm_id, application_id, user_id, action, changed, actor_role, connection_role, correlation, invitation_id)
@@ -105,7 +107,7 @@ BEGIN
     -- Ausente, de outra conta ou realm, vencido, revogado ou usado saem pela mesma resposta.
     SELECT i.application_id, i.access_mark INTO v_application, v_mark
       FROM public.application_invitations i
-     WHERE i.id = p_invitation AND i.realm_id = p_realm AND i.user_id = v_user AND i.expires_at > v_now;
+     WHERE i.id = p_invitation AND i.realm_id = p_realm AND i.user_id = v_user AND i.expires_at > v_now AND i.cancelled_at IS NULL;
     IF v_application IS NULL
        OR EXISTS (SELECT 1 FROM public.application_access_events e WHERE e.invitation_id = p_invitation)
        OR EXISTS (SELECT 1 FROM public.application_access_events e

@@ -135,6 +135,12 @@ BEGIN
         GRANT EXECUTE ON FUNCTION idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid) TO idp_runtime;
     END IF;
 
+    -- V026: token de serviço e gestão delegada.
+    IF to_regprocedure('idp_api.issue_service_access(uuid,uuid,bytea,text,text,bytea,uuid)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.issue_service_access(uuid,uuid,bytea,text,text,bytea,uuid) TO idp_runtime;
+        GRANT EXECUTE ON FUNCTION idp_api.manage_application(uuid,uuid,bytea,text,text,uuid,text,uuid,integer,integer,uuid) TO idp_runtime;
+    END IF;
+
     -- O provisionador insere exatamente nas quatro colunas. Excesso conta o que herda, o que vem de PUBLIC e o
     -- que pode assumir por vínculo. A matriz não revoga concessão feita a terceiros: recusa.
     SELECT string_agg(a.attname, ', ' ORDER BY a.attnum) INTO v_wrong
@@ -201,7 +207,9 @@ BEGIN
                                               WHEN 'revoke_oauth_grant' THEN 'concessão OAuth'
                                               WHEN 'authenticate_oauth_resource' THEN 'introspecção OAuth'
                                               WHEN 'introspect_oauth_access' THEN 'introspecção OAuth'
-                                              WHEN 'read_oauth_userinfo' THEN 'UserInfo OAuth'
+                                              WHEN 'issue_service_access' THEN 'emissão M2M'
+                                                 WHEN 'manage_application' THEN 'gestão M2M'
+                                                 WHEN 'read_oauth_userinfo' THEN 'UserInfo OAuth'
                                               ELSE 'intenção OAuth' END
                                || ' ao alcance de ' || r.rolname, '; ') INTO v_wrong
       FROM pg_proc p
@@ -212,7 +220,7 @@ BEGIN
                          'decide_oauth_intent', 'redeem_oauth_code', 'redeem_oauth_code_v2', 'list_oauth_grants',
                          'revoke_oauth_grant', 'prepare_oauth_consent_v2', 'decide_oauth_consent_v2',
                          'redeem_oauth_code_v3', 'rotate_oauth_refresh', 'authenticate_oauth_resource',
-                         'introspect_oauth_access', 'read_oauth_userinfo')
+                         'introspect_oauth_access', 'read_oauth_userinfo', 'issue_service_access', 'manage_application')
        AND NOT r.rolsuper AND r.rolname <> 'idp_migrator'
        AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
             OR EXISTS (SELECT 1 FROM pg_roles g
@@ -385,6 +393,20 @@ BEGIN
         OR has_table_privilege(s.held, t.relation, v_maintain);
     IF v_wrong IS NOT NULL THEN
         RAISE EXCEPTION 'grants: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V026: nem a web nem os emissores administram diretamente credenciais ou tokens.
+    SELECT string_agg(DISTINCT t.relname, ', ') INTO v_wrong
+      FROM pg_roles r JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+      CROSS JOIN pg_class t
+     WHERE r.rolname::text IN (v_runtime, 'idp_mailer', 'idp_recovery_issuer')
+       AND t.relnamespace='public'::regnamespace
+       AND t.relname IN ('service_identities','service_credentials','service_tokens','service_events')
+       AND (has_any_column_privilege(held.oid,t.oid,'SELECT, INSERT, UPDATE, REFERENCES')
+            OR has_table_privilege(held.oid,t.oid,'DELETE, TRUNCATE, TRIGGER')
+            OR has_table_privilege(held.oid,t.oid,v_maintain));
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: tabela de serviço exposta: %', v_wrong USING ERRCODE = '42501';
     END IF;
 
     -- V008: o runtime lê o cliente só pela função; nem direto, nem por coluna, PUBLIC, herança ou SET ROLE.

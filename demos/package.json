@@ -1,0 +1,27 @@
+{
+  "name": "idp-demos",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "check": "tsc --noEmit --strict --target es2023 --module nodenext --allowImportingTsExtensions --skipLibCheck *.ts",
+    "test": "node --test *.test.ts",
+    "web": "node web.ts",
+    "sso": "node web.ts sso",
+    "api": "node api.ts",
+    "admin": "node admin.ts",
+    "m2m": "node m2m.ts",
+    "oidc": "node oidc.ts"
+  },
+  "dependencies": {
+    "@smithy/node-http-handler": "4.13.0",
+    "jose": "6.3.1",
+    "oauth4webapi": "3.8.9"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "5.8.3"
+  }
+}

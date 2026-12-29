@@ -136,7 +136,7 @@ compare_builds "$G1" "$G2" || fail "divergência entre gerações"
 
 OPENAPI="$(find "$G1" -type f -name '*.openapi.json' -print -quit)"
 [[ -s "$OPENAPI" ]] || fail "OpenAPI ausente"
-"$NODE_HOME/bin/node" - "$OPENAPI" <<'NODE' || fail "projeção OpenAPI inválida"
+"$NODE_HOME/bin/node" - "$OPENAPI" "$AST1" <<'NODE' || fail "projeção OpenAPI inválida"
 const fs = require('node:fs');
 const doc = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const path = '/realms/{realm}/admin/users';
@@ -165,6 +165,26 @@ for (const status of ['200', '400', '401', '403', '404']) {
     const shape = doc.components?.schemas?.[name];
     if (!shape?.required?.includes('error') || shape.properties?.error?.$ref !== '#/components/schemas/ApiErrorBody') errors.push(`${status} sem envelope error`);
   }
+}
+// A projeção de cada operação declarada deve manter as fronteiras HTTP da gestão.
+const { shapes } = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+for (const { target } of shapes['poc.idp.contracts#RealmAdminService'].operations) {
+  const { method, uri } = shapes[target].traits['smithy.api#http'];
+  const operation = doc.paths?.[uri]?.[method.toLowerCase()];
+  if (operation?.operationId !== target.split('#')[1]) {
+    errors.push(target + ' ausente na projeção');
+    continue;
+  }
+  if (!uri.includes('/management/')) continue;
+  const params = operation.parameters ?? [];
+  for (const label of ['realm', 'application']) {
+    if (!params.some(p => p.in === 'path' && p.name === label && p.required))
+      errors.push(target + ' sem vínculo obrigatório de ' + label);
+  }
+  if (method !== 'GET' && !params.some(p => p.in === 'header' && p.name === 'Idempotency-Key' && p.required))
+    errors.push(target + ' sem chave de idempotência obrigatória');
+  for (const status of ['200', '400', '401', '403', '404', '409', '503'])
+    if (!operation.responses[status]?.headers?.['x-correlation-id']) errors.push(target + ' sem correlação ' + status);
 }
 const apiError = doc.components?.schemas?.ApiErrorBody;
 if (!apiError?.required?.includes('code') || apiError.properties?.code?.type !== 'string') errors.push('envelope sem error.code string obrigatório');

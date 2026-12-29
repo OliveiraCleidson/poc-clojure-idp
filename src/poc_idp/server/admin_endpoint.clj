@@ -37,10 +37,10 @@
   (let [realm (realm-request/realm-row ds id)]
     (cond
       (or (not realm) (not= (:request-method request) (if action :post :get)))
-      (pages/api-error 404 "not_found")
+      (pages/smithy-error 404 "not_found")
 
       (and action (not (cookies/trusted-mutation? same-origin? origin request (:id realm))))
-      (pages/api-error 403 "request_rejected")
+      (pages/smithy-error 403 "request_rejected")
 
       :else
       (let [realm-id (:id realm)
@@ -51,8 +51,8 @@
             target (pages/json-response 200 {:user (auth/delegated-get ds realm-id token target)})
             :else (if-let [page (page-params (:query-params request))]
                     (pages/json-response 200 (auth/delegated-list ds realm-id token page))
-                    (pages/api-error 400 "invalid_request")))
+                    (pages/smithy-error 400 "invalid_request")))
           (catch clojure.lang.ExceptionInfo exception
             (if-let [[status code] (delegated-refusals (:code (ex-data exception)))]
-              (pages/api-error status code)
+              (pages/smithy-error status code)
               (throw exception))))))))

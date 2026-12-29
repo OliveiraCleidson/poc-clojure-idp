@@ -45,3 +45,9 @@
 
 (defn api-error [status code]
   (json-response status {:error {:code code}}))
+
+(defn smithy-error [status code]
+  (let [kind ({400 "InvalidRequest" 401 "Unauthenticated" 403 "Forbidden"
+               404 "NotFound" 409 "Conflict" 503 "Unavailable"} status)]
+    (cond-> (api-error status code)
+      kind (assoc-in [:headers "x-amzn-errortype"] kind))))

@@ -95,7 +95,9 @@ BEGIN
                 ('retire_oauth_introspection_credential', 'uuid, uuid, uuid, uuid'),
                 ('authenticate_oauth_resource', 'uuid, uuid, bytea'),
                 ('introspect_oauth_access', 'uuid, uuid, bytea, text, uuid'),
-                ('read_oauth_userinfo', 'uuid, uuid, uuid, uuid'))
+                ('read_oauth_userinfo', 'uuid, uuid, uuid, uuid'),
+                ('issue_service_access', 'uuid, uuid, bytea, text, text, bytea, uuid'),
+                ('manage_application', 'uuid, uuid, bytea, text, text, uuid, text, uuid, integer, integer, uuid'))
     ),
     allowed(item) AS (
         SELECT format('%s.%s:%s', t, c, 'SELECT') FROM (VALUES
@@ -111,7 +113,7 @@ BEGIN
                                             'lease_expires_at', 'last_attempt_at']),
             ('realm_sessions', ARRAY['token_hash', 'realm_id', 'user_id', 'idle_expires_at', 'absolute_expires_at']),
             ('realm_administrators', ARRAY['realm_id', 'user_id']),
-            ('application_invitations', ARRAY['id', 'realm_id', 'application_id', 'user_id', 'access_mark', 'expires_at']),
+            ('application_invitations', ARRAY['id', 'realm_id', 'application_id', 'user_id', 'access_mark', 'expires_at', 'cancelled_at']),
             ('application_access_events', ARRAY['id', 'realm_id', 'application_id', 'user_id', 'action', 'invitation_id']),
             ('application_clients', ARRAY['id', 'realm_id', 'application_id', 'redirect_uri', 'client_type',
                                           'suspended_at']),
@@ -133,6 +135,13 @@ BEGIN
             ('oauth_refresh_generations', ARRAY['intent_id', 'generation', 'digest', 'used_at', 'issuance_id',
                                                 'issued_at']))
             AS s(t, cs), unnest(cs) AS c
+        UNION ALL SELECT unnest(ARRAY['service_identities:SELECT', 'service_credentials:SELECT',
+            'service_credentials.last_used_at:UPDATE','service_tokens:SELECT','service_tokens:INSERT',
+            'service_tokens:DELETE','service_events:SELECT','service_events:INSERT'])
+        UNION ALL SELECT 'applications.name:UPDATE'
+        UNION ALL SELECT 'application_invitations.cancelled_at:UPDATE'
+        UNION ALL SELECT 'application_invitations.' || c || ':INSERT'
+          FROM unnest(ARRAY['realm_id', 'application_id', 'user_id', 'access_mark', 'correlation']) AS c
         UNION ALL SELECT 'application_access_events.' || c || ':INSERT'
           FROM unnest(ARRAY['realm_id', 'application_id', 'user_id', 'action', 'changed', 'actor_role',
                             'connection_role', 'correlation', 'invitation_id']) AS c
@@ -198,7 +207,8 @@ BEGIN
                              'api_resources', 'client_scope_sets', 'client_scope_set_items',
                              'oauth_intents', 'oauth_consents', 'oauth_redemptions', 'oauth_grant_revocations',
                              'oauth_client_credentials', 'oauth_refresh_generations',
-                             'oauth_introspection_credentials')
+                             'oauth_introspection_credentials', 'service_identities', 'service_credentials',
+                             'service_tokens', 'service_events')
     ),
     -- Serviço: os logins da API, o provisionador e quem os recebe por vínculo. Superusuários e o migrador são a
     -- manutenção confiável.
@@ -338,6 +348,8 @@ BEGIN
                                                  WHEN 'revoke_oauth_grant' THEN 'concessão OAuth'
                                                  WHEN 'authenticate_oauth_resource' THEN 'introspecção OAuth'
                                                  WHEN 'introspect_oauth_access' THEN 'introspecção OAuth'
+                                                 WHEN 'issue_service_access' THEN 'emissão M2M'
+                                                 WHEN 'manage_application' THEN 'gestão M2M'
                                                  WHEN 'read_oauth_userinfo' THEN 'UserInfo OAuth'
                                                  ELSE 'intenção OAuth' END
                || ' ao alcance de ' || r.rolname FROM pg_roles r
@@ -349,7 +361,7 @@ BEGIN
                              'list_oauth_grants', 'revoke_oauth_grant', 'redeem_oauth_code_v2',
                              'prepare_oauth_consent_v2', 'decide_oauth_consent_v2', 'redeem_oauth_code_v3',
                              'rotate_oauth_refresh', 'authenticate_oauth_resource', 'introspect_oauth_access',
-                             'read_oauth_userinfo')
+                             'read_oauth_userinfo', 'issue_service_access', 'manage_application')
            AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
                 OR EXISTS (SELECT 1 FROM pg_roles g
                             WHERE g.rolname IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
@@ -470,6 +482,13 @@ BEGIN
            AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT oid FROM idp_tables))
            AND NOT (d.classid = 'pg_namespace'::regclass AND d.objid IN (to_regnamespace('public'), COALESCE(v_schema, 0)))
            AND NOT (d.classid = 'pg_proc'::regclass AND d.objid IN (SELECT fn FROM legit))
+        UNION ALL SELECT 'tabela de serviço exposta: ' || t.relname || ' a ' || r.rolname
+          FROM idp_tables t JOIN pg_roles r ON r.rolname::text IN (v_runtime, 'idp_mailer', 'idp_recovery_issuer')
+          JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+         WHERE t.relname IN ('service_identities', 'service_credentials', 'service_tokens', 'service_events')
+           AND (has_any_column_privilege(held.oid,t.oid,'SELECT, INSERT, UPDATE, REFERENCES')
+                OR has_table_privilege(held.oid,t.oid,'DELETE, TRUNCATE, TRIGGER')
+                OR has_table_privilege(held.oid,t.oid,v_maintain))
         -- privilégios efetivos (inclusive via PUBLIC), por coluna e tabela; repasse nunca é esperado
         UNION ALL SELECT format('privilégio excessivo: %s.%s:%s', t.relname, a.attname, p)
           FROM idp_tables t

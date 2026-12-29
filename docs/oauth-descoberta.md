@@ -28,7 +28,7 @@ Com `issuer` = `<IDP_PUBLIC_ORIGIN>/realms/<uuid>`:
 | `userinfo_endpoint`, `introspection_endpoint` | `issuer` + `/userinfo`, `/introspect` |
 | `end_session_endpoint` | `issuer` + `/end-session`, só com a chave do logout; sem ela o campo não existe |
 | `response_types_supported`, `response_modes_supported` | `["code"]`, `["query"]` |
-| `grant_types_supported` | `["authorization_code", "refresh_token"]` |
+| `grant_types_supported` | `["authorization_code", "refresh_token", "client_credentials"]` |
 | `code_challenge_methods_supported` | `["S256"]` |
 | `token_endpoint_auth_methods_supported` | `["none", "client_secret_basic"]` |
 | `introspection_endpoint_auth_methods_supported` | `["client_secret_basic"]` |
@@ -44,6 +44,7 @@ Os escopos das APIs são cadastrados por cliente e não são listados. Só o `en
 
 Um campo anunciado diz que a rota ou o grant existe, não que todo cliente pode usá-lo.
 
+- **Serviços.** `client_credentials` exige [identidade de serviço](gestao-servico.md) com audiência de gestão e escopos explícitos.
 - **Introspecção.** A [rota](oauth-introspeccao.md#rota-http) autentica só a instância da API, por `client_secret_basic`: o UUID da instância e o segredo da [credencial de introspecção](oauth-introspeccao-credenciais.md) dela. O segredo de login de um cliente confidencial não serve, e não há fallback para ele.
 - **Giro de refresh.** `refresh_token` é condicional e só do cliente confidencial, autenticado por `client_secret_basic`: exige a [política de renovação](oauth-renovacao.md) ligada no vínculo e o consentimento dado na tela que a informou. O cliente público nunca recebe.
 - **UserInfo.** O pedido de autorização usa a instância reservada `idp-userinfo`/`internal` do realm, com `resource` igual à audiência lógica `https://userinfo.invalid/realms/<uuid>`, `scope` com `openid` e `userinfo:read`, sem outro, e `nonce`. Essa audiência `.invalid` não é um endereço: quem recebe o access token é o `userinfo_endpoint` HTTPS publicado. A resposta traz só `sub`, o token tem de vir da troca do código e a instância não admite renovação. O consumidor compara esse `sub`, texto a texto, com o do ID token da mesma troca e com o par `iss` e `sub` da sessão original que pediu a autorização, e descarta a resposta inteira se algo diferir ([guia](oauth-userinfo.md#o-que-o-consumidor-faz)). A instância UserInfo não tem credencial de introspecção: para introspecção a API usa a instância dela.

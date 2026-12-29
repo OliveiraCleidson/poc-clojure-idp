@@ -22,6 +22,7 @@
             [poc-idp.server.invitation-endpoint :as invitation-endpoint]
             [poc-idp.server.jetty :as server-jetty]
             [poc-idp.server.logout-endpoint :as logout-endpoint]
+            [poc-idp.server.management-endpoint :as management-endpoint]
             [poc-idp.server.pages :as pages]
             [poc-idp.server.recovery-endpoint :as recovery-endpoint]
             [poc-idp.server.routes :as routes]
@@ -145,6 +146,9 @@
                 web {:ds ds :origin origin :secure? secure? :same-origin? same-origin?}
                 response (try
                            (cond
+                             (routes/management-route request)
+                             (management-endpoint/handle web (routes/management-route request) request correlation)
+
                              (routes/authorization-start-realm request)
                              (authorization-endpoint/start web (routes/authorization-start-realm request) request)
 

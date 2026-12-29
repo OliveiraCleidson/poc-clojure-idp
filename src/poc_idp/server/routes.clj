@@ -127,12 +127,32 @@
                          uri)]
     [realm-id route]))
 
+(defn management-route [{:keys [request-method uri]}]
+  (when-let [[_ rid aid group tid verb]
+             (re-matches #"/realms/([0-9a-f-]{36})/management/([0-9a-f-]{36})(?:/(users|invitations|events)(?:/([0-9a-f-]{36})/(grant|revoke|invite|cancel|resend))?)?" (str uri))]
+    (let [realm (parse-uuid rid)
+          app (parse-uuid aid)
+          target (some-> tid parse-uuid)
+          action ({[:get nil nil] "app:read"
+                   [:patch nil nil] "app:rename"
+                   [:get "users" nil] "users:read"
+                   [:get "invitations" nil] "invites:read"
+                   [:get "events" nil] "events:read"
+                   [:post "users" "grant"] "access:grant"
+                   [:post "users" "revoke"] "access:revoke"
+                   [:post "users" "invite"] "invites:create"
+                   [:post "invitations" "cancel"] "invites:cancel"
+                   [:post "invitations" "resend"] "invites:resend"} [request-method group verb])]
+      (when (and action (= rid (str realm)) (= aid (str app)) (or (nil? tid) (= tid (str target))))
+        [realm app action target]))))
+
 ;; --- políticas --------------------------------------------------------------
 
 (defn reads-own-body?
   "A rota aplica o próprio limite de corpo, e o limite comum não a alcança."
   [request]
   (boolean (or (token-realm request)
+               (management-route request)
                (introspection-realm request)
                (userinfo-realm request)
                (logout-route request))))
@@ -143,6 +163,7 @@
   (boolean (or (authorization-uri? uri)
                (grants-route uri)
                (token-realm request)
+               (management-route request)
                (introspection-realm request)
                (userinfo-realm request)
                (logout-route request))))
@@ -153,6 +174,7 @@
   (boolean (or (authorization-uri? uri)
                (grants-route uri)
                (token-realm request)
+               (management-route request)
                (introspection-realm request)
                (userinfo-realm request)
                (logout-route request))))

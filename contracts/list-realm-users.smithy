@@ -11,10 +11,20 @@ use smithy.api#httpQuery
 use smithy.api#required
 use smithy.api#readonly
 
-@documentation("Consulta usuários comuns do realm com paginação por deslocamento.")
+@documentation("Administração humana do realm e gestão delegada por aplicação.")
 service RealmAdminService {
     version: "1.0"
-    operations: [ListRealmUsers]
+    operations: [ListRealmUsers,
+        GetApplication,
+        RenameApplication,
+        ListApplicationUsers,
+        ListInvitations,
+        ListApplicationEvents,
+        InviteUser,
+        GrantAccess,
+        RevokeAccess,
+        CancelInvitation,
+        ResendInvitation]
 }
 
 @readonly
@@ -97,7 +107,7 @@ structure InvalidRequest {
     correlationId: String
 }
 
-@documentation("HTTP 401 with JSON error.code = unauthenticated for a missing or invalid realm session.")
+@documentation("HTTP 401 com JSON error.code = unauthenticated. Em ListRealmUsers, falta uma sessão humana válida no realm. Na gestão delegada, o Bearer de serviço está ausente, inválido, expirado ou revogado, ou o serviço ou o realm não está mais ativo.")
 @error("client")
 @httpError(401)
 structure Unauthenticated {
@@ -108,7 +118,7 @@ structure Unauthenticated {
     correlationId: String
 }
 
-@documentation("HTTP 403 with JSON error.code = forbidden when the session user has no administrator mandate in this realm.")
+@documentation("HTTP 403 com JSON error.code = forbidden. Em ListRealmUsers, a sessão humana é válida, mas a conta não tem mandato de administração no realm. Na gestão delegada, o token de serviço é válido, mas pertence a outra aplicação ou não tem o escopo da operação.")
 @error("client")
 @httpError(403)
 structure Forbidden {
@@ -128,4 +138,231 @@ structure NotFound {
 
     @httpHeader("x-correlation-id")
     correlationId: String
+}
+
+@readonly
+@http(method: "GET", uri: "/realms/{realm}/management/{application}", code: 200)
+operation GetApplication {
+    input := {
+        @required @httpLabel realm: String
+        @required @httpLabel application: String
+    }
+    output: ApplicationDetails
+    errors: [InvalidRequest, Unauthenticated, Forbidden, NotFound, Conflict, Unavailable]
+}
+
+@idempotent
+@http(method: "PATCH", uri: "/realms/{realm}/management/{application}", code: 200)
+operation RenameApplication {
+    input := {
+        @required @httpLabel realm: String
+        @required @httpLabel application: String
+        @required @httpHeader("Idempotency-Key")
+        @documentation("UUID da intenção de escrita. Reutilize somente com a mesma operação e os mesmos argumentos. Antes do replay, a API revalida o token, a geração do realm, a aplicação e o escopo. Depois devolve o resultado guardado, sem conferir de novo o estado do alvo.")
+        idempotencyKey: String
+        @required name: String
+    }
+    output: MutationResult
+    errors: [InvalidRequest, Unauthenticated, Forbidden, NotFound, Conflict, Unavailable]
+}
+
+@readonly
+@http(method: "GET", uri: "/realms/{realm}/management/{application}/users", code: 200)
+operation ListApplicationUsers {
+    input := {
+        @required @httpLabel realm: String
+        @required @httpLabel application: String
+        @httpQuery("limit") limit: Integer
+        @httpQuery("offset") offset: Integer
+    }
+    output: ApplicationUsers
+    errors: [InvalidRequest, Unauthenticated, Forbidden, NotFound, Conflict, Unavailable]
+}
+
+@readonly
+@http(method: "GET", uri: "/realms/{realm}/management/{application}/invitations", code: 200)
+operation ListInvitations {
+    input := {
+        @required @httpLabel realm: String
+        @required @httpLabel application: String
+        @httpQuery("limit") limit: Integer
+        @httpQuery("offset") offset: Integer
+    }
+    output: Invitations
+    errors: [InvalidRequest, Unauthenticated, Forbidden, NotFound, Conflict, Unavailable]
+}
+
+@readonly
+@http(method: "GET", uri: "/realms/{realm}/management/{application}/events", code: 200)
+operation ListApplicationEvents {
+    input := {
+        @required @httpLabel realm: String
+        @required @httpLabel application: String
+        @httpQuery("limit") limit: Integer
+        @httpQuery("offset") offset: Integer
+    }
+    output: ApplicationEvents
+    errors: [InvalidRequest, Unauthenticated, Forbidden, NotFound, Conflict, Unavailable]
+}
+
+@idempotent
+@http(method: "POST", uri: "/realms/{realm}/management/{application}/users/{user}/invite", code: 200)
+operation InviteUser {
+    input := {
+        @required @httpLabel realm: String
+        @required @httpLabel application: String
+        @required @httpLabel user: String
+        @required @httpHeader("Idempotency-Key")
+        @documentation("UUID da intenção de escrita. Reutilize somente com a mesma operação e os mesmos argumentos. Antes do replay, a API revalida o token, a geração do realm, a aplicação e o escopo. Depois devolve o resultado guardado, sem conferir de novo o estado do alvo.")
+        idempotencyKey: String
+    }
+    output: MutationResult
+    errors: [InvalidRequest, Unauthenticated, Forbidden, NotFound, Conflict, Unavailable]
+}
+
+@idempotent
+@http(method: "POST", uri: "/realms/{realm}/management/{application}/users/{user}/grant", code: 200)
+operation GrantAccess {
+    input := {
+        @required @httpLabel realm: String
+        @required @httpLabel application: String
+        @required @httpLabel user: String
+        @required @httpHeader("Idempotency-Key")
+        @documentation("UUID da intenção de escrita. Reutilize somente com a mesma operação e os mesmos argumentos. Antes do replay, a API revalida o token, a geração do realm, a aplicação e o escopo. Depois devolve o resultado guardado, sem conferir de novo o estado do alvo.")
+        idempotencyKey: String
+    }
+    output: MutationResult
+    errors: [InvalidRequest, Unauthenticated, Forbidden, NotFound, Conflict, Unavailable]
+}
+
+@documentation("Cada revogação nova grava um evento, mesmo quando changed é false, e invalida os convites anteriores desta conta nesta aplicação. O replay com a mesma chave devolve o resultado guardado sem gravar outro evento, portanto preserva convites criados depois da primeira chamada.")
+@idempotent
+@http(method: "POST", uri: "/realms/{realm}/management/{application}/users/{user}/revoke", code: 200)
+operation RevokeAccess {
+    input := {
+        @required @httpLabel realm: String
+        @required @httpLabel application: String
+        @required @httpLabel user: String
+        @required @httpHeader("Idempotency-Key")
+        @documentation("UUID da intenção de escrita. Reutilize somente com a mesma operação e os mesmos argumentos. Antes do replay, a API revalida o token, a geração do realm, a aplicação e o escopo. Depois devolve o resultado guardado, sem conferir de novo o estado do alvo.")
+        idempotencyKey: String
+    }
+    output: MutationResult
+    errors: [InvalidRequest, Unauthenticated, Forbidden, NotFound, Conflict, Unavailable]
+}
+
+@idempotent
+@http(method: "POST", uri: "/realms/{realm}/management/{application}/invitations/{invitation}/cancel", code: 200)
+operation CancelInvitation {
+    input := {
+        @required @httpLabel realm: String
+        @required @httpLabel application: String
+        @required @httpLabel invitation: String
+        @required @httpHeader("Idempotency-Key")
+        @documentation("UUID da intenção de escrita. Reutilize somente com a mesma operação e os mesmos argumentos. Antes do replay, a API revalida o token, a geração do realm, a aplicação e o escopo. Depois devolve o resultado guardado, sem conferir de novo o estado do alvo.")
+        idempotencyKey: String
+    }
+    output: MutationResult
+    errors: [InvalidRequest, Unauthenticated, Forbidden, NotFound, Conflict, Unavailable]
+}
+
+@idempotent
+@http(method: "POST", uri: "/realms/{realm}/management/{application}/invitations/{invitation}/resend", code: 200)
+operation ResendInvitation {
+    input := {
+        @required @httpLabel realm: String
+        @required @httpLabel application: String
+        @required @httpLabel invitation: String
+        @required @httpHeader("Idempotency-Key")
+        @documentation("UUID da intenção de escrita. Reutilize somente com a mesma operação e os mesmos argumentos. Antes do replay, a API revalida o token, a geração do realm, a aplicação e o escopo. Depois devolve o resultado guardado, sem conferir de novo o estado do alvo.")
+        idempotencyKey: String
+    }
+    output: MutationResult
+    errors: [InvalidRequest, Unauthenticated, Forbidden, NotFound, Conflict, Unavailable]
+}
+
+list Scopes { member: String }
+
+structure ApplicationDetails {
+    @required id: String
+    @required name: String
+    @required service: String
+    @required scopes: Scopes
+    @httpHeader("x-correlation-id") correlationId: String
+}
+
+structure MutationResult {
+    @required changed: Boolean
+    invitation: String
+    @httpHeader("x-correlation-id") correlationId: String
+}
+
+structure ApplicationUser {
+    @required id: String
+    @required email: String
+    @required active: Boolean
+}
+
+structure Invitation {
+    @required id: String
+    @required user: String
+    @required status: String
+    @required expires: String
+}
+
+structure ApplicationEvent {
+    @required action: String
+    @required
+    @documentation("UUID da identidade de serviço autenticada, cli:operator para ação de operador ou legacy:unknown para linha sem autoria registrada. Papéis e logins do banco não são devolvidos.")
+    actor: String
+    @required occurred: String
+    @required correlation: String
+    @documentation("Depende de action. Em create e suspend, a identidade de serviço. Em rotate, revoke e issue, a credencial. Em access:grant, access:revoke e invites:create, a conta. Em invites:resend e invites:cancel, o convite substituído ou cancelado. Em app:rename, a aplicação. Linhas antigas podem não trazer o campo.")
+    target: String
+    @documentation("UUID da identidade de serviço à qual o evento pertence. Em evento de operador, é o serviço sobre o qual ele agiu.")
+    service: String
+}
+
+@error("client")
+@httpError(409)
+structure Conflict {
+    @required error: ApiErrorBody
+    @httpHeader("x-correlation-id") correlationId: String
+}
+
+@error("server")
+@httpError(503)
+structure Unavailable {
+    @required error: ApiErrorBody
+    @httpHeader("x-correlation-id") correlationId: String
+}
+
+list ApplicationUserList { member: ApplicationUser }
+
+structure ApplicationUsers {
+    @required items: ApplicationUserList
+    @required total: Long
+    @required limit: Integer
+    @required offset: Integer
+    @httpHeader("x-correlation-id") correlationId: String
+}
+
+list InvitationList { member: Invitation }
+
+structure Invitations {
+    @required items: InvitationList
+    @required total: Long
+    @required limit: Integer
+    @required offset: Integer
+    @httpHeader("x-correlation-id") correlationId: String
+}
+
+list ApplicationEventList { member: ApplicationEvent }
+
+structure ApplicationEvents {
+    @required items: ApplicationEventList
+    @required total: Long
+    @required limit: Integer
+    @required offset: Integer
+    @httpHeader("x-correlation-id") correlationId: String
 }
