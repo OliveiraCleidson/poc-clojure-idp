@@ -154,3 +154,5 @@ Para desligar sem mudar código, remover `IDP_SIGNING_KEYS_DIR` e reiniciar toda
 Para voltar o servidor anterior, que não autentica cliente, mantendo a V020, [suspender antes os confidenciais](oauth-confidencial.md#recuo-do-servidor-mantendo-a-v020).
 
 Para retirar o código, remover os registros dos testes nos runners, depois as três rotas e a carga das chaves em `server.clj`, depois `server/token_endpoint.clj` e os testes. Não há migração: a V018 e os resgates gravados permanecem, com [reversão própria](oauth-resgate.md#implantação-e-reversão).
+
+Com a V024, retirar código não é recuar o esquema. Preserve dados, ACLs, guardas e migrador e não execute `migrate`, bootstrap ou matriz de revisão anterior. O recuo documentado é só da aplicação, conforme o [guia de introspecção](oauth-introspeccao.md#recuo-só-da-aplicação).

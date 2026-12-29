@@ -24,7 +24,3 @@ Os casos focados rodam com `clojure -M:test-integration --ses03-tests`; a suíte
 - A lista de assinaturas em `resources/migrations/V006__realm_administrators.sql` e `test/fixtures/api-bootstrap.sql` deve permanecer idêntica. `test/fixtures/grants.sql` concede EXECUTE ao runtime.
 - `test/poc_idp/password_test.clj` cobre o fluxo; `test/poc_idp/delegation_test.clj` cobre a fronteira e a ACL.
 - A CLI não recebe rota nem SQL para esta ação. A recuperação e o SMTP não mudam.
-
-## Validação
-
-Validação da cópia privada sobre o manifesto aceito `14e2f5dce267f346d39dcd43953636f20629f9f54005e3eff7d3ecf7534e048d`: aptidão, autocontroles, lint, formato, unidade, casos SES-03 dirigidos e suíte PostgreSQL 17.6/Testcontainers passaram. A suíte focada terminou com 10 testes e 211 asserções; a completa, com 95 testes e 2.317 asserções, sem falhas ou erros. O relatório sanitizado da execução e dos horários de sobreposição está em `REPORT.md` na pasta privada de revisão.

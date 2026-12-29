@@ -29,7 +29,9 @@ SET LOCAL ROLE idp_api_owner;
 
 -- Interna, sem EXECUTE para o serviço, comum ao resgate e à listagem de concessões (V019): o que sustentou a decisão
 -- ainda sustenta o consentimento. Sessão dela, titular, realm, cadastro, acesso e escopos; não olha o prazo do código
--- nem o resgate. Quem chama já tomou a trava do realm.
+-- nem o resgate. Quem chama já tomou a trava do realm, salvo a introspecção (V024): ela a lê sem essa trava, num
+-- retrato REPEATABLE READ READ ONLY aberto depois da verificação do token pelo Nimbus, decide sobre o que estava
+-- confirmado nesse retrato e não escreve.
 CREATE OR REPLACE FUNCTION idp_api.oauth_grant_eligible(p_realm uuid, p_intent uuid, p_now timestamptz)
 RETURNS boolean
 LANGUAGE sql VOLATILE SECURITY DEFINER

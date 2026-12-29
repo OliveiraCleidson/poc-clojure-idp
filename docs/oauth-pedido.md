@@ -125,3 +125,5 @@ Riscos:
 A borda pura não tem migração nem variável nova (`IDP_PUBLIC_ORIGIN` já existe e é passada como argumento); o conjunto em que ela chega tem a V016, a V017 e a V018. Integrar depois da V015. As rotas têm [reversão própria](oauth-intencao.md#implantação-e-reversão).
 
 Para reverter, voltar ao conjunto compatível de uma mesma revisão anterior: código, dependência, testes, runners, regras de aptidão e migrador. Antes de usar o migrador ou o bootstrap anterior, desfazer o banco nesta ordem: primeiro a [reversão da persistência OAuth](oauth-intencao.md#implantação-e-reversão), que reverte a V018, com a espera de 60 s, antes da V017; só depois a [reversão da V016](recursos-e-escopos.md#reversão), para voltar à V015.
+
+Essa sequência de banco é histórica e só se aplica ao esquema V018, antes da V019. Não a execute em um banco V024 nem rode nele migrador, bootstrap ou matriz de revisão anterior. Na V024, preserve os dados, ACLs, guardas e migrador atuais. O recuo documentado é só da aplicação, conforme o [guia de introspecção](oauth-introspeccao.md#recuo-só-da-aplicação), sem downgrade do banco.

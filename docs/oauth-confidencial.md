@@ -1,6 +1,6 @@
 # Cliente confidencial OAuth (V020)
 
-A V020 dá a `application_clients` um tipo e guarda, para o confidencial, o verificador das credenciais dele. Este guia cobre o banco; o cadastro e as credenciais pelo operador estão nos [comandos da CLI](oauth-credenciais-cli.md). Não há introspecção nem client credentials (M2M). No [`POST /token`](oauth-token.md) o cliente confidencial se autentica por `client_secret_basic`. O código dele é resgatado por `redeem_oauth_code_v3`, que aplica `redeem_oauth_code_v2`, e o [refresh token](oauth-renovacao.md) dele gira por `rotate_oauth_refresh`. A assinatura antiga, `redeem_oauth_code`, continua no banco como contrato do servidor anterior, que não autentica cliente: por ela o confidencial recebe `invalid_grant`.
+A V020 dá a `application_clients` um tipo e guarda, para o confidencial, o verificador das credenciais dele. Este guia cobre o banco; o cadastro e as credenciais pelo operador estão nos [comandos da CLI](oauth-credenciais-cli.md). Não há endpoint de introspecção (há só a [verificação interna](oauth-introspeccao.md)) nem client credentials (M2M). No [`POST /token`](oauth-token.md) o cliente confidencial se autentica por `client_secret_basic`. O código dele é resgatado por `redeem_oauth_code_v3`, que aplica `redeem_oauth_code_v2`, e o [refresh token](oauth-renovacao.md) dele gira por `rotate_oauth_refresh`. A assinatura antiga, `redeem_oauth_code`, continua no banco como contrato do servidor anterior, que não autentica cliente: por ela o confidencial recebe `invalid_grant`.
 
 ## Tipo do cliente
 
@@ -41,7 +41,7 @@ Aplicar o bootstrap, o `migrate` e reaplicar a matriz. Reaplicar é seguro. O bo
 
 ## Antes de recuar: versão do banco
 
-**Com a V022 aplicada, o recuo de binário segue o [guia da renovação](oauth-renovacao.md#recuo-do-binário-para-a-v021).** **Os procedimentos abaixo, de [Congelar o cadastro](#congelar-o-cadastro) ao [Recuo do esquema à V019](#recuo-do-esquema-à-v019), são apenas para banco na V020.** Com a V021 aplicada (existe `client_scope_sets.refresh_enabled`), não os execute. O recuo de binário desta etapa preserva esquema, matriz e migrador da V021 e segue o [roteiro do guia de recursos](recursos-e-escopos.md#recuo-de-binário-com-o-banco-na-v021). Voltar a binário anterior à V020 sobre banco V021 não tem roteiro.
+**Com a V022 aplicada, o recuo de binário segue o [guia da renovação](oauth-renovacao.md#recuo-do-binário-para-a-v021).** **Os procedimentos abaixo, de [Congelar o cadastro](#congelar-o-cadastro) ao [Recuo do esquema à V019](#recuo-do-esquema-à-v019), são apenas para banco na V020.** Com a V021, V022, V023 ou V024 aplicada, não os execute nem rode migrador, bootstrap ou matriz anteriores. O recuo de binário desta etapa preserva esquema, matriz e migrador da V021 e segue o [roteiro do guia de recursos](recursos-e-escopos.md#recuo-de-binário-com-o-banco-na-v021). Na V024, preserve dados, ACLs, guardas e migrador. Use só o [recuo da aplicação](oauth-introspeccao.md#recuo-só-da-aplicação), sem downgrade do banco. Voltar a binário anterior à V020 sobre banco V021 não tem roteiro.
 
 ## Congelar o cadastro
 
@@ -127,6 +127,8 @@ UPDATE public.application_clients SET suspended_at = NULL WHERE suspended_at IS 
 A retomada só retira a suspensão. Tipo e credencial retirada não mudam. Pedido ou código ainda no prazo voltam a valer, as concessões reaparecem na lista e as famílias de refresh ainda elegíveis voltam a girar.
 
 ## Recuo do esquema à V019
+
+**Esta receita é exclusiva da base V020 sem migrações posteriores. Não a aplique a um banco com a V023** nem com qualquer outra migração depois da V020. O gatilho que torna definitiva a retirada da credencial de introspecção também usa `public.refuse_final_change()`, que esta receita remove. Não adapte os comandos para forçar a remoção.
 
 Só existe enquanto **nenhum** cliente é confidencial, inclusive suspenso, de realm inativo ou sem credencial vigente. Como o tipo não muda e o serviço não apaga cliente, depois do primeiro confidencial o caminho é o recuo do servidor acima.
 

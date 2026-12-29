@@ -402,8 +402,9 @@ REVOKE ALL ON FUNCTION
 
 SELECT pg_catalog.set_config('role', pg_catalog.current_setting('poc_idp.invoker_role'), true);
 
--- Dono e ACL das gerações, por tabela e coluna: além do dono, só o dono da API e só o que está acima, sem repasse.
--- Nenhum serviço a acessa. Pega privilégio por default do migrador. Não revoga o que não concedeu: recusa.
+-- Dono e ACL das gerações, por tabela e coluna: além do dono, só o dono da API e só o que está acima e, da V024, a
+-- leitura de issuance_id e issued_at, sem repasse. Nenhum serviço a acessa. Pega privilégio por default do migrador.
+-- Não revoga o que não concedeu: recusa.
 DO $$
 DECLARE
     v_owner oid := (SELECT relowner FROM pg_class WHERE oid = 'public.application_clients'::regclass);
@@ -427,7 +428,7 @@ BEGIN
          WHERE g.grantee <> v_owner
            AND NOT COALESCE(r.rolname = 'idp_api_owner' AND NOT g.grantable AND CASE g.privilege
                    WHEN 'SELECT' THEN g.column_name::text = ANY (ARRAY['intent_id', 'generation', 'digest',
-                                                                       'used_at'])
+                                                                       'used_at', 'issuance_id', 'issued_at'])
                    WHEN 'INSERT' THEN g.column_name::text = ANY (ARRAY['intent_id', 'generation', 'digest',
                                                                        'issuance_id', 'issued_at'])
                    WHEN 'UPDATE' THEN g.column_name::text = ANY (ARRAY['used_at', 'reused_at', 'reuse_correlation'])

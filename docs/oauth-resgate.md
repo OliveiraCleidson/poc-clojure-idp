@@ -63,7 +63,7 @@ A tabela é do migrador. Nenhum serviço nem `PUBLIC` a acessa; o dono da API l�
 
 Aplicar `migrate` e depois reaplicar a matriz. Reaplicar é seguro e preserva os dados.
 
-**Com a V022 aplicada, não execute a reversão abaixo.** O [recuo](oauth-renovacao.md#recuo-do-binário-para-a-v021) é só de binário.
+**Esta receita retira a V018 e só vale para o esquema V018, antes da V019. Com a V022, V023 ou V024 aplicada, não execute a reversão abaixo.** O [recuo](oauth-renovacao.md#recuo-do-binário-para-a-v021) é só de binário. Na V024, preserve dados, ACLs, guardas e migrador. Use só o [recuo da aplicação](oauth-introspeccao.md#recuo-só-da-aplicação), sem downgrade do banco.
 
 Para reverter, com a V019 aplicada, [recuar a V019 antes](oauth-concessoes.md#recuo-à-revisão-anterior) e ler o que o [recuo além da V018](oauth-concessoes.md#recuo-além-da-v018) exige. Depois, parar o uso pelo runtime, **esperar 60 s** e, como `idp_migrator`, numa transação (o teste `reapplies-populated-refuses-undue-reach-and-reverts-to-v017` a executa):
 
@@ -81,7 +81,7 @@ REVOKE SELECT (intent_id, realm_id, user_id, session_hash, access_mark, scope_ma
 ## Limites
 
 - **Recuperação e invalidação.** Sair, trocar ou recuperar a senha, suspender a conta ou desativar o realm apagam a sessão da decisão, e o código não trocado deixa de valer; o usuário recomeça o pedido.
-- **A [lista de concessões](oauth-concessoes.md) e o [giro do refresh token](oauth-renovacao.md#giro) consultam `revoked_at`.** Sem introspecção, um token já assinado continua aceito por quem só confere a assinatura, até expirar.
+- **A [lista de concessões](oauth-concessoes.md), o [giro do refresh token](oauth-renovacao.md#giro) e a [verificação interna](oauth-introspeccao.md) consultam `revoked_at`.** Sem endpoint de introspecção, um token já assinado continua aceito por quem só confere a assinatura, até expirar.
 - O adaptador não distingue parâmetro ausente de inválido: o endpoint precisará responder `invalid_request` ao que faltar antes de chamá-lo.
 - Não há limite de taxa nas tentativas de troca.
 - Resgates não são apagados.

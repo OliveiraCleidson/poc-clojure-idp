@@ -4,20 +4,20 @@ Entrega local com ciclo de vida de realms e login no próprio IdP. Realm e tenan
 
 ## Requisitos
 
-- Java 21, Clojure CLI e PostgreSQL 16+ para execução local (o bootstrap da V006 usa `GRANT ... WITH INHERIT FALSE, SET TRUE`).
+- Java 21, Clojure CLI e PostgreSQL 16+ para execução local (o bootstrap da V006 usa `GRANT ... WITH INHERIT FALSE, SET TRUE`; testado em 17.6).
 - Docker BuildKit para construir a imagem OCI.
 - Para a suíte local autocontida: `initdb`, `pg_ctl`, `psql`, Node.js/npm, Python 3 e Chromium Google Chrome. A suíte não usa o perfil do navegador do usuário.
 - Conta de banco e conexão configuradas por ambiente. Credenciais não são argumentos de CLI.
 
 ## Configuração e papéis
 
-O web usa `IDP_RUNTIME_DATABASE_URL`, `IDP_RUNTIME_DATABASE_USER` e `IDP_RUNTIME_DATABASE_PASSWORD`; o migrador usa `IDP_MIGRATION_DATABASE_*`; a CLI usa `IDP_ADMIN_DATABASE_*`. Os sufixos são sempre `_URL`, `_USER` e `_PASSWORD`. Uma role por função é recomendada: runtime sem DDL e com SELECT de realms/usuários/sessões e `SELECT, INSERT, UPDATE` em `login_attempts`, além de DML limitado a sessões/tentativas; administração com DML de realm e provisionamento; migrador com DDL restrito. A aplicação não cria logins nem senhas. Antes de V005, o DBA cria o papel NOLOGIN `idp_operator`; para comandos `user`, o login SQL configurado em `IDP_ADMIN_DATABASE_USER` precisa de membership explícita nesse papel de capacidade. V005 concede permissões de conta e auditoria a `idp_operator`, não ao nome de um login administrativo, e não concede membership. O DBA escolhe quais logins recebem essa associação fora da migração.
+O web usa `IDP_RUNTIME_DATABASE_URL`, `IDP_RUNTIME_DATABASE_USER` e `IDP_RUNTIME_DATABASE_PASSWORD`; o migrador usa `IDP_MIGRATION_DATABASE_*`; a CLI usa `IDP_ADMIN_DATABASE_*`; o emissor de convites usa `IDP_MAILER_DATABASE_*`, com um login membro só de `idp_mailer` ([configuração](docs/convite.md#entrega-por-e-mail-v013)); o mesmo comando envia a recuperação de senha com `IDP_RECOVERY_DATABASE_*`, login membro só de `idp_recovery_issuer`, e a chave `IDP_RECOVERY_CODE_KEY` ([configuração](docs/recuperacao-de-senha.md#envio-por-e-mail)). Os sufixos são sempre `_URL`, `_USER` e `_PASSWORD`. Uma role por função é recomendada: runtime sem DDL e com SELECT de realms/usuários/sessões e `SELECT, INSERT, UPDATE` em `login_attempts`, além de DML limitado a sessões/tentativas; administração com DML de realm e provisionamento; migrador com DDL restrito. A aplicação não cria logins nem senhas. Antes de V005, o DBA cria o papel NOLOGIN `idp_operator`; para comandos `user`, o login SQL configurado em `IDP_ADMIN_DATABASE_USER` precisa de membership explícita nesse papel de capacidade. V005 concede permissões de conta e auditoria a `idp_operator`, não ao nome de um login administrativo, e não concede membership. O DBA escolhe quais logins recebem essa associação fora da migração.
 
 **Bootstrap de `USAGE` do operador, depois de `migrate`.** O dono do schema `public` (ou um DBA/papel habilitado, com `USAGE WITH GRANT OPTION` ou superusuário) executa `GRANT USAGE ON SCHEMA public TO idp_operator;`. A V005 declara o mesmo `GRANT`, mas ele só tem efeito quando o migrador é dono do schema ou pode repassá-lo. Fora disso o PostgreSQL emite apenas `WARNING: no privileges were granted for "public"`, a migração termina com sucesso e um login que dependa só de `idp_operator` falha em todo comando `user` com `database_schema_error`. O operador não recebe `CREATE`; não é necessário ampliar `PUBLIC`, conceder a um login nominal nem dar superusuário ou posse ao migrador. Confira com `SELECT has_schema_privilege('idp_operator','public','USAGE'), has_schema_privilege('idp_operator','public','CREATE');`, que deve devolver `t` e `f`. O login também precisa de `CONNECT` no banco: o PostgreSQL concede a `PUBLIC` por padrão e, se isso tiver sido revogado, o DBA concede. A matriz `test/fixtures/grants.sql` já inclui o `USAGE`, pode ser reaplicada e exige que `idp_operator` exista; é um único comando e recusa, sem aplicar nada, se `idp_admin` puder inserir em `realm_users` além das colunas do provisionamento; ela também transfere o schema ao migrador, uma escolha da fixture que o operador não requer.
 
 **Bootstrap da API de escrita (V006), antes de `migrate`.** Uma vez por banco, o DBA aplica [test/fixtures/api-bootstrap.sql](test/fixtures/api-bootstrap.sql): cria o papel `NOLOGIN` `idp_api_owner` e o schema `idp_api`, permite ao migrador assumir o papel sem herdá-lo e zera os dois limites de log de parâmetros do login do runtime neste banco. Exige superusuário e o login já criado, é uma transação única e recusa estado preexistente incompatível; reinicie o web depois. Sem ele a V006 falha inteira e o banco permanece como estava, e a escrita delegada recusa conexões que possam registrar o token. Depois de migrar, conceda ao runtime o que `test/fixtures/grants.sql` inclui para a V006.
 
-Cada conexão JDBC aceita parâmetros PostgreSQL na URL. Para TLS de produção, use `sslmode=verify-full` e `sslrootcert` apontando a CA montada no processo; configure hostname correspondente ao certificado. Valide a CA e o hostname no destino. Segredos devem ser referências a variáveis no ambiente de execução. Rotacione as credenciais de cada papel e reinicie os processos que usam a referência.
+Cada conexão JDBC aceita parâmetros PostgreSQL na URL. Para TLS de produção, use `sslmode=verify-full` e `sslrootcert` apontando a CA montada no processo; configure hostname correspondente ao certificado. Segredos devem ser referências a variáveis no ambiente de execução. Rotacione as credenciais de cada papel e reinicie os processos que usam a referência.
 
 Variáveis de runtime:
 
@@ -64,7 +64,28 @@ clojure -M -m poc-idp.cli user grant-admin '<uuid>' '<user-uuid>'
 clojure -M -m poc-idp.cli user revoke-admin '<uuid>' '<user-uuid>'
 clojure -M -m poc-idp.cli user events '<uuid>'
 clojure -M -m poc-idp.cli user event '<uuid>' '<event-uuid>'
+clojure -M -m poc-idp.cli app create '<uuid>' 'Portal' '<user-uuid>'
+clojure -M -m poc-idp.cli app get '<uuid>' '<app-uuid>'
+clojure -M -m poc-idp.cli client create '<uuid>' '<app-uuid>' 'https://app.example.test/callback'
+clojure -M -m poc-idp.cli client get '<uuid>' '<app-uuid>' '<client-uuid>'
+clojure -M -m poc-idp.cli access grant '<uuid>' '<app-uuid>' '<user-uuid>'
+clojure -M -m poc-idp.cli access get '<uuid>' '<app-uuid>' '<user-uuid>'
+clojure -M -m poc-idp.cli access revoke '<uuid>' '<app-uuid>' '<user-uuid>'
+clojure -M -m poc-idp.cli access invite '<uuid>' '<app-uuid>' '<user-uuid>'
+clojure -M -m poc-idp.cli delivery list '<uuid>'
+clojure -M -m poc-idp.cli delivery retry '<uuid>' '<delivery-uuid>'
+clojure -M -m poc-idp.cli mailer run
 ```
+
+Aplicações e responsável: [docs/app01-aplicacoes.md](docs/app01-aplicacoes.md). Cliente público e URI: [docs/app03-clientes.md](docs/app03-clientes.md). Cliente confidencial e credenciais (V020): [comandos do operador](docs/oauth-credenciais-cli.md) e [banco](docs/oauth-confidencial.md); a troca, com `client_secret_basic`, está no [endpoint de token](docs/oauth-token.md). Para credenciais de introspecção por API (V023), há a [gestão pela CLI](docs/oauth-introspeccao-credenciais.md), com cadastro, listagem e retirada. A [verificação interna](docs/oauth-introspeccao.md) (V024) as confere, mas não há rota de consulta online. Acesso de conta a aplicação: [docs/acesso-direto.md](docs/acesso-direto.md). APIs do realm, audiências e escopos permitidos por cliente (V015), e a leitura deles para o pedido de autorização (V016): [docs/recursos-e-escopos.md](docs/recursos-e-escopos.md). Convite e aceite pelo destinatário (V010) e entrega ao coletor local (V013): [docs/convite.md](docs/convite.md). Troca da própria senha (V011): [docs/troca-de-senha.md](docs/troca-de-senha.md). Recuperação de senha por e-mail ao coletor local (V014): [docs/recuperacao-de-senha.md](docs/recuperacao-de-senha.md). Encerramento de todas as sessões do titular (V012): [docs/ses-03.md](docs/ses-03.md).
+
+Autorização com código e PKCE, só com `IDP_PUBLIC_ORIGIN` HTTPS: `GET /realms/<realm>/authorize`, login e decisão próprios, com SSO pela sessão do realm ([rotas, cookies, limites, recuperação e reversão](docs/oauth-intencao.md#rotas); [borda do pedido](docs/oauth-pedido.md); [resgate do código](docs/oauth-resgate.md); [concessões do titular](docs/oauth-concessoes.md#tela), com tela para listar e revogar). O consentimento avisa quando a política de [renovação do acesso](docs/oauth-renovacao.md) do vínculo está ligada.
+
+**Emissão de tokens.** `POST /realms/<realm>/token` troca o código, com PKCE, por `access_token` (e `id_token` com `openid`) de 300 s; o [cliente confidencial](docs/oauth-confidencial.md) se autentica por `client_secret_basic`, e o público não se autentica. Com a política ligada e o consentimento dela, o confidencial recebe também um [refresh token](docs/oauth-renovacao.md). Mantenha a política desligada fora dos ensaios. A [descoberta e o JWKS](docs/oauth-descoberta.md) publicam as chaves públicas do realm.
+
+- **Configuração:** `IDP_PUBLIC_ORIGIN` HTTPS e `IDP_SIGNING_KEYS_DIR`, um diretório fora do repositório e da imagem com um `<uuid-do-realm>.jwks.json` por realm ([formato e rotação](docs/oauth-assinatura.md)). O IdP não gera chaves. Sem a variável, a troca responde 503 sem consumir o código e a leitura pública responde 404; declarada e inválida, o servidor não sobe. O servidor atual exige o esquema V022 e a matriz reaplicada ([corte a partir da V021](docs/oauth-renovacao.md#corte-da-v021-para-a-v022)).
+- **Limites:** a descoberta não anuncia o giro de refresh. Sem endpoint de introspecção (há só a [verificação interna](docs/oauth-introspeccao.md), sem rota), revogação de JWT já emitido, `userinfo` ou limite de taxa. Não é um provedor OpenID Connect certificado. CORS do token só para a origem da `redirect_uri` do cliente; um esquema de `Authorization` diferente de `Basic` e `Bearer` recebe 400. Sem prova em navegador, com TLS real ou com réplicas. Detalhes no [guia do token](docs/oauth-token.md).
+- **Desligar:** remover `IDP_SIGNING_KEYS_DIR` e reiniciar; não há migração a reverter ([retirar o código](docs/oauth-token.md#desligar-e-retirar)).
 
 O comando `realm create` retorna o UUID em `data.id`; use exatamente esse UUID na URL canônica `http://127.0.0.1:8080/realms/<data.id>/login`, substituindo `<data.id>` pelo valor JSON e configurando `IDP_PUBLIC_ORIGIN=http://127.0.0.1:8080`. A URL não usa o nome de exibição do realm.
 
@@ -94,7 +115,7 @@ Um papel fixo por vínculo (realm, conta), dado e retirado somente pelo operador
 | `GET /realms/<realm>/admin/users/<conta>` | consulta |
 | `POST /realms/<realm>/admin/users/<conta>/suspend` \| `reactivate` | exige `Origin` e o cabeçalho `x-csrf-token` igual ao cookie CSRF do realm |
 
-Conta ausente, de outro realm ou administrativa responde o mesmo `404`. Suspensão feita ou confirmada pelo operador só o operador desfaz. Regras, ordem de implantação, reversão, limites e testes: [docs/v006-delegacao.md](docs/v006-delegacao.md).
+Conta ausente, de outro realm ou administrativa responde o mesmo `404`. Suspensão feita ou confirmada pelo operador só o operador desfaz. Consulte o [guia de delegação](docs/v006-delegacao.md) para as regras, a ordem de implantação, a reversão e os limites.
 
 ## Imagem OCI local
 
@@ -107,7 +128,7 @@ docker image inspect poc-clojure-idp:local --format '{{.Id}} {{.Os}}/{{.Architec
 
 A imagem usa Clojure CLI com JDK 21, UID/GID 10001, sem shell de login; a entrada copia a aplicação para `/tmp/poc-idp-runtime` e usa `exec`, preservando sinais para a JVM. JNA e Argon2 são extraídos durante o build para `/opt/poc-idp/native`, em camada somente leitura, e os caminhos são passados como opções `-J-D` da JVM sem mensagem de inicialização não JSON; isso mantém `/tmp` `noexec` sem extração de biblioteca executável no runtime. Direcione a imagem para o mesmo comando do host: `docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --memory=512m --cpus=1 poc-clojure-idp:local serve`; troque `serve` por `migrate`, `realm ...` ou `user provision ...` para as tarefas correspondentes. Monte variáveis e CA como referências no runtime. A CLI se conecta diretamente ao PostgreSQL e precisa da permissão da função escolhida; ela não chama interface privada e não usa token Kubernetes.
 
-Identifique a revisão da aplicação com `git rev-parse HEAD`. O build usa `clojure:temurin-21-tools-deps-1.12.0.1530` fixada por digest. Os roteiros cobrem somente `linux/arm64`; `linux/amd64` não foi testado.
+Para identificar a revisão, execute `git rev-parse HEAD` e confira as alterações locais com `git status --short` na raiz deste repositório. O Dockerfile fixa a imagem de construção por digest.
 
 ## Teste automatizado descartável
 
@@ -119,7 +140,7 @@ test/e2e/run-local.sh
 
 O script cria um diretório temporário próprio, PostgreSQL local `poc_idp_local_test`, três papéis SQL sintéticos e Chromium headless com contexto descartável; remove somente os recursos próprios no encerramento. Antes de migrar, injeta URL de runtime conflitante e exige saída 1 com `:conflicting-role-database-url`, sem conexão ou catálogo alterado. O runner de unidade `clojure -M:test` não lê configuração de banco e não migra.
 
-O ensaio aplica as migrações em dois processos concorrentes e as reaplica duas vezes em série; lifecycle/CLI, três roles SQL e duas contas de mesmo e-mail com senhas distintas também são exercitados nesta jornada. A integração Clojure `clojure -M:test-integration`, com PostgreSQL descartável via Testcontainers, cobre consulta e expiração de sessão, a FK composta recusando vínculos entre realms com SQLSTATE 23503 e a disputa SQL determinística entre leitura e desativação. O Chromium headless testa PT-BR, erro genérico, cookies por realm, consulta de sessão e replay HTTP recusado em outro realm, Origin correto/incorreto, saída, desativação/reativação e preservação de B após reinício. O provisionamento real em TTY é executado duas vezes com senha sintética sem eco; senha vazia retorna `invalid_password` com código 3 e sintaxe deslocada retorna `usage_error` com código 2 antes do prompt.
+O ensaio aplica V001–V004 em dois processos concorrentes e reaplica duas vezes em série; lifecycle/CLI, três roles SQL e duas contas de mesmo e-mail com senhas distintas também são exercitados nesta jornada. A integração Clojure `clojure -M:test-integration`, com PostgreSQL descartável via Testcontainers, cobre consulta e expiração de sessão, a FK composta recusando vínculos entre realms com SQLSTATE 23503 e a disputa SQL determinística entre leitura e desativação. O Chromium headless (Google Chrome 159.0.8154.113, Node 24.22.0, Playwright Core 1.66.1) testa PT-BR, erro genérico, cookies por realm, consulta de sessão e replay HTTP recusado em outro realm, Origin correto/incorreto, saída, desativação/reativação e preservação de B após reinício. O provisionamento real em TTY é executado duas vezes com senha sintética sem eco; senha vazia retorna `invalid_password` com código 3 e sintaxe deslocada retorna `usage_error` com código 2 antes do prompt.
 
 Para testar a imagem reconstruída com root filesystem somente leitura e `/tmp` `noexec`:
 
@@ -127,44 +148,32 @@ Para testar a imagem reconstruída com root filesystem somente leitura e `/tmp` 
 test/e2e/run-image-local.sh
 ```
 
-Esse caminho cria PostgreSQL 17.6 em container descartável sobre rede Docker `--internal`, sem porta publicada e com diretório de dados em tmpfs, constrói `linux/arm64` com uma tag de revisão exclusiva, executa migrate, cria realm e provisiona duas vezes em pseudo-terminal da imagem, depois testa login e sessão por HTTP. A imagem fica local, para uso pela receita operacional; container, rede, envfile e temporários próprios são removidos. O banco não fica acessível pelo host nem por outra rede Docker.
+Esse caminho cria PostgreSQL 17.6 em container descartável sobre rede Docker `--internal`, sem porta publicada e com diretório de dados em tmpfs, constrói `linux/arm64` com uma tag de revisão exclusiva, executa migrate, cria realm e provisiona duas vezes em pseudo-terminal da imagem, depois testa login e sessão por HTTP. A imagem fica local para a revisão operacional; container, rede, envfile e temporários próprios são removidos. O banco não fica acessível pelo host nem por outra rede Docker.
 
-A receita operacional confere TLS `verify-full` e suas recusas, migrações, papéis SQL, sessões, queda e retorno do banco, drenagem e logs ([o que ela verifica](docs/validacao-operacional.md)). Ela recebe o ID completo, que está na linha `image_id=` da saída do `run-image-local.sh`. Para executar os dois em sequência:
-
-```sh
-saida="$(test/e2e/run-image-local.sh)" && printf '%s\n' "$saida" &&
-  OPS_IMAGE="$(printf '%s\n' "$saida" | sed -n 's/^image_id=\(sha256:[0-9a-f]\{64\}\) .*/\1/p')" bash scripts/ops-check.sh
-```
+Consulte os guias de [validação operacional](docs/validacao-operacional.md) e [testes entre duas réplicas](docs/replicas-validacao.md). Guarde os resultados locais em `.local/`, fora do Git e do contexto de construção da imagem.
 
 ## Operação local por unidade
 
 | Unidade | Escala horizontal | Estado e concorrência | Sobreposição |
 | --- | --- | --- | --- |
-| Web/IdP | não validada; operar com uma réplica | sessões no PostgreSQL, Argon2 e limite de tentativas | sem sobreposição até validar chaves, limites e concorrência entre réplicas/revisões |
-| Migration | não; serial | DDL repetível, em uma transação serializada por advisory lock | uma execução por instalação |
+| Web/IdP | não validada; operar com uma réplica | sessões no PostgreSQL, Argon2 e limite de tentativas; uma JVM validada contra corrida local | sem sobreposição até validar chaves, limites e concorrência entre réplicas/revisões |
+| Migration | não; serial | DDL V001–V004 repetível; advisory transaction lock testado com dois processos | uma execução por instalação |
 | Administração/provisionamento | não; serial recomendado | acesso direto ao banco; provisionamento idempotente por realm/e-mail | uma execução por operador |
 
-Saúde: `GET /api/health/live` mede progresso interno; `GET /api/health/ready` exige SQL, o schema da V006 com as constraints da V004 validadas e os privilégios do runtime, inclusive `SELECT` em `realm_administrators`; falha se o runtime puder criar em `public`, escrever em realms, contas, mandatos ou eventos, ou for membro de `idp_operator` ou `idp_api_owner`. Não exige `EXECUTE`. Com o web já em execução, a prontidão volta a 200 sem reinício quando o SQL retorna. Na partida, Hikari pode encerrar o processo com código 5 se SQL não estiver disponível; use um supervisor com espera progressiva (o `ops-check.sh` usa 1, 2, 4 e 8 segundos). URLs inválidas e credenciais/TLS recusadas produzem diagnósticos JSON distintos, sem detalhes do driver. Em `SIGTERM`, ready deixa de responder 200 e Jetty deixa de admitir conexões; aguarda requisições em andamento por até 5 segundos; reserve ao menos 8 segundos antes do `SIGKILL`. Se exceder o prazo, registra um evento JSON sanitizado, fecha o pool e termina. Migrações são aditivas e repetíveis; não há downgrade automático, e a reversão de app após V003/V004 exige revisão de compatibilidade. A recuperação de schema é só para frente, reaplicando `migrate`. Não há overlay Kubernetes.
+Saúde: `GET /api/health/live` mede progresso interno; `GET /api/health/ready` exige SQL, colunas usadas e grants de leitura, inserção, atualização e remoção do runtime. Com o web já em execução, a prontidão volta a 200 sem reinício quando o SQL retorna. Na partida, Hikari pode encerrar o processo com código 5 se SQL não estiver disponível; o ensaio local demonstra recuperação por supervisor com espera progressiva de 1, 2, 4 e 8 segundos. URLs inválidas e credenciais/TLS recusadas produzem diagnósticos JSON distintos, sem detalhes do driver. Em `SIGTERM`, ready deixa de responder 200 e Jetty deixa de admitir conexões; aguarda requisições em andamento por até 5 segundos e o processo encerra em até 8 segundos no ensaio local. Se exceder o prazo, registra um evento JSON sanitizado, fecha o pool e termina. Migrações são aditivas e repetíveis; não há downgrade automático, e a reversão de app após V003/V004 exige revisão de compatibilidade. Recuperação local é forward-only, reaplicando migrate. Não há overlay Kubernetes: sem alvo não se inventa região, arquitetura, borda, namespace ou política de placement.
 
 ## Delimitação
 
-A interface de login identifica claramente o realm pelo UUID na URL e mostra seu nome. Realm desconhecido falha sem fallback; inativos bloqueiam login e a administração pode reativar. Cookie é opaco, escopado por caminho/realm, HttpOnly, SameSite=Lax e Secure quando a origem canônica é HTTPS. Login/logout exigem Origin com mesmo scheme, host e porta efetiva da origem configurada, além de token CSRF de dupla submissão; diferenças de caixa em scheme/host e porta padrão explícita/implícita são aceitas, enquanto outra origem é recusada. Um script local mínimo envia os formulários no mesmo origin para que o navegador inclua Origin, sem adicionar uma etapa de build de frontend. Sessões persistem fora da JVM, expiram após 30 min de inatividade ou 8 h absolutas e são revogadas ao sair/desativar. Sessões anteriores à desativação não voltam após reativação; a geração também bloqueia emissão atrasada de login.
-
-O formulário de login usa somente parâmetros do corpo: campo repetido é recusado com 400 e senha na query é ignorada. Conta ausente passa por uma verificação Argon2 de referência; tentativa já bloqueada não calcula hash.
-
-Não há comprovação de carga sustentada, escala horizontal, PgBouncer, backup e restauração, cluster ou integração externa. A PoC não prova isolamento de usuários ou sessões em aplicações downstream e não inclui cadastro público, painel, exclusão de contas, OAuth/OIDC, MFA, SMTP, MCP, API pública ou políticas.
-
-A matriz compartilhada de grants fica em `test/fixtures/grants.sql`; a integração e as receitas E2E/operacionais leem a mesma cópia.
+A interface de login identifica claramente o realm pelo UUID na URL e mostra seu nome. Realm desconhecido falha sem fallback; inativos bloqueiam login e a administração pode reativar. Cookie é opaco, escopado por caminho/realm, HttpOnly, SameSite=Lax e Secure quando a origem canônica é HTTPS. Login/logout exigem Origin com mesmo scheme, host e porta efetiva da origem configurada, além de token CSRF de dupla submissão; diferenças de caixa em scheme/host e porta padrão explícita/implícita são aceitas, enquanto outra origem é recusada. Um script local mínimo envia os formulários no mesmo origin para que o navegador inclua Origin, sem adicionar uma etapa de build de frontend. Sessões persistem fora da JVM, expiram após 30 min de inatividade ou 8 h absolutas e são revogadas ao sair/desativar. Sessões anteriores à desativação não voltam após reativação; a geração também bloqueia emissão atrasada de login. Não há Svelte.
 
 ## Regressão Clojure
 
-O projeto fixa Clojure `1.12.0`. `clj-kondo 2025.10.23`, `cljfmt 0.13.1` e Testcontainers `2.0.5` são dependências dos aliases dev/test, não do runtime nem instalações globais. A integração usa PostgreSQL `17.6` com porta dinâmica e exige Docker acessível.
-
-A verificação estática de arquitetura, `bash scripts/aptidao.sh`, roda antes da regressão; veja [o que ela confere](docs/aptidao-clojure.md).
+As versões do Clojure e das ferramentas de desenvolvimento estão em [deps.edn](deps.edn). Consulte as [verificações de arquitetura](docs/aptidao-clojure.md) para interpretar os resultados e executar os autocontroles.
 
 Execute cada comando de forma independente, em zsh normal:
 
 ```sh
+bash scripts/aptidao.sh
 clojure -M:lint --lint src test
 clojure -M:fmt check src test
 clojure -M:test
@@ -173,4 +182,4 @@ clojure -M:test-integration
 
 Para corrigir formatação detectada, use `clojure -M:fmt fix src test` e rode novamente lint, fmt e as duas suítes separadamente. A unidade roda sem banco e sem Docker. A integração inicia PostgreSQL 17.6 descartável por Testcontainers e exercita papéis de migration, administração, runtime, operador e uma role de teste com grants sobrepostos sem membership; encerra os recursos do contêiner no encerramento. Hikari limita aquisição a 3 s. Somente runtime impõe `lock_timeout=2s` e `statement_timeout=5s`, também após opções JDBC conflitantes; migration e admin preservam os padrões PostgreSQL de papel/banco. As três conexões principais fixam `search_path=public`, mesmo com `currentSchema=shadow`. Argon2 aceita até duas operações em paralelo e espera no máximo 250 ms por vaga; requisições acima de 8.192 bytes retornam 413 antes do parser de formulário. Se Docker não estiver acessível, a JVM falha com código diferente de zero; não há fallback para banco local.
 
-A regressão de upgrade e a prova de timeout usam bancos distintos dentro do mesmo PostgreSQL descartável, portanto podem rodar em ambas as ordens; `clojure -M:test-integration --upgrade-tests-reversed` exercita a ordem inversa. A regressão SQL separada prepara dados incompatíveis sob V003, comprova que V004 falha especificamente pela FK composta (SQLSTATE `23503`), preserva a linha e não deixa nenhuma das constraints parciais, remove somente a linha sintética e reaplica as migrations. Readiness retorna 503 no esquema V003 e 200 depois que as migrações vão até a V006 e o runtime recebe `SELECT` em `realm_administrators`; relações homônimas em outro schema não alteram a checagem. As suítes são separadas da jornada Chromium/TTY/drenagem, cuja execução usa `bash test/e2e/run-local.sh`.
+A regressão de upgrade e a prova de timeout usam bancos distintos dentro do mesmo PostgreSQL descartável, portanto podem rodar em ambas as ordens; `clojure -M:test-integration --upgrade-tests-reversed` exercita a ordem inversa. A regressão SQL separada prepara dados incompatíveis sob V003, comprova que V004 falha especificamente pela FK composta (SQLSTATE `23503`), preserva a linha e não deixa nenhuma das constraints parciais, remove somente a linha sintética e reaplica as migrations. Readiness retorna 503 no esquema V003 e 200 depois de V004 validada; relações homônimas em outro schema não alteram a checagem. As suítes são separadas da jornada Chromium/TTY/drenagem, cuja execução usa `bash test/e2e/run-local.sh`.

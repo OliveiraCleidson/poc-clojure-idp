@@ -561,7 +561,8 @@
                         (columns "oauth_consents" "SELECT"
                                  ["intent_id" "realm_id" "user_id" "session_hash" "access_mark" "scope_mark"
                                   "code_hash" "code_expires_at" "refresh_authorized"])
-                        (columns "oauth_refresh_generations" "SELECT" ["intent_id" "generation" "digest" "used_at"])
+                        (columns "oauth_refresh_generations" "SELECT"
+                                 ["intent_id" "generation" "digest" "used_at" "issuance_id" "issued_at"])
                         (columns "oauth_refresh_generations" "INSERT"
                                  ["intent_id" "generation" "digest" "issuance_id" "issued_at"])
                         (columns "oauth_refresh_generations" "UPDATE" ["used_at" "reused_at" "reuse_correlation"])
@@ -619,6 +620,13 @@
                                   "connection_role" "correlation" "created_at"])
                         (columns "oauth_client_credentials" "UPDATE"
                                  ["retired_at" "retired_actor_role" "retired_connection_role" "retire_correlation"])
+                        (columns "oauth_introspection_credentials" "SELECT"
+                                 ["id" "realm_id" "resource_id" "slot" "retired_at" "secret_hash"])
+                        (columns "oauth_introspection_credentials" "INSERT"
+                                 ["id" "realm_id" "resource_id" "slot" "secret_hash" "actor_role" "connection_role"
+                                  "correlation" "created_at"])
+                        (columns "oauth_introspection_credentials" "UPDATE"
+                                 ["retired_at" "retired_actor_role" "retired_connection_role" "retire_correlation"])
                         (columns "api_resources" "SELECT" ["id" "realm_id" "resource_key" "environment" "audience_uri"])
                         (columns "client_scope_sets" "SELECT"
                                  ["id" "realm_id" "application_id" "client_id" "resource_id" "refresh_enabled"])
@@ -648,6 +656,10 @@
                                  ["id" "realm_id" "application_id" "client_id" "slot" "actor_role" "connection_role"
                                   "correlation" "created_at" "retired_at" "retired_actor_role"
                                   "retired_connection_role" "retire_correlation"])
+                        (columns "oauth_introspection_credentials" "SELECT"
+                                 ["id" "realm_id" "resource_id" "slot" "actor_role" "connection_role" "correlation"
+                                  "created_at" "retired_at" "retired_actor_role" "retired_connection_role"
+                                  "retire_correlation"])
                         (columns "application_client_registrations" "INSERT" ["realm_id" "application_id" "client_id" "correlation"])
                         (columns "application_access_events" "INSERT"
                                  ["realm_id" "application_id" "user_id" "action" "changed" "correlation"])
@@ -672,21 +684,25 @@
         (doseq [role ["idp_runtime" "idp_admin" "idp_cli_operator"]]
           (is (= [{:owner false}] (query root "SELECT pg_has_role(?, 'idp_api_owner', 'MEMBER') AS owner" role)) role))
         (is (= [{:operator false}] (query root "SELECT pg_has_role('idp_runtime', 'idp_operator', 'MEMBER') AS operator"))))
-      (testing "só as trinta e cinco funções privilegiadas, sem PUBLIC e com search_path fixo"
-        (is (= (mapv (fn [name] {:proname name :owner "idp_api_owner" :prosecdef true :provolatile "v"
+      (testing "só as trinta e nove funções privilegiadas, sem PUBLIC e com search_path fixo"
+        (is (= (mapv (fn [name] {:proname name :owner "idp_api_owner" :prosecdef true
+                                 :provolatile (if (= "authenticate_oauth_resource" name) "s" "v")
                                  :config "search_path=pg_catalog, pg_temp"})
-                     ["accept_invite" "account_write" "add_oauth_client_credential" "change_password"
+                     ["accept_invite" "account_write" "add_oauth_client_credential"
+                      "add_oauth_introspection_credential" "authenticate_oauth_resource" "change_password"
                       "check_password_recovery"
                       "claim_invitation_delivery" "claim_password_recovery" "consume_oauth_login_proof"
                       "consume_password_recovery" "decide_oauth_consent_core" "decide_oauth_consent_v2"
                       "decide_oauth_intent" "finish_invitation_delivery"
-                      "finish_password_recovery" "list_oauth_grants" "logout_all" "oauth_grant_eligible"
+                      "finish_password_recovery" "introspect_oauth_access" "list_oauth_grants" "logout_all"
+                      "oauth_grant_eligible"
                       "oauth_refresh_policy" "oauth_scope_mark" "open_oauth_intent"
                       "prepare_oauth_consent_core" "prepare_oauth_consent_v2"
                       "prepare_oauth_intent" "prepare_password_recovery" "read_oauth_client"
                       "redeem_oauth_code" "redeem_oauth_code_core" "redeem_oauth_code_v2" "redeem_oauth_code_v3"
                       "request_password_recovery"
-                      "retire_oauth_client_credential" "retry_invitation_delivery" "revoke_oauth_grant"
+                      "retire_oauth_client_credential"
+                      "retire_oauth_introspection_credential" "retry_invitation_delivery" "revoke_oauth_grant"
                       "rotate_oauth_refresh" "set_client_refresh"])
                (query root "SELECT proname::text, proowner::regrole::text AS owner, prosecdef, provolatile::text, array_to_string(proconfig, ';') AS config FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace ORDER BY 1")))
         (is (= {"account_write" #{"idp_api_owner" "idp_operator" "idp_runtime"}
@@ -716,6 +732,8 @@
                 "redeem_oauth_code_v2" #{"idp_api_owner" "idp_runtime"}
                 "add_oauth_client_credential" #{"idp_api_owner" "idp_operator"}
                 "retire_oauth_client_credential" #{"idp_api_owner" "idp_operator"}
+                "add_oauth_introspection_credential" #{"idp_api_owner" "idp_operator"}
+                "retire_oauth_introspection_credential" #{"idp_api_owner" "idp_operator"}
                 "set_client_refresh" #{"idp_api_owner" "idp_operator"}
                 "prepare_oauth_consent_core" #{"idp_api_owner"}
                 "decide_oauth_consent_core" #{"idp_api_owner"}
@@ -723,7 +741,9 @@
                 "decide_oauth_consent_v2" #{"idp_api_owner" "idp_runtime"}
                 "oauth_refresh_policy" #{"idp_api_owner"}
                 "redeem_oauth_code_v3" #{"idp_api_owner" "idp_runtime"}
-                "rotate_oauth_refresh" #{"idp_api_owner" "idp_runtime"}}
+                "rotate_oauth_refresh" #{"idp_api_owner" "idp_runtime"}
+                "authenticate_oauth_resource" #{"idp_api_owner" "idp_runtime"}
+                "introspect_oauth_access" #{"idp_api_owner" "idp_runtime"}}
                (update-vals (group-by :proname (query root "SELECT p.proname::text, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.pronamespace = 'idp_api'::regnamespace"))
                             #(set (map :grantee %))))))
       (testing "escrita direta e SET ROLE negados"

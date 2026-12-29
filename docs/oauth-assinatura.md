@@ -83,4 +83,4 @@ Para desfazer uma troca, restaurar o arquivo da fase 1 e reiniciar todas as rép
 
 - Sem HSM ou KMS: a privada fica em arquivo local e na memória do processo.
 - Sem recarga em execução, comando de geração ou alerta de idade da chave.
-- Sem introspecção nem revogação de token já assinado: vale até `exp`.
+- Sem endpoint de introspecção nem revogação de token já assinado. Para quem confere a assinatura, ele vale até `exp`. A [verificação interna](oauth-introspeccao.md) não tem rota.

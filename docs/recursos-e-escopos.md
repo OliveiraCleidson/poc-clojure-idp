@@ -224,6 +224,8 @@ Em banco já instalado, o bootstrap do DBA não precisa ser repetido: aplique `m
 
 **Com a V021 aplicada, não faça esta reversão.** Não execute o `migrate` da V020 nem de versão anterior sobre ela, não revogue as concessões abaixo e não recue o esquema da V020: a política depende deles. Não há reversão de esquema escrita para a V021.
 
+Esta receita SQL retira a V016 e só se aplica ao esquema V016, antes da V017. Não a execute em um esquema V024 nem rode nele migrador, bootstrap ou matriz de revisão anterior. Na V024, preserve dados, ACLs, guardas e migrador. O recuo documentado é só da aplicação, conforme o [guia de introspecção](oauth-introspeccao.md#recuo-só-da-aplicação), sem downgrade do banco.
+
 Voltar o código basta para a aplicação, que na versão anterior não chama a função. O `migrate` da versão anterior, porém, recusa um banco com a função e as concessões da V016. Antes dele, como `idp_migrator`, em uma transação:
 
 ```sql
@@ -254,7 +256,7 @@ Voltar o código não desliga o que já foi ligado: a CLI anterior não conhece 
 
 ### Recuo de binário com o banco na V021
 
-**Com a V022 aplicada, siga o [recuo do guia de renovação](oauth-renovacao.md#recuo-do-binário-para-a-v021).** O texto abaixo trata do banco na V021 e da volta ao binário anterior a ela.
+**Com a V022 aplicada, siga o [recuo do guia de renovação](oauth-renovacao.md#recuo-do-binário-para-a-v021). Com a V023 ou V024 aplicada, não use este roteiro histórico nem `migrate`, bootstrap ou matriz anteriores.** O texto abaixo trata somente do banco na V021 e da volta ao binário anterior a ela. Na V024, preserve dados, ACLs, guardas e migrador. O recuo documentado é só da aplicação, conforme o [guia de introspecção](oauth-introspeccao.md#recuo-só-da-aplicação).
 
 Só os binários voltam. Ficam o esquema, a matriz (`grants.sql`) e o migrador da V021: não rode o `migrate` anterior, inclusive por tarefa automática de implantação, não aplique a matriz antiga e não reverta o esquema. Antes de trocar os binários:
 

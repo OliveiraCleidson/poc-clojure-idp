@@ -52,7 +52,8 @@ BEGIN
                                        'finish_password_recovery')
                         THEN ARRAY['idp_recovery_issuer']::name[]
                     WHEN p.proname IN ('retry_invitation_delivery', 'add_oauth_client_credential',
-                                       'retire_oauth_client_credential', 'set_client_refresh')
+                                       'retire_oauth_client_credential', 'set_client_refresh',
+                                       'add_oauth_introspection_credential', 'retire_oauth_introspection_credential')
                         THEN ARRAY['idp_operator']::name[]
                     WHEN p.proname IN ('oauth_scope_mark', 'oauth_grant_eligible', 'redeem_oauth_code_core',
                                        'prepare_oauth_consent_core', 'decide_oauth_consent_core',
@@ -92,7 +93,11 @@ BEGIN
                 ('decide_oauth_consent_v2', 'uuid, uuid, bytea, bytea, bytea, boolean, bytea'),
                 ('oauth_refresh_policy', 'uuid, uuid'),
                 ('redeem_oauth_code_v3', 'uuid, uuid, bytea, text, bytea, text, text, bytea'),
-                ('rotate_oauth_refresh', 'uuid, uuid, bytea, bytea, bytea, text, text[], uuid'))
+                ('rotate_oauth_refresh', 'uuid, uuid, bytea, bytea, bytea, text, text[], uuid'),
+                ('add_oauth_introspection_credential', 'uuid, uuid, uuid, bytea, uuid'),
+                ('retire_oauth_introspection_credential', 'uuid, uuid, uuid, uuid'),
+                ('authenticate_oauth_resource', 'uuid, uuid, bytea'),
+                ('introspect_oauth_access', 'uuid, uuid, bytea, text, uuid'))
     ),
     allowed(item) AS (
         SELECT format('%s.%s:%s', t, c, 'SELECT') FROM (VALUES
@@ -114,6 +119,8 @@ BEGIN
                                           'suspended_at']),
             ('oauth_client_credentials', ARRAY['id', 'realm_id', 'application_id', 'client_id', 'slot',
                                                'secret_hash', 'retired_at']),
+            ('oauth_introspection_credentials', ARRAY['id', 'realm_id', 'resource_id', 'slot', 'retired_at',
+                                                      'secret_hash']),
             ('api_resources', ARRAY['id', 'realm_id', 'resource_key', 'environment', 'audience_uri']),
             ('client_scope_sets', ARRAY['id', 'realm_id', 'application_id', 'client_id', 'resource_id',
                                         'refresh_enabled']),
@@ -125,7 +132,8 @@ BEGIN
             ('oauth_consents', ARRAY['intent_id', 'realm_id', 'user_id', 'session_hash', 'access_mark', 'scope_mark',
                                      'code_hash', 'code_expires_at', 'refresh_authorized']),
             ('oauth_redemptions', ARRAY['intent_id', 'issuance_id', 'revoked_at', 'redeemed_at']),
-            ('oauth_refresh_generations', ARRAY['intent_id', 'generation', 'digest', 'used_at']))
+            ('oauth_refresh_generations', ARRAY['intent_id', 'generation', 'digest', 'used_at', 'issuance_id',
+                                                'issued_at']))
             AS s(t, cs), unnest(cs) AS c
         UNION ALL SELECT 'application_access_events.' || c || ':INSERT'
           FROM unnest(ARRAY['realm_id', 'application_id', 'user_id', 'action', 'changed', 'actor_role',
@@ -173,6 +181,11 @@ BEGIN
                             'connection_role', 'correlation', 'created_at']) AS c
         UNION ALL SELECT 'oauth_client_credentials.' || c || ':UPDATE'
           FROM unnest(ARRAY['retired_at', 'retired_actor_role', 'retired_connection_role', 'retire_correlation']) AS c
+        UNION ALL SELECT 'oauth_introspection_credentials.' || c || ':INSERT'
+          FROM unnest(ARRAY['id', 'realm_id', 'resource_id', 'slot', 'secret_hash', 'actor_role', 'connection_role',
+                            'correlation', 'created_at']) AS c
+        UNION ALL SELECT 'oauth_introspection_credentials.' || c || ':UPDATE'
+          FROM unnest(ARRAY['retired_at', 'retired_actor_role', 'retired_connection_role', 'retire_correlation']) AS c
         UNION ALL SELECT unnest(ARRAY['realm_sessions:DELETE', 'realm_administrators:INSERT',
                                       'realm_administrators:DELETE', 'user_admin_events:INSERT',
                                       'oauth_intents:DELETE'])
@@ -186,7 +199,8 @@ BEGIN
                              'applications', 'invitation_deliveries', 'password_recoveries', 'application_clients',
                              'api_resources', 'client_scope_sets', 'client_scope_set_items',
                              'oauth_intents', 'oauth_consents', 'oauth_redemptions', 'oauth_grant_revocations',
-                             'oauth_client_credentials', 'oauth_refresh_generations')
+                             'oauth_client_credentials', 'oauth_refresh_generations',
+                             'oauth_introspection_credentials')
     ),
     -- Serviço: os logins da API, o provisionador e quem os recebe por vínculo. Superusuários e o migrador são a
     -- manutenção confiável.
@@ -315,8 +329,8 @@ BEGIN
                           AND pg_has_role(r.oid, g.oid, 'MEMBER'))
         -- A leitura do cliente (V016) é só do runtime configurado: nenhum outro login a alcança, por herança ou SET ROLE,
         -- e ela não se soma à autoridade de outro serviço. Superusuários e o migrador são a manutenção confiável.
-        -- A intenção (V017, V021), o resgate (V018, V020, V022), as concessões (V019) e a rotação (V022) seguem a mesma
-        -- regra.
+        -- A intenção (V017, V021), o resgate (V018, V020, V022), as concessões (V019), a rotação (V022) e a
+        -- introspecção (V024) seguem a mesma regra.
         UNION ALL SELECT DISTINCT CASE p.proname WHEN 'read_oauth_client' THEN 'leitura OAuth'
                                                  WHEN 'redeem_oauth_code' THEN 'resgate OAuth'
                                                  WHEN 'redeem_oauth_code_v2' THEN 'resgate OAuth'
@@ -324,6 +338,8 @@ BEGIN
                                                  WHEN 'rotate_oauth_refresh' THEN 'refresh OAuth'
                                                  WHEN 'list_oauth_grants' THEN 'concessão OAuth'
                                                  WHEN 'revoke_oauth_grant' THEN 'concessão OAuth'
+                                                 WHEN 'authenticate_oauth_resource' THEN 'introspecção OAuth'
+                                                 WHEN 'introspect_oauth_access' THEN 'introspecção OAuth'
                                                  ELSE 'intenção OAuth' END
                || ' ao alcance de ' || r.rolname FROM pg_roles r
           JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
@@ -333,17 +349,20 @@ BEGIN
                              'consume_oauth_login_proof', 'decide_oauth_intent', 'redeem_oauth_code',
                              'list_oauth_grants', 'revoke_oauth_grant', 'redeem_oauth_code_v2',
                              'prepare_oauth_consent_v2', 'decide_oauth_consent_v2', 'redeem_oauth_code_v3',
-                             'rotate_oauth_refresh')
+                             'rotate_oauth_refresh', 'authenticate_oauth_resource', 'introspect_oauth_access')
            AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
                 OR EXISTS (SELECT 1 FROM pg_roles g
                             WHERE g.rolname IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
                               AND pg_has_role(r.oid, g.oid, 'MEMBER')))
-        -- A gestão de credencial (V020) é do operador: web e emissores não a alcançam, por herança ou SET ROLE.
-        UNION ALL SELECT DISTINCT 'credencial OAuth: gestão ao alcance de ' || r.rolname FROM pg_roles r
+        -- A gestão de credencial (V020, V023) é do operador: web e emissores não a alcançam, por herança ou SET ROLE.
+        UNION ALL SELECT DISTINCT CASE WHEN p.proname LIKE '%introspection%' THEN 'credencial de introspecção'
+                                       ELSE 'credencial OAuth' END
+               || ': gestão ao alcance de ' || r.rolname FROM pg_roles r
           JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
           JOIN pg_proc p ON p.pronamespace = v_schema AND has_function_privilege(held.oid, p.oid, 'EXECUTE')
          WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
-           AND p.proname IN ('add_oauth_client_credential', 'retire_oauth_client_credential')
+           AND p.proname IN ('add_oauth_client_credential', 'retire_oauth_client_credential',
+                             'add_oauth_introspection_credential', 'retire_oauth_introspection_credential')
            AND EXISTS (SELECT 1 FROM pg_roles g
                         WHERE g.rolname::text IN (v_runtime, 'idp_mailer', 'idp_recovery_issuer')
                           AND pg_has_role(r.oid, g.oid, 'MEMBER'))
@@ -369,17 +388,27 @@ BEGIN
            AND (has_any_column_privilege(q.held, t.relation, 'SELECT, INSERT, UPDATE, REFERENCES')
                 OR has_table_privilege(q.held, t.relation, 'DELETE, TRUNCATE, TRIGGER')
                 OR has_table_privilege(q.held, t.relation, v_maintain))
-        -- Credencial (V020): o verificador é só do dono da API; o operador lê o resto, sem repasse.
-        UNION ALL SELECT DISTINCT format('credencial OAuth: acesso direto de %s (%s)', q.label, p)
+        -- Credencial (V020, V023): nenhum serviço lê o verificador; o operador lê o resto, sem repasse. Na V023 o
+        -- resto são só as colunas listadas: coluna nova não entra por não ser o verificador.
+        UNION ALL SELECT DISTINCT format('%s: acesso direto de %s (%s)', t.label, q.label, p)
           FROM queue_reach q
-          JOIN pg_attribute a ON a.attrelid = to_regclass('public.oauth_client_credentials') AND a.attnum > 0
-                             AND NOT a.attisdropped
+          CROSS JOIN (VALUES ('credencial OAuth', to_regclass('public.oauth_client_credentials'), NULL::text[]),
+                             ('credencial de introspecção', to_regclass('public.oauth_introspection_credentials'),
+                              ARRAY['id', 'realm_id', 'resource_id', 'slot', 'actor_role', 'connection_role',
+                                    'correlation', 'created_at', 'retired_at', 'retired_actor_role',
+                                    'retired_connection_role', 'retire_correlation']))
+               AS t(label, relation, readable)
+          JOIN pg_attribute a ON a.attrelid = t.relation AND a.attnum > 0 AND NOT a.attisdropped
           CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p
          WHERE has_column_privilege(q.held, a.attrelid, a.attnum, p)
            AND (has_column_privilege(q.held, a.attrelid, a.attnum, p || ' WITH GRANT OPTION')
-                OR NOT (p = 'SELECT' AND q.diagnosis AND a.attname <> 'secret_hash'))
-        UNION ALL SELECT DISTINCT 'credencial OAuth: acesso direto de ' || q.label
-          FROM queue_reach q CROSS JOIN (SELECT to_regclass('public.oauth_client_credentials') AS relation) AS t
+                OR NOT (p = 'SELECT' AND q.diagnosis AND a.attname <> 'secret_hash'
+                        AND (t.readable IS NULL OR a.attname::text = ANY (t.readable))))
+        UNION ALL SELECT DISTINCT t.label || ': acesso direto de ' || q.label
+          FROM queue_reach q
+          CROSS JOIN (VALUES ('credencial OAuth', to_regclass('public.oauth_client_credentials')),
+                             ('credencial de introspecção', to_regclass('public.oauth_introspection_credentials')))
+               AS t(label, relation)
          WHERE t.relation IS NOT NULL
            AND (has_table_privilege(q.held, t.relation, 'DELETE, TRUNCATE, TRIGGER')
                 OR has_table_privilege(q.held, t.relation, v_maintain))
@@ -393,7 +422,9 @@ BEGIN
                                                 ('oauth_client_credentials',
                                                  to_regclass('public.oauth_client_credentials')),
                                                 ('oauth_refresh_generations',
-                                                 to_regclass('public.oauth_refresh_generations')))
+                                                 to_regclass('public.oauth_refresh_generations')),
+                                                ('oauth_introspection_credentials',
+                                                 to_regclass('public.oauth_introspection_credentials')))
                AS t(name, relation)
          WHERE pg_has_role(v_owner, held.oid, 'MEMBER') AND has_table_privilege(held.oid, t.relation, v_maintain)
         -- Cliente (V008): o runtime o lê só pela função; nem direto, nem por coluna, PUBLIC, herança ou SET ROLE.

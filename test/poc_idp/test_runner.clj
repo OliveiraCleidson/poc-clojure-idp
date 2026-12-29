@@ -12,6 +12,9 @@
             [poc-idp.grants-route-db-test]
             [poc-idp.integration-test]
             [poc-idp.invitation-test]
+            [poc-idp.introspection-credential-test]
+            [poc-idp.oauth-introspection-test]
+            [poc-idp.oauth-introspection-concurrency-test]
             [poc-idp.migrations :as migrations]
             [poc-idp.oauth-authorization-test]
             [poc-idp.oauth-client-test]
@@ -182,6 +185,12 @@
                                                  ["--t4-isolation-tests"] (run-t4-isolation-tests)
                                                  ["--ses03-tests"] (run-ses03-tests)
                                                  ["--resource-tests"] (test/run-tests 'poc-idp.resource-test)
+                                                 ["--oauth-introspection-credential-cli-tests"]
+                                                 (test/run-tests 'poc-idp.introspection-credential-test)
+                                                 ["--oauth-introspection-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-introspection-test)
+                                                 ["--oauth-introspection-concurrency-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-introspection-concurrency-test)
                                                  ["--oauth-client-tests"] (test/run-tests 'poc-idp.oauth-client-test)
                                                  ["--oauth-intent-tests"] (test/run-tests 'poc-idp.oauth-intent-test)
                                                  ["--oauth-authorization-tests"]
@@ -261,7 +270,10 @@
                                                                  'poc-idp.oauth-refresh-structure-test
                                                                  'poc-idp.oauth-rotation-route-test
                                                                  'poc-idp.oauth-refresh-rotation-test
-                                                                 'poc-idp.oauth-rotation-jti-test)))]
+                                                                 'poc-idp.oauth-rotation-jti-test
+                                                                 'poc-idp.introspection-credential-test
+                                                                 'poc-idp.oauth-introspection-test
+                                                                 'poc-idp.oauth-introspection-concurrency-test)))]
                     (pos? (+ fail error)))
                   (finally
                     (try

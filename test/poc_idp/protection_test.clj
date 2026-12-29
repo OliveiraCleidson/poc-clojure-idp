@@ -430,7 +430,9 @@
                 (is (= [{:allowed true}]
                        (d/query root "SELECT has_function_privilege(?, 'idp_api.decide_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea, boolean, bytea)', 'EXECUTE') AS allowed" login)))
                 (doseq [routine ["idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"
-                                 "idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"]]
+                                 "idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
+                                 "idp_api.authenticate_oauth_resource(uuid, uuid, bytea)"
+                                 "idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid)"]]
                   (is (= [{:allowed true}]
                          (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" login routine))
                       routine)
@@ -670,7 +672,9 @@
         change "idp_api.change_password(uuid, text, uuid, bigint, text, uuid)"
         logout "idp_api.logout_all(uuid, text, uuid)"
         renewal ["idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"
-                 "idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"]
+                 "idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
+                 "idp_api.authenticate_oauth_resource(uuid, uuid, bytea)"
+                 "idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid)"]
         acl-state "SELECT proacl::text AS acl FROM pg_proc WHERE oid = 'idp_api.accept_invite(uuid, uuid, text, uuid)'::regprocedure"
         configured-url (fn [login]
                          (url-of database (str "options=-c%20idp.runtime_login%3D" login)))]
@@ -702,7 +706,9 @@
                 "REVOKE EXECUTE ON FUNCTION idp_api.prepare_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.decide_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea, boolean, bytea) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid) FROM idp_runtime")
+                "REVOKE EXECUTE ON FUNCTION idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.authenticate_oauth_resource(uuid, uuid, bytea) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid) FROM idp_runtime")
           (doseq [[label login bootstrap-state migrate-state]
                   [["operador configurado" "idp_operator" "42501" "42501"]
                    ["papel sem login" no-login "42501" "42501"]]]

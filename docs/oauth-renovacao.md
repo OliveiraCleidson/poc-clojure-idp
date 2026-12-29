@@ -111,7 +111,7 @@ O resgate e o giro exigem `READ COMMITTED` e tomam a trava do realm. A política
 
 - O serviço não apaga gerações, resgates nem consentimentos. A tabela cresce uma linha por giro. Não apague linhas à mão, porque o reuso depende das gerações usadas.
 - O refresh token não tem prazo próprio. Ele depende da sessão e das demais condições.
-- Não há introspecção, endpoint de revogação, limite de taxa nem vínculo do token a uma chave do cliente (DPoP ou mTLS).
+- Não há endpoint de introspecção (há só a [verificação interna](oauth-introspeccao.md)), endpoint de revogação, limite de taxa nem vínculo do token a uma chave do cliente (DPoP ou mTLS).
 - O giro assina com a trava do realm retida. As conexões do runtime têm `lock_timeout` de 2 s e `statement_timeout` de 5 s, e a espera excedida vira `503`.
 
 ## Corte da V021 para a V022
@@ -153,6 +153,8 @@ Com a estrutura instalada, o `migrate` não exige a política desligada. Ele con
 A conferência não compara corpo de função nem recusa objeto a mais. Ela não desliga a segurança por linha e não revoga o que não concedeu.
 
 ## Recuo do binário para a V021
+
+**Contexto histórico da V022.** Este recuo vale só para um banco que parou na V022, antes da V023 e da V024, e não foi revisto para elas. Não o aplique a um banco com a V023 ou a V024, nem rode sobre ele `migrate`, bootstrap ou matriz antigos. O recuo da introspecção está no [guia dela](oauth-introspeccao.md#recuo-só-da-aplicação).
 
 Este é um plano. Ele não foi executado e não promete reversão de esquema. Voltam só os binários. Ficam o esquema, a matriz e o migrador da V022. Não rode o `migrate` anterior, inclusive por tarefa automática, nem aplique a matriz ou o inventário anteriores. Não apague tabelas nem funções.
 

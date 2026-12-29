@@ -7,6 +7,7 @@
             [poc-idp.clients :as clients]
             [poc-idp.db :as db]
             [poc-idp.delivery :as delivery]
+            [poc-idp.introspection-credentials :as introspection]
             [poc-idp.migrations :as migrations]
             [poc-idp.realms :as realms]
             [poc-idp.resources :as resources]
@@ -44,6 +45,9 @@
   clojure -M -m poc-idp.cli resource get <realm-uuid> <recurso-uuid>
   clojure -M -m poc-idp.cli resource find <realm-uuid> <chave> <ambiente>
   clojure -M -m poc-idp.cli resource add-scope <realm-uuid> <recurso-uuid> <escopo>
+  clojure -M -m poc-idp.cli resource add-introspection-credential <realm-uuid> <recurso-uuid> <arquivo-novo>
+  clojure -M -m poc-idp.cli resource list-introspection-credentials <realm-uuid> <recurso-uuid>
+  clojure -M -m poc-idp.cli resource retire-introspection-credential <realm-uuid> <recurso-uuid> <credencial-uuid>
   clojure -M -m poc-idp.cli client set-scopes <realm-uuid> <app-uuid> <client-uuid> <recurso-uuid> [<escopo>...]
   clojure -M -m poc-idp.cli client get-scopes <realm-uuid> <app-uuid> <client-uuid> <recurso-uuid>
   clojure -M -m poc-idp.cli client get-refresh <realm-uuid> <app-uuid> <client-uuid> <recurso-uuid>
@@ -60,7 +64,8 @@
 
 Todo client set-scopes desliga a renovação do vínculo, mesmo repetindo o conjunto.
 client set-refresh grava a política. Mantenha off até toda a frota ser compatível.
-A renovação exige nova habilitação e novo consentimento.")
+A renovação exige nova habilitação e novo consentimento.
+A credencial de introspecção é da API e não serve como credencial de cliente. Ainda não há consulta online.")
 
 (def ^:private account-writes #{"suspend" "reactivate" "grant-admin" "revoke-admin"})
 
@@ -162,7 +167,9 @@ A renovação exige nova habilitação e novo consentimento.")
                  ;; O quarto argumento de add-credential é um caminho, conferido na operação.
                  nil))
     "resource" (let [[_ operation & [realm-id a b c :as values]] args]
-                 (when-not (= ({"create" 4 "get" 2 "find" 3 "add-scope" 3} operation) (count values))
+                 (when-not (= ({"create" 4 "get" 2 "find" 3 "add-scope" 3 "add-introspection-credential" 3
+                                "list-introspection-credentials" 2 "retire-introspection-credential" 3} operation)
+                              (count values))
                    (throw (ex-info "Uso inválido" {:code :usage})))
                  (realms/parse-id realm-id)
                  (case operation
@@ -171,7 +178,10 @@ A renovação exige nova habilitação e novo consentimento.")
                                 (resources/validate-audience-uri c))
                    "get" (realms/parse-id a)
                    "find" (do (resources/validate-resource-key a) (resources/validate-environment b))
-                   "add-scope" (do (realms/parse-id a) (resources/validate-scope b))))
+                   "add-scope" (do (realms/parse-id a) (resources/validate-scope b))
+                   ;; O terceiro argumento de add-introspection-credential é um caminho, conferido na operação.
+                   ("add-introspection-credential" "list-introspection-credentials") (realms/parse-id a)
+                   "retire-introspection-credential" (do (realms/parse-id a) (realms/parse-id b))))
     "access" (let [[_ operation & values] args]
                (when-not (and (#{"grant" "get" "revoke" "invite"} operation) (= 3 (count values)))
                  (throw (ex-info "Uso inválido" {:code :usage})))
@@ -282,7 +292,10 @@ A renovação exige nova habilitação e novo consentimento.")
                        "create" (resources/create! ds realm-id a b c)
                        "get" (resources/get-by-id ds realm-id a)
                        "find" (resources/find-by-key ds realm-id a b)
-                       "add-scope" (resources/add-scope! ds realm-id a b)))
+                       "add-scope" (resources/add-scope! ds realm-id a b)
+                       "add-introspection-credential" (introspection/add-credential! ds realm-id a b)
+                       "list-introspection-credentials" (introspection/list-credentials ds realm-id a)
+                       "retire-introspection-credential" (introspection/retire-credential! ds realm-id a b)))
         "access" (let [[_ operation realm-id application-id user-id] args]
                    (case operation
                      "grant" (access/grant! ds realm-id application-id user-id)
@@ -341,6 +354,11 @@ A renovação exige nova habilitação e novo consentimento.")
       :client-commit-unknown {:code "commit_unknown" :message (str "Commit sem confirmação do cadastro do cliente " (:client (ex-data exception)) ". Rode client list-credentials com esse ID: se responder, o cadastro foi gravado; com not_found, não foi.") :exit 5}
       :credential-add-unknown {:code "commit_unknown" :message (str "Commit sem confirmação da credencial " (:credential (ex-data exception)) ". Guarde o arquivo e rode client list-credentials: o ID na lista confirma o registro, e o segredo só vale com retired_at vazio. Sem o ID, descarte o arquivo.") :exit 5}
       :credential-retire-unknown {:code "commit_unknown" :message (str "Commit sem confirmação da retirada da credencial " (:credential (ex-data exception)) ". Rode client list-credentials: com retired_at preenchido a retirada vale; vazio, repita client retire-credential.") :exit 5}
+      ;; O mesmo código público de :realm-unavailable, com a mensagem do cadastro.
+      :introspection-realm-unavailable {:code "realm_unavailable" :message "Realm inativo ou inexistente; a credencial de introspecção não foi cadastrada. Nada foi alterado." :exit 4}
+      :introspection-credential-limit {:code "credential_limit" :message "A API já tem duas credenciais de introspecção vigentes; retire uma antes. Nada foi alterado." :exit 4}
+      :introspection-add-unknown {:code "commit_unknown" :message (str "Commit sem confirmação da credencial " (:credential (ex-data exception)) ". Guarde o arquivo e rode resource list-introspection-credentials: o ID na lista confirma o registro, e o segredo só vale com retired_at vazio. Sem o ID, descarte o arquivo.") :exit 5}
+      :introspection-retire-unknown {:code "commit_unknown" :message (str "Commit sem confirmação da retirada da credencial " (:credential (ex-data exception)) ". Rode resource list-introspection-credentials: com retired_at preenchido a retirada vale; vazio, repita resource retire-introspection-credential.") :exit 5}
       :delivery-not-found {:code "delivery_not_found" :message "Entrega não encontrada no realm." :exit 4}
       :delivery-not-failed {:code "delivery_not_failed" :message "Só uma entrega com falha pode ser reprocessada." :exit 4}
       :delivery-exhausted {:code "delivery_exhausted" :message "Sem tentativas restantes; emita um novo convite." :exit 4}
@@ -378,7 +396,7 @@ A renovação exige nova habilitação e novo consentimento.")
                (cond-> {"ok" true "data" data}
                  ;; Só a escrita publica no envelope a correlação gravada; consulta tem a própria.
                  (or (and (= "user" (first args)) (account-writes (second args)))
-                     (contains? #{["app" "create"] ["client" "create"] ["client" "create-confidential"] ["client" "add-credential"] ["client" "retire-credential"] ["client" "set-scopes"] ["resource" "create"] ["resource" "add-scope"] ["access" "grant"] ["access" "revoke"] ["access" "invite"] ["delivery" "retry"]}
+                     (contains? #{["app" "create"] ["client" "create"] ["client" "create-confidential"] ["client" "add-credential"] ["client" "retire-credential"] ["client" "set-scopes"] ["resource" "create"] ["resource" "add-scope"] ["resource" "add-introspection-credential"] ["resource" "retire-introspection-credential"] ["access" "grant"] ["access" "revoke"] ["access" "invite"] ["delivery" "retry"]}
                                 (vec (take 2 args))))
                  (assoc "correlation" (get data "correlation"))
                  ;; Repetir a política vigente não grava nada e não traz correlação.

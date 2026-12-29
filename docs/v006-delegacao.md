@@ -1,4 +1,4 @@
-# V006 — administrador delegado do realm
+# V006 — administrador delegado do realm (TEN-04, ID-09)
 
 ## Regras
 
@@ -37,7 +37,7 @@ Ordem de implantação, por banco:
 - `idp_migrator`, `idp_operator` e o login do runtime já existentes. O login é `idp_runtime`; outro nome vai em `PGOPTIONS='-c idp.runtime_login=<login>'`, e os grants do passo 3 usam esse nome. Outros nomes para migrador ou operador exigem adaptar a fixture.
 - A V006 sozinha não prepara o banco: não cria o papel nem o schema, não zera os limites e não concede ao runtime. O preparo pelo DBA continua necessário.
 - O bootstrap abre e confirma a própria transação. Aplique-o sozinho, nunca dentro de outra transação, que seria confirmada junto.
-- O bootstrap é atômico: com `idp_api_owner` já existente, recusa ou erro não muda papel, vínculo, schema, concessão nem configuração; em agrupamento sem o papel, falha no último passo não deixa papel, schema nem configuração.
+- Reversão comprovada: com `idp_api_owner` já existente, recusa ou erro não muda papel, vínculo, schema, concessão nem configuração (suíte). Em agrupamento sem o papel, a falha no último passo não deixou papel, schema nem configuração (ensaio por `psql` sem `ON_ERROR_STOP`, fora da suíte).
 - Nada é dado ao migrador ou ao web além do que já havia: o migrador assume `idp_api_owner` sem herdar, não é dono de `public` e não vira superusuário.
 
 ### Estado preexistente
@@ -55,16 +55,16 @@ O bootstrap e a V006 (o mesmo bloco, comparado por teste) leem o catálogo antes
 
 A inspeção dos objetos de `idp_api` cobre funções (`pg_proc`) e relações (`pg_class`). Tipos, operadores e outros objetos do schema não são inspecionados. Também ficam fora o `CREATE` que `PUBLIC` tenha em `public` (a função usa `search_path = pg_catalog, pg_temp`; a matriz do ambiente o retira) e objetos do dono em outros bancos.
 
-O `CREATE OR REPLACE` preserva a ACL da função, por isso a conferência se repete na migração. Ela não corrige nada: o DBA revisa o achado e desfaz, por exemplo com `REVOKE ADMIN OPTION FOR idp_api_owner FROM <papel>`. Se o PostgreSQL responder `dependent privileges exist`, há concessões feitas por esse papel: com `CASCADE` elas também são removidas, inclusive a do migrador, e o bootstrap precisa ser reaplicado.
+O `CREATE OR REPLACE` preserva a ACL da função, por isso a conferência se repete na migração. Ela não corrige nada: o DBA revisa o achado e desfaz, por exemplo com `REVOKE ADMIN OPTION FOR idp_api_owner FROM <papel>`. Se o PostgreSQL responder `dependent privileges exist`, há concessões feitas por esse papel: com `CASCADE` elas também são removidas, inclusive a do migrador (ensaiado no superusuário inicial), e o bootstrap precisa ser reaplicado.
 
-### Reaplicação em uma instalação com V006
+### Atualização de instalações anteriores da V006
 
-O DBA reaplica o bootstrap e os grants, o pool é renovado (reinicie o web) e a escrita delegada é validada. O bootstrap, a V006 e os grants recusam `ADMIN OPTION` sobre o dono, cadeia de papel do serviço até ele e `INSERT` excessivo; a recusa não altera o banco.
+Preparo: o DBA reaplica o bootstrap e os grants, o pool é renovado (reinicie o web) e a escrita delegada é validada. O bootstrap, a V006 e os grants podem agora recusar uma instalação que as revisões anteriores aceitavam (`ADMIN`, cadeia de papel do serviço, `INSERT` excessivo); a recusa não altera o banco.
 
 O `503` do controle de log depende de a **conexão** estar efetivamente insegura, e não de o bootstrap ter deixado de rodar:
 
-- **Limites efetivos já em `0`:** a escrita delegada autorizada responde `200` sem reaplicar o bootstrap. No PostgreSQL 17.6, o padrão de `log_parameter_max_length_on_error` já é `0`.
-- **Algum controle inseguro** (limite diferente de `0` por servidor, banco, papel ou URL, modo simples, `debug_print_plan`, `auto_explain`): `503`, `delegated_write_refused` e nenhum efeito. Testes: `unsafe-logging-refuses-before-the-token-is-sent` e `alternative-runtime-login-is-protected-only-after-bootstrap`.
+- Com ambos os limites efetivos em `0`, a escrita delegada autorizada pode responder `200` mesmo antes da reaplicação do bootstrap.
+- **Algum controle inseguro** (limite diferente de `0` por servidor, banco, papel ou URL, modo simples, `debug_print_plan`, `auto_explain`): `503`, `delegated_write_refused` e nenhum efeito. Controles negativos: `unsafe-logging-refuses-before-the-token-is-sent` e `alternative-runtime-login-is-protected-only-after-bootstrap`.
 
 Mesmo quando a escrita já funciona, reaplique: o bootstrap fixa os dois limites para o login neste banco, de modo que uma configuração posterior de banco ou servidor não os substitua. Se um login além do informado tiver `EXECUTE` sem os dois limites fixados neste banco, o bootstrap recusa: revogue o `EXECUTE`, ou fixe nele os dois limites com `ALTER ROLE <login> IN DATABASE <banco> SET`.
 
@@ -80,7 +80,7 @@ O administrador entra pela tela de login do realm. Para chamar a API, envie os c
 
 ## Log do banco
 
-A função recebe o token opaco; o hash armazenado não serve como credencial. Comportamento no PostgreSQL 17.6, chamando a própria função:
+A função recebe o token opaco. O hash armazenado não serve como credencial. Considere os seguintes riscos de registro do token ao configurar o PostgreSQL 17.6.
 
 | Configuração da sessão | O valor chega ao log? |
 | --- | --- |
@@ -106,13 +106,13 @@ Limites do log:
 
 ## Reversão
 
-| Objetivo | Ação | Efeito |
-| --- | --- | --- |
-| Desligar só a escrita delegada | `REVOKE EXECUTE ON FUNCTION idp_api.account_write(uuid,uuid,text,text,uuid) FROM idp_runtime` | mutação `503`; leituras e prontidão `200`; o operador segue funcionando |
-| Tirar o poder de alguém | `user revoke-admin` | durável |
-| Voltar o web à V005 | reimplantar o web anterior; o banco fica na V006 | ready, login e sessão respondem |
-| Voltar a CLI à V005 | **não suportado**: mantenha a CLI V006 | a CLI V005 responde `operator_required` |
-| Tirar os limites fixados no login | `ALTER ROLE <login> IN DATABASE <banco> RESET ALL` | passa a valer o que papel, banco ou servidor definirem; a escrita delegada só é recusada se algum limite deixar de ser `0` |
+| Objetivo | Ação |
+| --- | --- |
+| Desligar só a escrita delegada | `REVOKE EXECUTE ON FUNCTION idp_api.account_write(uuid,uuid,text,text,uuid) FROM idp_runtime` |
+| Tirar o poder de alguém | `user revoke-admin` (durável) |
+| Voltar o web à V005 | reimplantar o web anterior; o banco fica na V006 |
+| Voltar a CLI à V005 | **não suportado**: mantenha a CLI V006 |
+| Tirar os limites fixados no login | `ALTER ROLE <login> IN DATABASE <banco> RESET ALL`: passa a valer o que papel, banco ou servidor definirem, e a escrita delegada só é recusada se algum limite deixar de ser `0` |
 
 Não há downgrade de schema. **Não rode `migrate` da V005 depois da V006:** ele reconcede ao `idp_operator` o `UPDATE (active, auth_epoch)` em `realm_users` **e o `INSERT` em `user_admin_events`**. A constraint de proteção ainda recusa a reativação direta, mas não impede eventos de auditoria forjados nem alteração de `auth_epoch`; o `migrate` da V006 volta a revogar. Com contas suspensas, nunca reverta abaixo da V005.
 
@@ -125,53 +125,3 @@ Não há downgrade de schema. **Não rode `migrate` da V005 depois da V006:** el
 - Não há tela, limite de taxa na API, listagem de mandatos (use `user events`) nem registro em `user_admin_events` das tentativas recusadas (só o log HTTP, com status e correlação).
 - A conferência de `INSERT` vale no momento da aplicação e olha os privilégios nas colunas de `realm_users`; não vigia concessões posteriores nem outras rotas de escrita, como views ou funções `SECURITY DEFINER`. Ela é conservadora: conta qualquer vínculo do `idp_admin`, mesmo sem `INHERIT` e `SET`.
 - Testado só em PostgreSQL 17.6. PostgreSQL gerenciado sem superusuário não foi verificado.
-
-## Testes
-
-| Comportamento | Teste (`delegation_test.clj`, salvo indicação) |
-| --- | --- |
-| Matriz de autorização, mesmo e-mail em A e B, resposta indistinguível, identidade forjada, Origin/CSRF, `no-store`, sem segredo no log, página/total/vazia/teto | `delegated-reads-and-targets-are-confined-to-common-accounts-of-the-own-realm` |
-| Só operador gerencia vínculo, `EXECUTE` sem membership, mudança real × repetição, perda e recuperação sem ressuscitar sessão, login antigo, realm inativo, vizinhos | `mandates-are-operator-only-explicit-and-revoke-only-the-holder` |
-| Confirmação, proteção após mandato e realm, delegado desfaz só `delegated`, auditoria e correlação | `suspension-protection-is-durable-and-only-the-operator-lifts-it` |
-| Suspensão × confirmação × reativação nas duas ordens, com backend comprovadamente bloqueado | `suspension-and-confirmation-serialize-in-both-orders` |
-| Retirada de mandato × escrita e leitura nas duas ordens | `mandate-removal-and-delegated-action-serialize-in-both-orders` |
-| Sessão vence (ociosa e absoluta) na fila | `session-expiring-while-queued-is-refused` |
-| Falha injetada na auditoria reverte estado, proteção, geração, mandato e sessões (seis ações) | `injected-audit-failure-rolls-back-state-mandate-sessions-and-protection` |
-| ACL efetiva por tabela e coluna, herança, `SET ROLE`, escrita direta `42501`, `REPEATABLE READ`/`SERIALIZABLE` recusados, prontidão | `effective-database-privileges-allow-only-the-function` |
-| Desligamento por `REVOKE EXECUTE` | `revoking-runtime-execute-disables-only-delegated-writes` |
-| Upgrade populado V005→V006, falha atômica sem bootstrap, reaplicação sem reclassificar nem reabrir grants, migrador sem superusuário | `populated-v005-upgrades-atomically-and-reapplies-without-reclassifying` |
-| `USAGE` mínimo sem transferir `public`, mandato pela CLI nessa topologia | `integration_test.clj`: `operator-capability-alone-works-after-owner-bootstrap` |
-| Paginação e recusa de token ausente antes do banco | `unit_test.clj` |
-
-### Log, preparo e privilégios (`protection_test.clj`)
-
-| Comportamento | Teste | O que prova |
-| --- | --- | --- |
-| Dois limites no pool efetivo e em conexão física nova | `effective-pool-and-new-physical-connections-have-both-limits-at-zero` | duas conexões simultâneas do pool e uma fora dele, três PIDs distintos, `0` e `0` |
-| Log real, sucesso e falha tardia | `database-log-shows-success-and-late-failure-without-the-token` | `log_statement=all` só no banco do ensaio; o comando aparece com `$1` nos dois caminhos e o erro de auditoria também; o token não aparece em texto nem em bytes; log da aplicação sem token; configuração do banco não supera a do login |
-| Recusa antes do envio | `unsafe-logging-refuses-before-the-token-is-sent` | modo simples, cada limite isolado (um também por `options` na URL), `debug_print_plan`, `auto_explain`; função não chamada, estado igual, e um controle com marcador que **vaza** na mesma configuração |
-| Login alternativo | `alternative-runtime-login-is-protected-only-after-bootstrap` | protegido após o bootstrap; sem a configuração do login, a do banco não basta |
-| Preparo incompatível | `incompatible-preexisting-state-is-refused-without-partial-grants` | achados sintéticos recusados pelo bootstrap e pela migração, schema alheio antes do primeiro bootstrap e erro no último passo; catálogo (ACL, vínculos, inclusive de terceiros, configuração) idêntico antes e depois; reaplicação válida |
-| Mesmo bloco nos dois arquivos | `bootstrap-and-migration-check-the-same-boundary` | texto idêntico |
-| `INSERT` por coluna | `admin-insert-is-restricted-to-provisioning-columns` | caminho limpo e grant amplo anterior retirado na reaplicação: privilégio efetivo só em quatro colunas, provisionamento normal e `42501` para `active`, `auth_epoch`, `suspension_protection` |
-| `413` e `503` | `administrative-413-and-503-stay-plain-text` e os de log | `text/plain; charset=utf-8` |
-| Vínculo `ADMIN` sem `INHERIT` nem `SET` | `incompatible-preexisting-state-is-refused-without-partial-grants` | terceiro, superusuário e migrador com `ADMIN` recebem `42501` no bootstrap e na V006; superusuário com vínculo sem `ADMIN` segue aceito |
-| Cadeias até o dono | idem | operador pelo migrador e runtime por dois vínculos são recusados |
-| `INSERT` excessivo | `excessive-effective-insert-refuses-the-whole-matrix` | herdado do operador, via `PUBLIC` e assumível sem herança: `42501` e catálogo idêntico |
-| Atomicidade em JDBC | idem | em autocommit e dentro de transação externa; matriz válida seguida de `ROLLBACK` não deixa nada |
-
-A instalação em agrupamento sem `idp_api_owner` é a do próprio `test_runner`. Nenhuma asserção imprime token, marcador ou log, e o log morre com o contêiner.
-
-## Execução
-
-```sh
-bash scripts/aptidao.sh
-bash scripts/aptidao.sh --self-test
-clojure -M:lint --lint src test
-clojure -M:fmt check src test
-clojure -M:test
-clojure -M:test-integration
-clojure -M:test-integration --upgrade-tests-reversed
-```
-
-A integração usa PostgreSQL 17.6 por Testcontainers. Os roteiros de navegador, imagem e operação estão em [validacao-operacional.md](validacao-operacional.md).

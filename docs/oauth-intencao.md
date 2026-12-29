@@ -140,7 +140,9 @@ Aplicar `migrate` e depois reaplicar a matriz. Reaplicar é seguro e preserva os
 
 As rotas não têm migração. Para tirá-las, remover de `server.clj` só o que é delas, sem voltar o arquivo inteiro: a correção do charset desconhecido nas rotas comuns permanece (`wrap-form-params` e o teste `unknown-form-charset-is-a-client-error-only-while-reading-parameters`). Saem também `read-form` e a regra de aptidão dele, `oauth_routes_test.clj` e suas entradas no runner, e o teste `authorization-presentation-pages-are-contained-and-escaped`: pedidos abertos vencem em 5 minutos e as sessões emitidas continuam válidas. O que segue reverte a persistência.
 
-**Com a V021 aplicada, não execute a reversão abaixo nem a da V018**, e não rode o `migrate` anterior: o recuo é só de binário, pelo [roteiro do guia de recursos](recursos-e-escopos.md#recuo-de-binário-com-o-banco-na-v021), ou, com a V022 aplicada, pelo [guia da renovação](oauth-renovacao.md#recuo-do-binário-para-a-v021). O que segue vale para banco sem a V021.
+**Com a V021, V022, V023 ou V024 aplicada, não execute a reversão abaixo nem a da V018**, e não rode o `migrate` anterior: o recuo é só de binário, pelo [roteiro do guia de recursos](recursos-e-escopos.md#recuo-de-binário-com-o-banco-na-v021), ou, com a V022 aplicada, pelo [guia da renovação](oauth-renovacao.md#recuo-do-binário-para-a-v021). O que segue vale para banco sem a V021.
+
+O SQL abaixo é histórico para o esquema V017, após retirar a V018 e antes da V019. Não o execute no esquema V024. Na V024, preserve dados, ACLs, guardas e migrador. O recuo é só da aplicação, conforme o [guia de introspecção](oauth-introspeccao.md#recuo-só-da-aplicação), sem downgrade do banco.
 
 Para reverter, com a V018 aplicada, [reverta-a antes](oauth-resgate.md#implantação-e-reversão). Depois, parar o uso pelo runtime e, como `idp_migrator`, numa transação (o teste `reapplies-keeping-data-refuses-undue-reach-and-reverts` a executa):
 
