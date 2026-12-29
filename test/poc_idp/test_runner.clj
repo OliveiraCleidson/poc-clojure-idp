@@ -4,6 +4,7 @@
             [poc-idp.access-test]
             [poc-idp.application-test]
             [poc-idp.client-credential-test]
+            [poc-idp.client-refresh-test]
             [poc-idp.client-test]
             [poc-idp.db :as db]
             [poc-idp.delegation-test]
@@ -23,6 +24,11 @@
             [poc-idp.oauth-grants-test]
             [poc-idp.oauth-intent-test]
             [poc-idp.oauth-redemption-test]
+            [poc-idp.oauth-refresh-policy-test]
+            [poc-idp.oauth-refresh-rotation-test]
+            [poc-idp.oauth-rotation-jti-test]
+            [poc-idp.oauth-refresh-structure-test]
+            [poc-idp.oauth-rotation-route-test]
             [poc-idp.oauth-routes-test]
             [poc-idp.operator-account-test]
             [poc-idp.password-test]
@@ -204,6 +210,18 @@
                                                  (test/run-tests 'poc-idp.oauth-confidential-test)
                                                  ["--oauth-confidential-cli-tests"]
                                                  (test/run-tests 'poc-idp.client-credential-test)
+                                                 ["--oauth-refresh-policy-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-refresh-policy-test)
+                                                 ["--oauth-refresh-structure-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-refresh-structure-test)
+                                                 ["--oauth-rotation-route-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-rotation-route-test)
+                                                 ["--oauth-refresh-rotation-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-refresh-rotation-test)
+                                                 ["--oauth-rotation-jti-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-rotation-jti-test)
+                                                 ["--oauth-refresh-cli-tests"]
+                                                 (test/run-tests 'poc-idp.client-refresh-test)
                                                  ["--recovery-tests"] (test/run-tests 'poc-idp.recovery-test
                                                                                       'poc-idp.recovery-authority-test
                                                                                       'poc-idp.recovery-delivery-test)
@@ -237,7 +255,13 @@
                                                                  'poc-idp.oauth-confidential-token-test
                                                                  'poc-idp.grants-route-db-test
                                                                  'poc-idp.token-jetty-test
-                                                                 'poc-idp.oauth-confidential-test)))]
+                                                                 'poc-idp.oauth-confidential-test
+                                                                 'poc-idp.client-refresh-test
+                                                                 'poc-idp.oauth-refresh-policy-test
+                                                                 'poc-idp.oauth-refresh-structure-test
+                                                                 'poc-idp.oauth-rotation-route-test
+                                                                 'poc-idp.oauth-refresh-rotation-test
+                                                                 'poc-idp.oauth-rotation-jti-test)))]
                     (pos? (+ fail error)))
                   (finally
                     (try

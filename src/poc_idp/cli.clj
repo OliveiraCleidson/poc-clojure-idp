@@ -46,6 +46,9 @@
   clojure -M -m poc-idp.cli resource add-scope <realm-uuid> <recurso-uuid> <escopo>
   clojure -M -m poc-idp.cli client set-scopes <realm-uuid> <app-uuid> <client-uuid> <recurso-uuid> [<escopo>...]
   clojure -M -m poc-idp.cli client get-scopes <realm-uuid> <app-uuid> <client-uuid> <recurso-uuid>
+  clojure -M -m poc-idp.cli client get-refresh <realm-uuid> <app-uuid> <client-uuid> <recurso-uuid>
+  clojure -M -m poc-idp.cli client set-refresh <realm-uuid> <app-uuid> <client-uuid> <recurso-uuid> on <marca>
+  clojure -M -m poc-idp.cli client set-refresh <realm-uuid> <app-uuid> <client-uuid> <recurso-uuid> off
   clojure -M -m poc-idp.cli access grant <realm-uuid> <app-uuid> <user-uuid>
   clojure -M -m poc-idp.cli access get <realm-uuid> <app-uuid> <user-uuid>
   clojure -M -m poc-idp.cli access revoke <realm-uuid> <app-uuid> <user-uuid>
@@ -53,7 +56,11 @@
   clojure -M -m poc-idp.cli delivery list <realm-uuid>
   clojure -M -m poc-idp.cli delivery retry <realm-uuid> <delivery-uuid>
   clojure -M -m poc-idp.cli mailer run
-  clojure -M -m poc-idp.cli serve")
+  clojure -M -m poc-idp.cli serve
+
+Todo client set-scopes desliga a renovação do vínculo, mesmo repetindo o conjunto.
+client set-refresh grava a política. Mantenha off até toda a frota ser compatível.
+A renovação exige nova habilitação e novo consentimento.")
 
 (def ^:private account-writes #{"suspend" "reactivate" "grant-admin" "revoke-admin"})
 
@@ -134,7 +141,8 @@
                (when-not (case operation
                            ("create" "create-confidential" "get" "list-credentials") (= 3 (count values))
                            "set-scopes" (<= 4 (count values))
-                           ("get-scopes" "add-credential" "retire-credential") (= 4 (count values))
+                           ("get-scopes" "get-refresh" "add-credential" "retire-credential") (= 4 (count values))
+                           "set-refresh" (= ({"on" 6 "off" 5} (nth values 4 nil)) (count values))
                            false)
                  (throw (ex-info "Uso inválido" {:code :usage})))
                (realms/parse-id realm-id)
@@ -146,6 +154,10 @@
                  ("set-scopes" "get-scopes") (let [[resource-id & scopes] (drop 3 values)]
                                                (realms/parse-id resource-id)
                                                (run! resources/validate-scope scopes))
+                 "get-refresh" (realms/parse-id (nth values 3))
+                 "set-refresh" (let [[resource-id _ mark] (drop 3 values)]
+                                 (realms/parse-id resource-id)
+                                 (some-> mark resources/validate-scope-mark))
                  "retire-credential" (realms/parse-id (nth values 3))
                  ;; O quarto argumento de add-credential é um caminho, conferido na operação.
                  nil))
@@ -257,6 +269,10 @@
                      "get" (clients/get-by-id ds realm-id application-id target)
                      "set-scopes" (resources/set-client-scopes! ds realm-id application-id target resource-id scopes)
                      "get-scopes" (resources/get-client-scopes ds realm-id application-id target resource-id)
+                     "get-refresh" (resources/get-client-refresh ds realm-id application-id target resource-id)
+                     "set-refresh" (let [[state mark] scopes]
+                                     (resources/set-client-refresh! ds realm-id application-id target resource-id
+                                                                    (= "on" state) mark))
                      "create-confidential" (clients/create-confidential! ds realm-id application-id target)
                      "add-credential" (clients/add-credential! ds realm-id application-id target (nth args 5))
                      "list-credentials" (clients/list-credentials ds realm-id application-id target)
@@ -297,6 +313,10 @@
       :audience-in-use {:code "audience_in_use" :message "A URI de audiência já está em uso no realm." :exit 4}
       :scope-exists {:code "scope_exists" :message "O escopo já está definido nesta API." :exit 4}
       :unknown-scope {:code "unknown_scope" :message "Há escopo não definido nesta API; nada foi alterado." :exit 4}
+      :invalid-scope-mark {:code "invalid_scope_mark" :message "A marca deve ser o número inteiro positivo devolvido por client get-refresh." :exit 3}
+      :stale-scope-mark {:code "stale_scope_mark" :message "A marca informada não é a versão vigente; nada foi alterado. Rode client get-refresh, confira os escopos e decida de novo." :exit 4}
+      :refresh-unavailable {:code "refresh_unavailable" :message "Política de renovação indisponível para este vínculo: confira os identificadores; para ligar, o realm deve estar ativo e o cliente ser confidencial, não suspenso e com escopos. Nada foi alterado." :exit 4}
+      :refresh-commit-unknown {:code "commit_unknown" :message "Commit sem confirmação da política: a mudança pode ter sido gravada. Com o realm ativo, consulte o estado atual com client get-refresh. Se o pedido era off e você ainda quer desligar, pode repetir o off, mesmo com o realm inativo." :exit 5}
       :realm-unavailable {:code "realm_unavailable" :message "Realm desativado durante a autenticação." :exit 4}
       :account-unavailable {:code "account_unavailable" :message "Conta suspensa ou autenticação obsoleta." :exit 4}
       :operator-required {:code "operator_required" :message "A role SQL não tem autoridade operacional." :exit 4}
@@ -360,6 +380,9 @@
                  (or (and (= "user" (first args)) (account-writes (second args)))
                      (contains? #{["app" "create"] ["client" "create"] ["client" "create-confidential"] ["client" "add-credential"] ["client" "retire-credential"] ["client" "set-scopes"] ["resource" "create"] ["resource" "add-scope"] ["access" "grant"] ["access" "revoke"] ["access" "invite"] ["delivery" "retry"]}
                                 (vec (take 2 args))))
+                 (assoc "correlation" (get data "correlation"))
+                 ;; Repetir a política vigente não grava nada e não traz correlação.
+                 (and (= ["client" "set-refresh"] (take 2 args)) (get data "correlation"))
                  (assoc "correlation" (get data "correlation"))))))
     (catch Exception exception
       (let [{:keys [code message exit]} (error-info exception)]

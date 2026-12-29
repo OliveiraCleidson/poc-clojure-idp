@@ -325,15 +325,19 @@
                  (it/independent-query "SELECT has_any_column_privilege(?, ?, 'SELECT, INSERT, UPDATE, REFERENCES') OR has_table_privilege(?, ?, 'DELETE, TRUNCATE, TRIGGER') AS allowed"
                                        role table role table))
               (str role " " table)))))
-    (testing "o dono da API lê só as colunas que a função da V016 usa, sem outro privilégio nem repasse"
-      (doseq [[table readable] {"api_resources" ["id" "realm_id" "resource_key" "environment" "audience_uri"]
-                                "api_resource_registrations" []
-                                "api_resource_scopes" []
-                                "client_scope_sets" ["id" "realm_id" "application_id" "client_id" "resource_id"]
-                                "client_scope_set_items" ["set_id" "realm_id" "resource_id" "scope"]
-                                "application_clients" ["id" "realm_id" "application_id" "redirect_uri" "client_type"
-                                                       "suspended_at"]}]
-        (is (= (set (for [column readable] [column "SELECT"]))
+    (testing "o dono da API tem só as colunas que as funções da V016 e da V021 usam, sem outro privilégio nem repasse"
+      (doseq [[table [readable insertable]]
+              {"api_resources" [["id" "realm_id" "resource_key" "environment" "audience_uri"] []]
+               "api_resource_registrations" [[] []]
+               "api_resource_scopes" [[] []]
+               "client_scope_sets" [["id" "realm_id" "application_id" "client_id" "resource_id" "refresh_enabled"]
+                                    ["realm_id" "application_id" "client_id" "resource_id" "changed" "refresh_enabled"
+                                     "actor_role" "connection_role" "correlation"]]
+               "client_scope_set_items" [["set_id" "realm_id" "resource_id" "scope"]
+                                         ["set_id" "realm_id" "resource_id" "scope"]]
+               "application_clients" [["id" "realm_id" "application_id" "redirect_uri" "client_type" "suspended_at"]
+                                      []]}]
+        (is (= (set (concat (for [column readable] [column "SELECT"]) (for [column insertable] [column "INSERT"])))
                (set (map (juxt :column_name :privilege)
                          (it/independent-query "SELECT a.attname::text AS column_name, p AS privilege FROM pg_attribute a CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p WHERE a.attrelid = ?::regclass AND a.attnum > 0 AND NOT a.attisdropped AND has_column_privilege('idp_api_owner', a.attrelid, a.attnum, p)"
                                                table))))

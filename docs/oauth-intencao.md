@@ -1,6 +1,6 @@
 # Intenção de autorização, consentimento e código (RES-05 a RES-07, OAuth-04 a OAuth-06)
 
-A persistência é a V017 e o adaptador `poc-idp.oauth.intent`: guardam o pedido já aceito pela [borda](oauth-pedido.md) e a decisão sobre ele. Eles não autenticam, não criam sessão, não geram valores opacos e não montam destino. O runtime não ganha acesso a tabela: só `EXECUTE` em quatro funções.
+A persistência é a V017, com o consentimento e a decisão estendidos pela [V021](#consentimento-e-política-de-renovação-v021), e o adaptador `poc-idp.oauth.intent`: guardam o pedido já aceito pela [borda](oauth-pedido.md) e a decisão sobre ele. Eles não autenticam, não criam sessão, não geram valores opacos e não montam destino. O runtime não ganha acesso a tabela: só `EXECUTE` em funções.
 
 O caso de uso `poc-idp.oauth.authorization` liga a borda, o adaptador e a autenticação central:
 
@@ -25,7 +25,7 @@ Os valores opacos (cookie, prova, código) são gerados pelo chamador, cada um c
 
 As recusas são `{:status …}`, sem outros dados. A decisão pode recusar com `:session-changed`, `:session-invalid`, `:access-denied` ou `:unavailable`.
 
-`request` é o `:request` de `evaluate` (depois de `verify-resource` e da decisão de escopos) e `registered` o retorno de `client/read-client` que o sustentou. Os dados de tela são `:status :intent-id :expires-at :realm-name :subject-name :application-name :client-id :api-name :environment :audience :scopes :openid? :registered-redirect-uri`. `:subject-name` é o e-mail da sessão, `nil` no login; `:api-name` é o `resource_key`. Não há `state` nem credencial.
+`request` é o `:request` de `evaluate` (depois de `verify-resource` e da decisão de escopos) e `registered` o retorno de `client/read-client` que o sustentou. Os dados de tela são `:status :intent-id :expires-at :realm-name :subject-name :application-name :client-id :api-name :environment :audience :scopes :openid? :registered-redirect-uri`. `:subject-name` é o e-mail da sessão, `nil` no login; `:api-name` é o `resource_key`. Não há `state` nem credencial. No consentimento pode haver também `:refresh-enabled? true`. A recusa `:consent-changed` é só de `approve!`.
 
 ## Regras
 
@@ -34,16 +34,32 @@ As recusas são `{:status …}`, sem outros dados. A decisão pode recusar com `
 - **Prova.** Cada preparação substitui a anterior, só daquele pedido, e a liga à etapa: login, sem sessão, ou consentimento, à sessão vigente e ao titular. A prova de uma etapa não vale na outra.
 - **Login.** `consume-login-proof!` confirma antes da autenticação. Login perdido ou recusado: uma nova preparação emite outra prova, no prazo original.
 - **Decisão.** Uma só. Exige a prova de consentimento, o cookie e a mesma sessão; sessão diferente, mesmo do mesmo titular, não decide. Depois da trava do realm relê prazo, sessão, cadastro (realm, cliente, `redirect_uri`, API e escopos pedidos) e acesso.
-- **Aprovação.** Insere o consentimento, que só recebe `INSERT`, com o evento de acesso (V009) e a versão dos escopos (V015) vigentes na decisão, o digest da sessão e o digest do código, válido por 60 s. O código nunca é reemitido.
+- **Aprovação.** Insere o consentimento, que só recebe `INSERT`, com o evento de acesso (V009) e a versão dos escopos (V015) vigentes na decisão (a versão tem de ser a apresentada), o digest da sessão e o digest do código, válido por 60 s. O código nunca é reemitido.
 - **Recusa.** Terminal, sem consentimento.
 - **Limite.** 1000 pedidos abertos por realm. Cada abertura que o cadastro sustenta apaga até 100 vencidos sem decisão daquele realm.
 - **Logout.** Não há FK para a sessão. Sair apaga a sessão normalmente, e a decisão passa a recusar.
 - **Nonce.** Presente se e somente se o pedido é OIDC; o banco confere.
 - **Diagnóstico.** Na abertura e na decisão, violação de restrição é relançada só com o nome dela, sem os valores da linha. O adaptador recusa conexão que possa registrar parâmetros (`:unsafe-database-logging`).
 
+## Consentimento e política de renovação (V021)
+
+A [política de renovação](recursos-e-escopos.md#política-de-renovação-por-vínculo) pertence à versão dos escopos. O consentimento usa `prepare_oauth_consent_v2` e `decide_oauth_consent_v2`; o login continua em `prepare_oauth_intent`.
+
+- **Prova e versão.** Cada preparação do consentimento liga à prova a versão vigente (`presented_scope_mark`). Uma preparação de login, ou pela assinatura da V017, limpa essa marca.
+- **Aviso.** `prepare-consent!` devolve `:refresh-enabled? true`, e a tela mostra o aviso de renovação, só quando a versão apresentada está ligada. Nos demais casos a chave não existe e não há aviso.
+- **Aprovação.** Exige que a versão vigente seja a apresentada. Se for outra, mesmo com os mesmos escopos (política mudada ou `set-scopes` repetido), ou se não houver marca, o resultado é `consent_changed`: a prova é gasta, sem decisão, código ou consentimento, e o pedido continua aberto no prazo original.
+- **Commit e reapresentação.** `decide!` confirma a transação e só então devolve `{:outcome :consent-changed}`; a rota responde `303` para o próprio `<pedido>`, que prepara o consentimento de novo, com outra prova. Não há retorno ao cliente. Sem a confirmação do commit não há esse `303`: recarregar `<pedido>` emite outra prova.
+- **Sessão, escopo e acesso.** São conferidos antes da versão. Sessão trocada ou vencida, escopo pedido retirado ou acesso revogado respondem `:session-changed`, `:session-invalid`, `:unavailable` ou `:access-denied`, e não `consent_changed`.
+- **Recusa.** Não compara a versão: continua terminal mesmo que ela tenha mudado. As demais conferências valem.
+- **Registro.** `oauth_consents.refresh_authorized` é verdadeiro só na aprovação pela v2 de uma versão ligada. Consentimentos anteriores à V021 e aprovações por `decide_oauth_intent` ficam sem autorização de renovação, ainda que o vínculo esteja ligado.
+
+**A emissão e o giro são da V022**, no [guia da renovação](oauth-renovacao.md). O resgate autenticado só entrega `refresh_token` quando `refresh_authorized` é verdadeiro e a versão aprovada continua sendo a última, ligada. A descoberta não anuncia o giro. Mantenha a política desligada fora dos ensaios.
+
+**Frota mista.** Não ligue a política enquanto houver servidores antigos e novos em serviço. Há dois servidores anteriores diferentes. O da V020 é legado e decide pela assinatura da V017. Mesmo com a política desligada, uma aprovação preparada por ele e decidida com o consentimento v2 responde `consent_changed` e reapresenta o pedido, e a decidida por ele nunca autoriza renovação. O da V021 já usa o consentimento v2, como o da V022. Ele grava `refresh_authorized` quando a versão apresentada está ligada, mas não emite nem gira refresh token. Na passagem da V021 para a V022 vale o [corte](oauth-renovacao.md#corte-da-v021-para-a-v022), com reabertura só na frota compatível.
+
 ## A decisão no caso de uso
 
-`decide!` abre a transação em `READ COMMITTED`, toma a trava do realm, chama `approve!` ou `deny!`, relê o cliente na mesma transação e monta o destino com `request/success-location` (aprovação) ou `request/error-location` com `:access-denied` (recusa). Sem destino, desfaz a decisão e devolve `{:outcome :local :reason :destination}`. O `Location` só é devolvido depois do commit.
+`decide!` abre a transação em `READ COMMITTED`, toma a trava do realm, chama `approve!` ou `deny!`, relê o cliente na mesma transação e monta o destino com `request/success-location` (aprovação) ou `request/error-location` com `:access-denied` (recusa). Sem destino, desfaz a decisão e devolve `{:outcome :local :reason :destination}`. O `Location` só é devolvido depois do commit. Em `:consent-changed` não há destino: confirma e devolve `{:outcome :consent-changed}`.
 
 - A trava do realm fica com a transação até o fim: não fazer E/S lenta nem Argon2id dentro dela. `login!` confere a senha fora dela.
 - **Falha antes do commit** (inclusive destino recusado): o `rollback` desfaz a decisão e preserva a prova, que pode decidir de novo no prazo.
@@ -58,7 +74,7 @@ Em `server.clj`, sobre o caso de uso. Exigem `IDP_PUBLIC_ORIGIN` HTTPS: com orig
 | `GET /realms/<realm>/authorize` | query crua do pedido | `303` para `<pedido>`, com o cookie dele; `303` ao cliente nos erros com destino conferido; ou página local |
 | `GET <pedido>` | cookie do pedido e sessão, se houver; sem query | tela de login ou de decisão, ou página local |
 | `POST <pedido>/login` | `email`, `password`, `proof` | `303` de volta a `<pedido>`, com o cookie de sessão, ou página local |
-| `POST <pedido>/decision` | `decision` (`allow` ou `deny`), `proof` | `303` ao cliente, ou página local |
+| `POST <pedido>/decision` | `decision` (`allow` ou `deny`), `proof` | `303` ao cliente; `303` de volta a `<pedido>` se a versão apresentada mudou; ou página local |
 
 Os `POST` exigem `Origin` igual à configurada, `application/x-www-form-urlencoded` (sem charset ou UTF-8), nenhuma query e exatamente os campos da tabela, decodificados uma vez em UTF-8 estrito. Corpo acima de 8 KiB é `413`. As recusas são páginas locais com `200`, sem `Location`; falha do banco é `503`. A proteção do formulário é a prova de uso único de cada tela, o `Origin` e o `SameSite=Lax`; o cookie CSRF do login comum não participa. As telas não carregam script; a de decisão libera em `form-action` só a origem cadastrada do retorno.
 
@@ -107,21 +123,24 @@ Ampliar não substitui nem revoga o token anterior: ele vale, com o escopo que j
 | sair, encerrar todas as sessões, trocar ou recuperar a senha, suspender a conta | a sessão é apagada: o pedido volta a pedir login, a decisão recusa e o código ainda não trocado não vale |
 | desativar o realm | apaga as sessões; nada abre, prepara, decide ou troca |
 | revogar o acesso ou retirar escopo consentido | a decisão recusa; o [resgate](oauth-resgate.md) recusa o código |
-| repetir um código já trocado, com a mesma prova | marca o resgate como revogado; a sessão continua, e a concessão sai da [lista](oauth-concessoes.md) |
+| regravar os escopos mantendo os pedidos, ou mudar a política de renovação, entre a tela e a decisão | a aprovação reapresenta o consentimento; a recusa continua valendo |
+| repetir um código já trocado, com a mesma prova | marca o resgate como revogado; a sessão continua, a concessão sai da [lista](oauth-concessoes.md) e a família de refresh deixa de girar |
 
 ### Privilégio e o que não está provado
 
-As rotas não pedem privilégio novo: das funções de `idp_api`, chamam só as da V016 e da V017. O runtime também tem `EXECUTE` em `redeem_oauth_code`, da V018, concedido pela matriz `grants.sql`; nenhuma destas rotas a chama: quem resgata é o [endpoint de token](oauth-token.md). Não há prova em navegador, com TLS real ou por HTTP com banco.
+As rotas não pedem privilégio novo: das funções de `idp_api`, chamam só as da V016, as da V017 e as `_v2` da V021. O runtime também tem `EXECUTE` em `redeem_oauth_code`, da V018, concedido pela matriz `grants.sql`; nenhuma destas rotas a chama: quem resgata é o [endpoint de token](oauth-token.md). Não há prova em navegador, com TLS real ou por HTTP com banco.
 
 ## Privilégios
 
-As tabelas `oauth_intents` e `oauth_consents` são do migrador. Nenhum serviço nem `PUBLIC` as acessa; o dono da API tem só as colunas usadas e o `DELETE` na intenção, que a abertura usa para os vencidos. As quatro funções são só do runtime; `oauth_scope_mark` é interna. No PostgreSQL 17 ou superior, `MAINTAIN` nessas tabelas também é recusado, ao serviço e ao dono da API. A fronteira da V006 (repetida no `api-bootstrap.sql`), a matriz `grants.sql` e a conferência de ACL da própria V017 recusam alcance indevido.
+As tabelas `oauth_intents` e `oauth_consents` são do migrador. Nenhum serviço nem `PUBLIC` as acessa; o dono da API tem só as colunas usadas e o `DELETE` na intenção, que a abertura usa para os vencidos. A V021 dá ao dono `SELECT` e `UPDATE` em `presented_scope_mark` e só `INSERT` em `refresh_authorized`. Pela matriz, o runtime executa `open_oauth_intent`, `prepare_oauth_intent`, `consume_oauth_login_proof`, `decide_oauth_intent`, `prepare_oauth_consent_v2` e `decide_oauth_consent_v2`; `oauth_scope_mark`, `prepare_oauth_consent_core` e `decide_oauth_consent_core` são internas, sem `EXECUTE` para serviço. No PostgreSQL 17 ou superior, `MAINTAIN` nessas tabelas também é recusado, ao serviço e ao dono da API. A fronteira da V006 (repetida no `api-bootstrap.sql`), a matriz `grants.sql` e a conferência de ACL da própria V017 recusam alcance indevido.
 
 ## Implantação e reversão
 
-Aplicar `migrate` e depois reaplicar a matriz. Reaplicar é seguro e preserva os dados.
+Aplicar `migrate` e depois reaplicar a matriz. Reaplicar é seguro e preserva os dados. O servidor atual precisa da V022 e da matriz antes de subir. O consentimento chama as funções `_v2`, e o endpoint de token, o resgate `_v3` e o giro.
 
 As rotas não têm migração. Para tirá-las, remover de `server.clj` só o que é delas, sem voltar o arquivo inteiro: a correção do charset desconhecido nas rotas comuns permanece (`wrap-form-params` e o teste `unknown-form-charset-is-a-client-error-only-while-reading-parameters`). Saem também `read-form` e a regra de aptidão dele, `oauth_routes_test.clj` e suas entradas no runner, e o teste `authorization-presentation-pages-are-contained-and-escaped`: pedidos abertos vencem em 5 minutos e as sessões emitidas continuam válidas. O que segue reverte a persistência.
+
+**Com a V021 aplicada, não execute a reversão abaixo nem a da V018**, e não rode o `migrate` anterior: o recuo é só de binário, pelo [roteiro do guia de recursos](recursos-e-escopos.md#recuo-de-binário-com-o-banco-na-v021), ou, com a V022 aplicada, pelo [guia da renovação](oauth-renovacao.md#recuo-do-binário-para-a-v021). O que segue vale para banco sem a V021.
 
 Para reverter, com a V018 aplicada, [reverta-a antes](oauth-resgate.md#implantação-e-reversão). Depois, parar o uso pelo runtime e, como `idp_migrator`, numa transação (o teste `reapplies-keeping-data-refuses-undue-reach-and-reverts` a executa):
 
@@ -141,6 +160,7 @@ DROP TABLE public.oauth_intents;
 
 ## Fora desta etapa
 
+- Anúncio de refresh na descoberta. A emissão e o giro têm [guia próprio](oauth-renovacao.md).
 - `POST` no endpoint de autorização. O resgate, o [token](oauth-token.md) e a [descoberta](oauth-descoberta.md) têm guias próprios.
 - **Limite de taxa.** Pedidos anônimos podem ocupar os 1000 de um realm por até 5 minutos.
 - **Retenção.** Pedidos decididos e consentimentos não são apagados. Vencidos sem decisão de um realm sem novas aberturas ficam.

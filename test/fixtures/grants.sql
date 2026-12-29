@@ -106,6 +106,24 @@ BEGIN
             TO idp_runtime;
     END IF;
 
+    -- V021: a web prepara e decide também o consentimento que apresenta a política; os núcleos ficam com o dono. A
+    -- política é do operador e a concessão dela vem da migração.
+    IF to_regprocedure('idp_api.decide_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea, boolean, bytea)')
+       IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.prepare_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea) TO idp_runtime;
+        GRANT EXECUTE ON FUNCTION
+            idp_api.decide_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea, boolean, bytea) TO idp_runtime;
+    END IF;
+
+    -- V022: a web resgata com refresh e rotaciona somente pelas funções; a política fica com o dono.
+    IF to_regprocedure('idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)')
+       IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION
+            idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea) TO idp_runtime;
+        GRANT EXECUTE ON FUNCTION
+            idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid) TO idp_runtime;
+    END IF;
+
     -- O provisionador insere exatamente nas quatro colunas. Excesso conta o que herda, o que vem de PUBLIC e o
     -- que pode assumir por vínculo. A matriz não revoga concessão feita a terceiros: recusa.
     SELECT string_agg(a.attname, ', ' ORDER BY a.attnum) INTO v_wrong
@@ -160,11 +178,13 @@ BEGIN
         RAISE EXCEPTION 'grants: recuperação de senha: %', v_wrong USING ERRCODE = '42501';
     END IF;
 
-    -- V016 a V020: a leitura do cliente, a intenção, o resgate e as concessões são só do runtime: nenhum outro login
-    -- os alcança, por herança ou SET ROLE, e eles não se somam à autoridade de outro serviço.
+    -- V016 a V022: a leitura do cliente, a intenção, o resgate, as concessões e a rotação são só do runtime: nenhum
+    -- outro login os alcança, por herança ou SET ROLE, e eles não se somam à autoridade de outro serviço.
     SELECT string_agg(DISTINCT CASE p.proname WHEN 'read_oauth_client' THEN 'leitura OAuth'
                                               WHEN 'redeem_oauth_code' THEN 'resgate OAuth'
                                               WHEN 'redeem_oauth_code_v2' THEN 'resgate OAuth'
+                                              WHEN 'redeem_oauth_code_v3' THEN 'resgate OAuth'
+                                              WHEN 'rotate_oauth_refresh' THEN 'refresh OAuth'
                                               WHEN 'list_oauth_grants' THEN 'concessão OAuth'
                                               WHEN 'revoke_oauth_grant' THEN 'concessão OAuth'
                                               ELSE 'intenção OAuth' END
@@ -175,7 +195,8 @@ BEGIN
      WHERE p.pronamespace = to_regnamespace('idp_api')
        AND p.proname IN ('read_oauth_client', 'open_oauth_intent', 'prepare_oauth_intent', 'consume_oauth_login_proof',
                          'decide_oauth_intent', 'redeem_oauth_code', 'redeem_oauth_code_v2', 'list_oauth_grants',
-                         'revoke_oauth_grant')
+                         'revoke_oauth_grant', 'prepare_oauth_consent_v2', 'decide_oauth_consent_v2',
+                         'redeem_oauth_code_v3', 'rotate_oauth_refresh')
        AND NOT r.rolsuper AND r.rolname <> 'idp_migrator'
        AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
             OR EXISTS (SELECT 1 FROM pg_roles g
@@ -204,8 +225,45 @@ BEGIN
         RAISE EXCEPTION 'grants: núcleo do resgate: EXECUTE além do dono: %', v_wrong USING ERRCODE = '42501';
     END IF;
 
-    -- V017 a V019: nenhum serviço nem PUBLIC acessa a intenção, o consentimento, o resgate ou a auditoria da
-    -- concessão, por coluna, tabela, herança ou SET ROLE.
+    -- V021: os núcleos da preparação e da decisão são só do dono, na mesma regra do núcleo do resgate.
+    SELECT string_agg(DISTINCT s.name, ', ') INTO v_wrong
+      FROM (SELECT p.proname || ' para ' || COALESCE(r.rolname::text, 'PUBLIC') AS name
+              FROM pg_proc p
+             CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+              LEFT JOIN pg_roles r ON r.oid = a.grantee
+             WHERE p.pronamespace = to_regnamespace('idp_api')
+               AND p.proname IN ('prepare_oauth_consent_core', 'decide_oauth_consent_core')
+               AND a.grantee <> p.proowner
+             UNION ALL
+            SELECT p.proname || ' para ' || r.rolname::text
+              FROM pg_proc p
+              JOIN pg_roles r ON pg_has_role(r.oid, p.proowner, 'MEMBER')
+             WHERE p.pronamespace = to_regnamespace('idp_api')
+               AND p.proname IN ('prepare_oauth_consent_core', 'decide_oauth_consent_core')
+               AND r.oid <> p.proowner AND NOT r.rolsuper AND r.rolname <> 'idp_migrator') AS s;
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: núcleo do consentimento: EXECUTE além do dono: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V022: a política do refresh é só do dono, na mesma regra.
+    SELECT string_agg(DISTINCT s.name, ', ') INTO v_wrong
+      FROM (SELECT COALESCE(r.rolname::text, 'PUBLIC') AS name
+              FROM pg_proc p
+             CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+              LEFT JOIN pg_roles r ON r.oid = a.grantee
+             WHERE p.oid = to_regprocedure('idp_api.oauth_refresh_policy(uuid, uuid)') AND a.grantee <> p.proowner
+             UNION ALL
+            SELECT r.rolname::text
+              FROM pg_proc p
+              JOIN pg_roles r ON pg_has_role(r.oid, p.proowner, 'MEMBER')
+             WHERE p.oid = to_regprocedure('idp_api.oauth_refresh_policy(uuid, uuid)')
+               AND r.oid <> p.proowner AND NOT r.rolsuper AND r.rolname <> 'idp_migrator') AS s;
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: política do refresh: EXECUTE além do dono: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V017 a V019 e V022: nenhum serviço nem PUBLIC acessa a intenção, o consentimento, o resgate, as gerações do
+    -- refresh ou a auditoria da concessão, por coluna, tabela, herança ou SET ROLE.
     SELECT string_agg(DISTINCT t.label || ': acesso direto de ' || s.label, '; ') INTO v_wrong
       FROM (SELECT 'PUBLIC'::text AS label, 'public'::name AS held
             UNION ALL
@@ -219,7 +277,8 @@ BEGIN
      CROSS JOIN (VALUES ('intenção OAuth', to_regclass('public.oauth_intents')),
                         ('intenção OAuth', to_regclass('public.oauth_consents')),
                         ('resgate OAuth', to_regclass('public.oauth_redemptions')),
-                        ('concessão OAuth', to_regclass('public.oauth_grant_revocations'))) AS t(label, relation)
+                        ('concessão OAuth', to_regclass('public.oauth_grant_revocations')),
+                        ('refresh OAuth', to_regclass('public.oauth_refresh_generations'))) AS t(label, relation)
      WHERE has_any_column_privilege(s.held, t.relation, 'SELECT, INSERT, UPDATE, REFERENCES')
         OR has_table_privilege(s.held, t.relation, 'DELETE, TRUNCATE, TRIGGER')
         OR has_table_privilege(s.held, t.relation, v_maintain);
@@ -227,15 +286,16 @@ BEGIN
         RAISE EXCEPTION 'grants: %', v_wrong USING ERRCODE = '42501';
     END IF;
 
-    -- V017 a V020: o dono da API não faz manutenção da intenção, do consentimento, do resgate, da auditoria nem da
-    -- credencial.
+    -- V017 a V020 e V022: o dono da API não faz manutenção da intenção, do consentimento, do resgate, da auditoria,
+    -- da credencial nem das gerações do refresh.
     SELECT string_agg(DISTINCT t.name, ', ') INTO v_wrong
       FROM pg_roles r JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
      CROSS JOIN (VALUES ('oauth_intents', to_regclass('public.oauth_intents')),
                         ('oauth_consents', to_regclass('public.oauth_consents')),
                         ('oauth_redemptions', to_regclass('public.oauth_redemptions')),
                         ('oauth_grant_revocations', to_regclass('public.oauth_grant_revocations')),
-                        ('oauth_client_credentials', to_regclass('public.oauth_client_credentials')))
+                        ('oauth_client_credentials', to_regclass('public.oauth_client_credentials')),
+                        ('oauth_refresh_generations', to_regclass('public.oauth_refresh_generations')))
                    AS t(name, relation)
      WHERE r.rolname = 'idp_api_owner' AND has_table_privilege(held.oid, t.relation, v_maintain);
     IF v_wrong IS NOT NULL THEN
@@ -255,6 +315,21 @@ BEGIN
                       AND pg_has_role(r.oid, g.oid, 'MEMBER'));
     IF v_wrong IS NOT NULL THEN
         RAISE EXCEPTION 'grants: credencial OAuth: gestão ao alcance de %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V021: a política de refresh é do operador; web e emissores não a alcançam, por herança ou SET ROLE.
+    SELECT string_agg(DISTINCT r.rolname::text, ', ') INTO v_wrong
+      FROM pg_proc p
+      JOIN pg_roles held ON has_function_privilege(held.oid, p.oid, 'EXECUTE')
+      JOIN pg_roles r ON pg_has_role(r.oid, held.oid, 'MEMBER')
+     WHERE p.pronamespace = to_regnamespace('idp_api')
+       AND p.proname = 'set_client_refresh'
+       AND NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+       AND EXISTS (SELECT 1 FROM pg_roles g
+                    WHERE g.rolname::text IN (v_runtime, 'idp_mailer', 'idp_recovery_issuer')
+                      AND pg_has_role(r.oid, g.oid, 'MEMBER'));
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: política de refresh: gestão ao alcance de %', v_wrong USING ERRCODE = '42501';
     END IF;
 
     -- V020: o verificador é só do dono da API. O operador lê o resto, sem repasse; nenhum outro serviço nem PUBLIC

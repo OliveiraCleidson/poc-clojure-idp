@@ -449,9 +449,13 @@
    "SELECT row_to_json(r)::text AS row FROM oauth_redemptions r ORDER BY r.intent_id"])
 
 ;; A reversão documentada em docs/oauth-resgate.md, como o idp_migrator a executa, precedida do que a V019 exige
-;; (docs/oauth-concessoes.md): a auditoria dela referencia o resgate.
+;; (docs/oauth-concessoes.md): a auditoria dela referencia o resgate. Antes saem as três funções e as gerações da V022,
+;; que também o referenciam; sem CASCADE.
 (def ^:private revert-statements
   ["SET LOCAL ROLE idp_api_owner"
+   "DROP FUNCTION idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
+   "DROP FUNCTION idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"
+   "DROP FUNCTION idp_api.oauth_refresh_policy(uuid, uuid)"
    "DROP FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text)"
    "DROP FUNCTION idp_api.list_oauth_grants(uuid, bytea)"
    "DROP FUNCTION idp_api.revoke_oauth_grant(uuid, bytea, uuid, uuid)"
@@ -459,6 +463,7 @@
    "RESET ROLE"
    "DROP INDEX public.oauth_consents_owner_idx"
    "DROP TABLE public.oauth_grant_revocations"
+   "DROP TABLE public.oauth_refresh_generations"
    "DROP TABLE public.oauth_redemptions"
    "REVOKE SELECT (nonce, code_challenge) ON public.oauth_intents FROM idp_api_owner"
    "REVOKE SELECT (intent_id, realm_id, user_id, session_hash, access_mark, scope_mark, code_hash, code_expires_at) ON public.oauth_consents FROM idp_api_owner"])
@@ -467,89 +472,181 @@
   (try (f) nil
        (catch SQLException exception [(.getSQLState exception) (ex-message exception)])))
 
+(def ^:private main-database "poc_idp_local_test")
+(def ^:private redirected ["MIGRATION" "ADMIN" "OPERATOR" "RUNTIME"])
+
+(defn- url-property [role]
+  (str "IDP_" role "_DATABASE_URL"))
+
+(defn- require-database!
+  "Lança se connectable não estiver em database: um is só registraria, e o cenário seguiria até o DDL. A falha não leva
+  URL, credencial nem causa."
+  [label connectable database]
+  (when-not (= database (guarded label #(:database (first (d/query connectable
+                                                                   "SELECT current_database() AS database")))))
+    (throw (ex-info (str "banco inesperado em " label) {:connection label}))))
+
+(defn- require-connections!
+  "Exige database no superusuário e nos quatro papéis, pelas URLs em vigor."
+  [database]
+  (with-open [root (guarded "superusuário" #(d/superuser))]
+    (require-database! "superusuário" root database))
+  (doseq [role redirected]
+    (with-open [connection (guarded role #(d/connect role))]
+      (require-database! role connection database))))
+
+(defn- matrix-sql
+  "A matriz de privilégios para o banco dado."
+  [database]
+  (str/replace (slurp "test/fixtures/grants.sql") main-database database))
+
+(defn- with-isolated-database
+  "Banco descartável no mesmo contêiner, instalado como o principal, com as conexões de teste apontadas para ele
+  enquanto f roda. A reinstalação da V022 recusa qualquer vínculo ligado: aqui não há nenhum de outro cenário. Nada é
+  criado sem as cinco conexões no banco da fixture, nem alterado sem as cinco no descartável. Papéis são do contêiner:
+  o banco próprio não os isola."
+  [database f]
+  (require-connections! main-database)
+  (let [original (into {} (map (fn [role] [role (System/getProperty (url-property role))])) redirected)]
+    (with-open [root (d/superuser)]
+      (jdbc/execute! root [(str "CREATE DATABASE " database)]))
+    (try
+      (doseq [[role url] original]
+        (System/setProperty (url-property role) (str/replace url (str "/" main-database) (str "/" database))))
+      (require-connections! database)
+      (with-open [root (d/superuser)]
+        (doseq [statement ["ALTER SCHEMA public OWNER TO idp_migrator"
+                           "GRANT USAGE ON SCHEMA public TO idp_operator"
+                           (slurp "test/fixtures/api-bootstrap.sql")]]
+          (jdbc/execute! root [statement])))
+      (with-open [migrator (d/connect "MIGRATION")]
+        (migrations/migrate! migrator))
+      (with-open [root (d/superuser)]
+        (jdbc/execute! root [(matrix-sql database)]))
+      (f)
+      (finally
+        (doseq [[role url] original]
+          (System/setProperty (url-property role) url))
+        (with-open [root (d/superuser)]
+          (jdbc/execute! root [(str "DROP DATABASE " database " WITH (FORCE)")]))))))
+
+(defn- run-isolated-then-fail
+  "Roda f no banco descartável e sai dele por uma exceção provocada: as quatro URLs e o banco inicial têm de voltar, e
+  o descartável, sumir."
+  [database f]
+  (let [urls #(mapv (fn [role] (System/getProperty (url-property role))) redirected)
+        original (urls)
+        exit (try (with-isolated-database
+                    database
+                    (fn []
+                      (f)
+                      (throw (ex-info "Saída excepcional provocada" {:code ::provoked}))))
+                  (catch clojure.lang.ExceptionInfo exception
+                    (if (= ::provoked (:code (ex-data exception)))
+                      ::provoked
+                      (throw exception))))]
+    (is (= ::provoked exit) "a exceção atravessa o banco descartável")
+    (check "quatro URLs restauradas" (= original (urls)))
+    (require-connections! main-database)
+    (with-open [root (d/superuser)]
+      (is (= [{:total 0}] (d/query root "SELECT count(*) AS total FROM pg_database WHERE datname = ?" database))
+          "banco descartável removido"))))
+
 (deftest reapplies-populated-refuses-undue-reach-and-reverts-to-v017
-  (with-open [admin-ds (db/datasource :admin)
-              runtime-ds (db/datasource :runtime)
-              migrator (d/connect "MIGRATION")
-              root (d/superuser)]
-    (let [fx (fixture! admin-ds runtime-ds "Reaplicação")
-          _ (check "resgate gravado" (= :ok (:status (redeem runtime-ds fx (:grant (issue! runtime-ds fx))))))
-          _ (issue! runtime-ds fx)
-          catalog #(mapv (partial d/query root) catalog-queries)
-          data #(mapv (partial d/query root) data-queries)
-          migrate #(migrations/migrate! migrator)
-          matrix #(with-open [connection (d/superuser)]
-                    (jdbc/execute! connection [(slurp "test/fixtures/grants.sql")]))
-          signature "idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text)"
-          installed (catalog)
-          populated (data)]
-      (testing "reaplicar migrate e matriz não muda catálogo nem dados"
-        (is (:applied (migrate)))
-        (matrix)
-        (check "catálogo" (= installed (catalog)))
-        (check "dados" (= populated (data))))
-      (testing "alcance indevido é recusado"
-        (doseq [[grant revoke finding paths]
-                (concat
-                 ;; MAINTAIN existe desde o PostgreSQL 17.
-                 (when (<= 170000 (:version (first (d/query root "SELECT current_setting('server_version_num')::int AS version"))))
-                   [["GRANT MAINTAIN ON oauth_redemptions TO idp_runtime"
-                     "REVOKE MAINTAIN ON oauth_redemptions FROM idp_runtime"
-                     "resgate OAuth: acesso direto de idp_runtime" [migrate matrix]]
-                    ["GRANT MAINTAIN ON oauth_redemptions TO idp_api_owner"
-                     "REVOKE MAINTAIN ON oauth_redemptions FROM idp_api_owner"
-                     "MAINTAIN" [migrate matrix]]])
-                 [["GRANT SELECT (revoked_at) ON oauth_redemptions TO idp_runtime"
-                   "REVOKE SELECT (revoked_at) ON oauth_redemptions FROM idp_runtime"
-                   "resgate OAuth: acesso direto de idp_runtime" [migrate matrix]]
-                  ["GRANT SELECT ON oauth_redemptions TO idp_operator"
-                   "REVOKE SELECT ON oauth_redemptions FROM idp_operator"
-                   "resgate OAuth: acesso direto de" [migrate matrix]]
-                  ["GRANT SELECT (realm_id) ON oauth_redemptions TO idp_api_owner"
-                   "REVOKE SELECT (realm_id) ON oauth_redemptions FROM idp_api_owner"
-                   "privilégio excessivo: oauth_redemptions.realm_id:SELECT" [migrate]]
-                  ["GRANT DELETE ON oauth_redemptions TO idp_api_owner"
-                   "REVOKE DELETE ON oauth_redemptions FROM idp_api_owner"
-                   "privilégio excessivo: oauth_redemptions:DELETE" [migrate]]
-                  ["GRANT SELECT (approved_at) ON oauth_consents TO idp_api_owner"
-                   "REVOKE SELECT (approved_at) ON oauth_consents FROM idp_api_owner"
-                   "privilégio excessivo: oauth_consents.approved_at:SELECT" [migrate]]
-                  ["GRANT SELECT (redeemed_at) ON oauth_redemptions TO idp_admin_like"
-                   "REVOKE SELECT (redeemed_at) ON oauth_redemptions FROM idp_admin_like"
-                   "V018: ACL incompatível" [migrate]]
-                  [(str "GRANT EXECUTE ON FUNCTION " signature " TO idp_admin_like")
-                   (str "REVOKE EXECUTE ON FUNCTION " signature " FROM idp_admin_like")
-                   "ACL inesperada em redeem_oauth_code: idp_admin_like" [migrate]]
-                  [(str "GRANT EXECUTE ON FUNCTION " signature " TO idp_admin_like")
-                   (str "REVOKE EXECUTE ON FUNCTION " signature " FROM idp_admin_like")
-                   "resgate OAuth ao alcance de idp_admin_like" [matrix]]
-                  ["GRANT idp_runtime TO idp_cli_operator WITH INHERIT FALSE, SET TRUE"
-                   "REVOKE idp_runtime FROM idp_cli_operator"
-                   "resgate OAuth ao alcance de idp_cli_operator" [migrate]]])]
-          (jdbc/execute! root [grant])
-          (try
-            (doseq [path paths]
-              (let [[state message] (sql-failure path)]
-                (is (= "42501" state) finding)
-                (check (str "motivo: " finding) (str/includes? (str message) finding))))
-            (finally (jdbc/execute! root [revoke]))))
-        (check "catálogo" (= installed (catalog)))
-        (check "dados" (= populated (data))))
-      (testing "reverte para a V017 e a V018 volta a aplicar sobre consentimento já gravado"
-        (try
-          (jdbc/with-transaction [tx migrator]
-            (doseq [statement revert-statements]
-              (jdbc/execute! tx [statement])))
-          (with-redefs [migrations/migrations (vec (take 17 migrations/migrations))]
-            (is (:applied (migrate))))
-          (matrix)
-          (is (= [{:gone true}]
-                 (d/query root "SELECT to_regclass('public.oauth_redemptions') IS NULL AND to_regclass('public.oauth_grant_revocations') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname IN ('redeem_oauth_code', 'oauth_grant_eligible', 'list_oauth_grants', 'revoke_oauth_grant')) AND NOT has_column_privilege('idp_api_owner', 'public.oauth_consents', 'code_hash', 'SELECT') AND NOT has_column_privilege('idp_api_owner', 'public.oauth_intents', 'nonce', 'SELECT') AS gone")))
-          (let [{:keys [grant]} (issue! runtime-ds fx)]
-            (is (:applied (migrate)))
-            (matrix)
-            (check "catálogo" (= installed (catalog)))
-            (is (= :ok (:status (redeem runtime-ds fx grant)))))
-          (finally
-            (migrate)
-            (matrix)))))))
+  (run-isolated-then-fail
+   "poc_idp_revert_test"
+   (fn []
+     (with-open [admin-ds (db/datasource :admin)
+                 runtime-ds (db/datasource :runtime)
+                 migrator (d/connect "MIGRATION")
+                 root (d/superuser)]
+       (let [isolated! #(doseq [[label connectable] [["root" root] ["migrador" migrator]
+                                                     ["pool admin" admin-ds] ["pool runtime" runtime-ds]]]
+                          (require-database! label connectable "poc_idp_revert_test"))
+             _ (isolated!)
+             fx (fixture! admin-ds runtime-ds "Reaplicação")
+             _ (check "resgate gravado" (= :ok (:status (redeem runtime-ds fx (:grant (issue! runtime-ds fx))))))
+             _ (issue! runtime-ds fx)
+             catalog #(mapv (partial d/query root) catalog-queries)
+             data #(mapv (partial d/query root) data-queries)
+             migrate #(migrations/migrate! migrator)
+             matrix #(with-open [connection (d/superuser)]
+                       (require-database! "matriz" connection "poc_idp_revert_test")
+                       (jdbc/execute! connection [(matrix-sql "poc_idp_revert_test")]))
+             signature "idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text)"
+             installed (catalog)
+             populated (data)]
+         (testing "reaplicar migrate e matriz não muda catálogo nem dados"
+           (is (:applied (migrate)))
+           (matrix)
+           (check "catálogo" (= installed (catalog)))
+           (check "dados" (= populated (data))))
+         (testing "alcance indevido é recusado"
+           (doseq [[grant revoke finding paths]
+                   (concat
+                    ;; MAINTAIN existe desde o PostgreSQL 17.
+                    (when (<= 170000 (:version (first (d/query root "SELECT current_setting('server_version_num')::int AS version"))))
+                      [["GRANT MAINTAIN ON oauth_redemptions TO idp_runtime"
+                        "REVOKE MAINTAIN ON oauth_redemptions FROM idp_runtime"
+                        "resgate OAuth: acesso direto de idp_runtime" [migrate matrix]]
+                       ["GRANT MAINTAIN ON oauth_redemptions TO idp_api_owner"
+                        "REVOKE MAINTAIN ON oauth_redemptions FROM idp_api_owner"
+                        "MAINTAIN" [migrate matrix]]])
+                    [["GRANT SELECT (revoked_at) ON oauth_redemptions TO idp_runtime"
+                      "REVOKE SELECT (revoked_at) ON oauth_redemptions FROM idp_runtime"
+                      "resgate OAuth: acesso direto de idp_runtime" [migrate matrix]]
+                     ["GRANT SELECT ON oauth_redemptions TO idp_operator"
+                      "REVOKE SELECT ON oauth_redemptions FROM idp_operator"
+                      "resgate OAuth: acesso direto de" [migrate matrix]]
+                     ["GRANT SELECT (realm_id) ON oauth_redemptions TO idp_api_owner"
+                      "REVOKE SELECT (realm_id) ON oauth_redemptions FROM idp_api_owner"
+                      "privilégio excessivo: oauth_redemptions.realm_id:SELECT" [migrate]]
+                     ["GRANT DELETE ON oauth_redemptions TO idp_api_owner"
+                      "REVOKE DELETE ON oauth_redemptions FROM idp_api_owner"
+                      "privilégio excessivo: oauth_redemptions:DELETE" [migrate]]
+                     ["GRANT SELECT (approved_at) ON oauth_consents TO idp_api_owner"
+                      "REVOKE SELECT (approved_at) ON oauth_consents FROM idp_api_owner"
+                      "privilégio excessivo: oauth_consents.approved_at:SELECT" [migrate]]
+                     ["GRANT SELECT (redeemed_at) ON oauth_redemptions TO idp_admin_like"
+                      "REVOKE SELECT (redeemed_at) ON oauth_redemptions FROM idp_admin_like"
+                      "V018: ACL incompatível" [migrate]]
+                     [(str "GRANT EXECUTE ON FUNCTION " signature " TO idp_admin_like")
+                      (str "REVOKE EXECUTE ON FUNCTION " signature " FROM idp_admin_like")
+                      "ACL inesperada em redeem_oauth_code: idp_admin_like" [migrate]]
+                     [(str "GRANT EXECUTE ON FUNCTION " signature " TO idp_admin_like")
+                      (str "REVOKE EXECUTE ON FUNCTION " signature " FROM idp_admin_like")
+                      "resgate OAuth ao alcance de idp_admin_like" [matrix]]
+                     ["GRANT idp_runtime TO idp_cli_operator WITH INHERIT FALSE, SET TRUE"
+                      "REVOKE idp_runtime FROM idp_cli_operator"
+                      "resgate OAuth ao alcance de idp_cli_operator" [migrate]]])]
+             (jdbc/execute! root [grant])
+             (try
+               (doseq [path paths]
+                 (let [[state message] (sql-failure path)]
+                   (is (= "42501" state) finding)
+                   (check (str "motivo: " finding) (str/includes? (str message) finding))))
+               (finally (jdbc/execute! root [revoke]))))
+           (check "catálogo" (= installed (catalog)))
+           (check "dados" (= populated (data))))
+         (testing "a fixture não tem vínculo com refresh ligado, o que a reinstalação da V022 exige"
+           (is (= [{:ligados 0}]
+                  (d/query root "SELECT count(*) AS ligados FROM (SELECT DISTINCT ON (realm_id, application_id, client_id, resource_id) refresh_enabled FROM client_scope_sets ORDER BY realm_id, application_id, client_id, resource_id, id DESC) AS latest WHERE latest.refresh_enabled"))))
+         (testing "reverte para a V017 e a V018 volta a aplicar sobre consentimento já gravado"
+           (isolated!)
+           (try
+             (jdbc/with-transaction [tx migrator]
+               (doseq [statement revert-statements]
+                 (jdbc/execute! tx [statement])))
+             (with-redefs [migrations/migrations (vec (take 17 migrations/migrations))]
+               (is (:applied (migrate))))
+             (matrix)
+             (is (= [{:gone true}]
+                    (d/query root "SELECT to_regclass('public.oauth_redemptions') IS NULL AND to_regclass('public.oauth_grant_revocations') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname IN ('redeem_oauth_code', 'oauth_grant_eligible', 'list_oauth_grants', 'revoke_oauth_grant')) AND NOT has_column_privilege('idp_api_owner', 'public.oauth_consents', 'code_hash', 'SELECT') AND NOT has_column_privilege('idp_api_owner', 'public.oauth_intents', 'nonce', 'SELECT') AND to_regclass('public.oauth_refresh_generations') IS NULL AND to_regclass('public.oauth_refresh_generations_live_unique') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname IN ('oauth_refresh_policy', 'redeem_oauth_code_v3', 'rotate_oauth_refresh')) AS gone")))
+             (let [{:keys [grant]} (issue! runtime-ds fx)]
+               (is (:applied (migrate)))
+               (matrix)
+               (check "catálogo" (= installed (catalog)))
+               (is (= :ok (:status (redeem runtime-ds fx grant)))))
+             (finally
+               (migrate)
+               (matrix)))))))))

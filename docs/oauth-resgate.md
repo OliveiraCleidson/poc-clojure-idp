@@ -2,7 +2,7 @@
 
 A V018 e o adaptador `poc-idp.oauth.redemption` trocam, uma única vez, o código da [decisão](oauth-intencao.md) pelos dados que um assinador precisará. A prova do código é o PKCE S256; o [cliente confidencial](oauth-confidencial.md) (V020) precisa além disso do segredo dele.
 
-As [rotas do pedido](oauth-intencao.md#rotas) entregam o código e o [endpoint de token](oauth-token.md) chama o resgate; o CORS e a assinatura ficam fora dele. Não há refresh. O runtime não ganha acesso a tabela: só `EXECUTE` nas entradas do resgate. O adaptador usa `idp_api.redeem_oauth_code_v2`; `idp_api.redeem_oauth_code` fica para o servidor anterior.
+As [rotas do pedido](oauth-intencao.md#rotas) entregam o código e o [endpoint de token](oauth-token.md) chama o resgate; o CORS e a assinatura ficam fora dele. O runtime não ganha acesso a tabela: só `EXECUTE` nas entradas do resgate. O adaptador usa `idp_api.redeem_oauth_code_v2` no pedido sem autenticação. No autenticado, `redeem-with-refresh!` usa `idp_api.redeem_oauth_code_v3`, que aplica a V2 e, quando a política autoriza, cria a primeira geração do [refresh token](oauth-renovacao.md). `idp_api.redeem_oauth_code` fica para o servidor anterior.
 
 ## Contrato
 
@@ -53,7 +53,7 @@ Tudo é lido depois da trava do realm, com o relógio do banco medido depois da 
 
 A tabela `oauth_redemptions` tem um registro por `intent_id`: identificador da emissão, instante e, depois de uma repetição válida, `revoked_at`. Só a primeira repetição escreve; as seguintes são recusadas sem tocar na linha. Nenhum token é guardado.
 
-Só revoga quem repete a prova de uso: mesmo realm, cliente, código, `redirect_uri` e prova PKCE (o verifier); o confidencial, também autenticado. `resource` não entra nela: a repetição revoga sem ele ou com qualquer valor. Um código interceptado, sem o verifier, não derruba a emissão legítima.
+Só revoga quem repete a prova de uso: mesmo realm, cliente, código, `redirect_uri` e prova PKCE (o verifier); o confidencial, também autenticado. `resource` não entra nela: a repetição revoga sem ele ou com qualquer valor. Um código interceptado, sem o verifier, não derruba a emissão legítima. A revogação encerra também a [família de refresh](oauth-renovacao.md#reuso-e-revogação) daquele resgate.
 
 ## Privilégios
 
@@ -62,6 +62,8 @@ A tabela é do migrador. Nenhum serviço nem `PUBLIC` a acessa; o dono da API l�
 ## Implantação e reversão
 
 Aplicar `migrate` e depois reaplicar a matriz. Reaplicar é seguro e preserva os dados.
+
+**Com a V022 aplicada, não execute a reversão abaixo.** O [recuo](oauth-renovacao.md#recuo-do-binário-para-a-v021) é só de binário.
 
 Para reverter, com a V019 aplicada, [recuar a V019 antes](oauth-concessoes.md#recuo-à-revisão-anterior) e ler o que o [recuo além da V018](oauth-concessoes.md#recuo-além-da-v018) exige. Depois, parar o uso pelo runtime, **esperar 60 s** e, como `idp_migrator`, numa transação (o teste `reapplies-populated-refuses-undue-reach-and-reverts-to-v017` a executa):
 
@@ -79,7 +81,7 @@ REVOKE SELECT (intent_id, realm_id, user_id, session_hash, access_mark, scope_ma
 ## Limites
 
 - **Recuperação e invalidação.** Sair, trocar ou recuperar a senha, suspender a conta ou desativar o realm apagam a sessão da decisão, e o código não trocado deixa de valer; o usuário recomeça o pedido.
-- **Só a [lista de concessões](oauth-concessoes.md) consulta `revoked_at`.** Sem introspecção nem refresh, um token já assinado continua aceito por quem só confere a assinatura, até expirar.
+- **A [lista de concessões](oauth-concessoes.md) e o [giro do refresh token](oauth-renovacao.md#giro) consultam `revoked_at`.** Sem introspecção, um token já assinado continua aceito por quem só confere a assinatura, até expirar.
 - O adaptador não distingue parâmetro ausente de inválido: o endpoint precisará responder `invalid_request` ao que faltar antes de chamá-lo.
 - Não há limite de taxa nas tentativas de troca.
 - Resgates não são apagados.

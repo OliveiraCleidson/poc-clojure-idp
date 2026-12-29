@@ -1,6 +1,6 @@
 # Cliente confidencial OAuth (V020)
 
-A V020 dá a `application_clients` um tipo e guarda, para o confidencial, o verificador das credenciais dele. Este guia cobre o banco; o cadastro e as credenciais pelo operador estão nos [comandos da CLI](oauth-credenciais-cli.md). Não há refresh, introspecção nem client credentials (M2M). O [`POST /token`](oauth-token.md) resgata o código por `redeem_oauth_code_v2`, e o cliente confidencial se autentica nele por `client_secret_basic`. A assinatura antiga, `redeem_oauth_code`, continua no banco como contrato do servidor anterior, que não autentica cliente: por ela o confidencial recebe `invalid_grant`.
+A V020 dá a `application_clients` um tipo e guarda, para o confidencial, o verificador das credenciais dele. Este guia cobre o banco; o cadastro e as credenciais pelo operador estão nos [comandos da CLI](oauth-credenciais-cli.md). Não há introspecção nem client credentials (M2M). No [`POST /token`](oauth-token.md) o cliente confidencial se autentica por `client_secret_basic`. O código dele é resgatado por `redeem_oauth_code_v3`, que aplica `redeem_oauth_code_v2`, e o [refresh token](oauth-renovacao.md) dele gira por `rotate_oauth_refresh`. A assinatura antiga, `redeem_oauth_code`, continua no banco como contrato do servidor anterior, que não autentica cliente: por ela o confidencial recebe `invalid_grant`.
 
 ## Tipo do cliente
 
@@ -33,11 +33,15 @@ A assinatura antiga segue igual para o servidor anterior, que não conhece outro
 
 `NULL` significa que o pedido não trouxe autenticação. Um cabeçalho `Basic` malformado não pode chegar como `NULL`: quem chama recusa antes.
 
-As duas entradas usam `redeem_oauth_code_core`, que nenhum serviço executa.
+As duas entradas usam `redeem_oauth_code_core`, que nenhum serviço executa. O giro exige uma credencial vigente do mesmo cliente, que pode substituir a usada na emissão, e realm ativo. Sem isso responde `invalid_client` antes de consultar o token.
 
 ## Implantação
 
 Aplicar o bootstrap, o `migrate` e reaplicar a matriz. Reaplicar é seguro. O bootstrap e o `migrate` da revisão anterior recusam um banco com a V020, sem aplicar nada; não reaplicar a matriz antiga sobre ele.
+
+## Antes de recuar: versão do banco
+
+**Com a V022 aplicada, o recuo de binário segue o [guia da renovação](oauth-renovacao.md#recuo-do-binário-para-a-v021).** **Os procedimentos abaixo, de [Congelar o cadastro](#congelar-o-cadastro) ao [Recuo do esquema à V019](#recuo-do-esquema-à-v019), são apenas para banco na V020.** Com a V021 aplicada (existe `client_scope_sets.refresh_enabled`), não os execute. O recuo de binário desta etapa preserva esquema, matriz e migrador da V021 e segue o [roteiro do guia de recursos](recursos-e-escopos.md#recuo-de-binário-com-o-banco-na-v021). Voltar a binário anterior à V020 sobre banco V021 não tem roteiro.
 
 ## Congelar o cadastro
 
@@ -106,7 +110,7 @@ UPDATE public.application_clients SET suspended_at = clock_timestamp()
  WHERE client_type = 'confidential' AND suspended_at IS NULL;
 ```
 
-A trava de realm faz o que estava em andamento terminar antes. Depois do commit, para o confidencial: pedido novo, consentimento, prova de login e decisão pendentes respondem como indisponíveis, o primeiro uso de um código é recusado e as concessões dele saem da lista do titular, ainda que o conjunto de escopos seja reposto. O replay autenticado continua revogando. O público não muda.
+A trava de realm faz o que estava em andamento terminar antes. Depois do commit, para o confidencial: pedido novo, consentimento, prova de login e decisão pendentes respondem como indisponíveis, o primeiro uso de um código é recusado e as concessões dele saem da lista do titular, ainda que o conjunto de escopos seja reposto. O giro de uma geração viva responde `invalid_grant` sem consumi-la. O replay autenticado do código e o reuso de um refresh token continuam revogando. O público não muda.
 
 Com o cadastro congelado, não nasce confidencial sem suspensão. Se o cadastro foi aberto durante o recuo, congelar e suspender de novo.
 
@@ -120,7 +124,7 @@ SELECT pg_advisory_xact_lock(hashtextextended(realm_id::text, 0))
 UPDATE public.application_clients SET suspended_at = NULL WHERE suspended_at IS NOT NULL;
 ```
 
-A retomada só retira a suspensão. Tipo e credencial retirada não mudam. Pedido ou código ainda no prazo voltam a valer, e as concessões reaparecem na lista.
+A retomada só retira a suspensão. Tipo e credencial retirada não mudam. Pedido ou código ainda no prazo voltam a valer, as concessões reaparecem na lista e as famílias de refresh ainda elegíveis voltam a girar.
 
 ## Recuo do esquema à V019
 

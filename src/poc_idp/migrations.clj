@@ -22,7 +22,9 @@
                  "migrations/V017__oauth_intents.sql"
                  "migrations/V018__oauth_redemptions.sql"
                  "migrations/V019__oauth_grants.sql"
-                 "migrations/V020__oauth_confidential_clients.sql"])
+                 "migrations/V020__oauth_confidential_clients.sql"
+                 "migrations/V021__oauth_refresh_policy.sql"
+                 "migrations/V022__oauth_refresh_rotation.sql"])
 
 ;; A fronteira da V006, sem cópia: repetida depois de todas as migrações, confere os objetos recém-criados
 ;; antes do commit.

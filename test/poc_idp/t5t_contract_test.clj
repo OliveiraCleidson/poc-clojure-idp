@@ -10,6 +10,7 @@
             [poc-idp.server :as server])
   (:import [java.io ByteArrayInputStream EOFException]
            [java.sql Connection SQLException]
+           [java.time Instant]
            [java.util UUID]
            [org.postgresql.util PSQLException PSQLState ServerErrorMessage]))
 
@@ -137,6 +138,43 @@
 (defn- named [events event]
   (filter #(= event (get % "event")) events))
 
+(defn- canonical-instant? [value]
+  (and (string? value)
+       (try
+         (= value (str (Instant/parse value)))
+         (catch Exception _ false))))
+
+(defn- without-canonical-event-timestamps [log events]
+  (let [lines (str/split-lines log)]
+    (if (= (count lines) (count events))
+      (str (str/join
+            "\n"
+            (map (fn [line event]
+                   (let [timestamp (get event "timestamp")
+                         encoded (json/write-str timestamp)
+                         field-count (count (re-seq #"\"timestamp\"\s*:" line))
+                         pattern (re-pattern (str "(\"timestamp\"\\s*:\\s*)("
+                                                  (java.util.regex.Pattern/quote encoded) ")"))
+                         matcher (re-matcher pattern line)]
+                     (if (and (canonical-instant? timestamp)
+                              (every? #(or (nil? %) (string? %) (number? %) (boolean? %)) (vals event))
+                              (= line (json/write-str event))
+                              (= 1 field-count)
+                              (.find matcher))
+                       (str (subs line 0 (.start matcher 2))
+                            "\"\""
+                            (subs line (.end matcher 2)))
+                       line)))
+                 lines events))
+           (if (str/ends-with? log "\n") "\n" ""))
+      log)))
+
+(defn- privacy-search [response events log]
+  (let [correlation (get-in response [:headers "x-correlation-id"])]
+    (str (str/replace (str (:body response)) (str correlation) "")
+         (str/replace (without-canonical-event-timestamps log events)
+                      (str correlation) ""))))
+
 (defn- assert-outcome [{:keys [response events log]} status event reason]
   (let [correlation (get-in response [:headers "x-correlation-id"])]
     (is (= status (:status response)) "status")
@@ -152,10 +190,54 @@
         (is (= reason (get logged "reason")) "motivo")))
     (is (= [[correlation status]] (mapv (juxt #(get % "correlation") #(get % "status")) (named events "http_request")))
         "pedido")
-    ;; a correlação é aleatória e pode conter dígitos como 08006: sai antes da busca
-    (let [seen (str/replace (str (:body response) log) (str correlation) "")]
+    ;; a correlação e somente valores timestamp canônicos saem antes da busca
+    (let [seen (privacy-search response events log)]
       (doseq [secret [marker "25P03" "08006" "08003" "Rollback failed" "handling" session-token csrf email password]]
         (is (not (str/includes? seen secret)) "sigilo")))))
+
+(deftest privacy-search-excludes-only-canonical-timestamps
+  (let [timestamp-08003 (str (Instant/parse "2026-12-26T00:00:00.000008003Z"))
+        timestamp-08006 (str (Instant/parse "2026-12-26T00:00:00.000008006Z"))
+        safe-timestamp (str (Instant/parse "2026-12-26T00:00:00.000000001Z"))
+        correlation "corr-synthetic"
+        header {"x-correlation-id" correlation}
+        internal-event (fn [timestamp] {"timestamp" timestamp "level" "error" "source" "poc-idp.http"
+                                        "event" "internal_error" "correlation" correlation})
+        http-event (fn [timestamp] {"timestamp" timestamp "level" "error" "source" "poc-idp.http"
+                                    "event" "http_request" "correlation" correlation "status" 500
+                                    "origin_match" true "csrf_match" nil})
+        internal-events [(internal-event timestamp-08003) (http-event safe-timestamp)]
+        internal-log (str (str/join "\n" (map json/write-str internal-events)) "\n")
+        internal-seen (privacy-search {:body "safe body" :headers header} internal-events internal-log)
+        http-events [(internal-event safe-timestamp) (http-event timestamp-08006)]
+        http-log (str (str/join "\n" (map json/write-str http-events)) "\n")
+        http-seen (privacy-search {:body "safe body" :headers header} http-events http-log)]
+    (is (canonical-instant? timestamp-08003) "instant-08003-valid")
+    (is (canonical-instant? timestamp-08006) "instant-08006-valid")
+    (is (not (str/includes? internal-seen timestamp-08003)) "internal-error-timestamp-excluded")
+    (is (not (str/includes? http-seen timestamp-08006)) "http-request-timestamp-excluded")
+    (is (not (str/includes? internal-seen correlation)) "internal-error-correlation-removed")
+    (is (not (str/includes? http-seen correlation)) "http-request-correlation-removed")
+    (is (str/includes? internal-seen "\"event\":\"internal_error\"") "event-preserved")
+    (is (str/includes? http-seen "\"origin_match\":true") "http-request-fields-preserved")))
+
+(deftest privacy-search-keeps-sensitive-text-outside-canonical-timestamp
+  (let [timestamp (str (Instant/parse "2026-12-26T00:00:00.000008003Z"))
+        correlation "corr-synthetic"
+        events [{"timestamp" timestamp "level" "error" "source" "poc-idp.http"
+                 "event" "internal_error" "correlation" correlation "reason" "08006" marker "present"}]
+        log (str (json/write-str (first events)) "\n")
+        body-seen (privacy-search {:body timestamp :headers {"x-correlation-id" correlation}} events log)
+        field-seen (privacy-search {:body "safe" :headers {"x-correlation-id" correlation}} events log)
+        malformed-events [{"timestamp" "malformed-08003" "level" "error" "source" "poc-idp.http"
+                           "event" "internal_error" "correlation" correlation}]
+        malformed-log (str (json/write-str (first malformed-events)) "\n")
+        malformed-seen (privacy-search {:body "safe" :headers {"x-correlation-id" correlation}}
+                                       malformed-events malformed-log)]
+    (is (str/includes? body-seen timestamp) "body-identical-to-timestamp-preserved")
+    (is (str/includes? field-seen "08006") "other-state-preserved")
+    (is (str/includes? field-seen marker) "marker-preserved")
+    (is (str/includes? malformed-seen "malformed-08003") "malformed-timestamp-preserved")))
 
 (defn- assert-unavailable [outcome]
   (assert-outcome outcome 503 "database_failure" "database-unavailable")

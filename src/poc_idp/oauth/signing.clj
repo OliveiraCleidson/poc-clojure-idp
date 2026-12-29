@@ -63,23 +63,44 @@
      "exp" (+ iat lifetime-seconds)
      "nonce" nonce}))
 
+(defn- issuance-kind
+  "Ausência do marcador é emissão por código; quando presente, só o marcador interno :refresh é aceito."
+  [grant]
+  (if (contains? grant :issuance-kind)
+    (when (= :refresh (:issuance-kind grant)) :refresh)
+    :code))
+
+(defn- token-jti
+  "Texto canônico do jti: UUID intacto para código e prefixo literal no giro."
+  [jti kind]
+  (str (when (= :refresh kind) "r.") jti))
+
 (defn- issuable?
-  "Se redeemed é o :ok de um resgate do realm realm-id, que a troca anota em :realm-id a partir do UUID enviado à V018,
-  com a forma que o adaptador devolve. Como na borda, há nonce com openid, e só com ele."
-  [realm-id {:keys [status sub client-id audience scopes openid? nonce jti issued-at] redeemed-realm :realm-id}]
-  (and (= :ok status)
-       (= realm-id redeemed-realm)
-       (uuid? sub)
-       (uuid? client-id)
-       (uuid? jti)
-       (instance? Instant issued-at)
-       (string? audience)
-       (not (str/blank? audience))
-       (set? scopes)
-       (boolean (seq scopes))
-       (every? string? scopes)
-       (boolean? openid?)
-       (if openid? (string? nonce) (nil? nonce))))
+  "Resultado interno assinável do realm vinculado. Marcador desconhecido e material do refresh são recusados."
+  [realm-id redeemed]
+  (let [{:keys [status sub client-id audience scopes openid? nonce jti issued-at]
+         redeemed-realm :realm-id} redeemed
+        kind (when (map? redeemed) (issuance-kind redeemed))]
+    (and (map? redeemed)
+         (contains? #{:code :refresh} kind)
+         (= :ok status)
+         (= realm-id redeemed-realm)
+         (uuid? sub)
+         (uuid? client-id)
+         (uuid? jti)
+         (instance? Instant issued-at)
+         (string? audience)
+         (not (str/blank? audience))
+         (set? scopes)
+         (boolean (seq scopes))
+         (every? string? scopes)
+         (boolean? openid?)
+         (not (contains? redeemed :refresh-token))
+         (not (contains? redeemed :secret-hash))
+         (case kind
+           :code (if openid? (string? nonce) (nil? nonce))
+           :refresh (nil? nonce)
+           false))))
 
 ;; --- carga ------------------------------------------------------------------
 
@@ -186,9 +207,9 @@
   "Liga o assinador à origem HTTPS e ao realm. Chamar antes de abrir a transação do resgate: sem emissor ou sem chave
   do realm lança :signer-unavailable aqui, sem gastar o código. public-origin é o texto de IDP_PUBLIC_ORIGIN.
 
-  Devolve uma função do resultado de redemption/redeem!, que aceita só o :ok com :realm-id igual ao realm-id ligado
-  aqui, lança :grant-not-signable no resto, antes de assinar, e devolve o corpo da resposta de token: access_token,
-  token_type, expires_in, scope e, com openid, id_token."
+  Devolve uma função do resultado interno de emissão, que aceita só o :ok com :realm-id igual ao realm-id ligado aqui,
+  lança :grant-not-signable no resto, antes de assinar, e devolve access_token, token_type, expires_in e scope. A emissão
+  de código também devolve id_token com openid; o giro nunca devolve id_token."
   [signing-keys public-origin realm-id]
   (let [issuer (request/issuer public-origin realm-id)
         realm-key (get signing-keys realm-id)]
@@ -198,8 +219,12 @@
     (fn [{:keys [scopes openid?] :as redeemed}]
       (when-not (issuable? realm-id redeemed)
         (throw (ex-info "Resultado de resgate não assinável" {:code :grant-not-signable})))
-      (cond-> {"access_token" (sign realm-key access-token-type (access-claims issuer redeemed))
-               "token_type" "Bearer"
-               "expires_in" lifetime-seconds
-               "scope" (token-scope scopes openid?)}
-        openid? (assoc "id_token" (sign realm-key JOSEObjectType/JWT (id-claims issuer redeemed)))))))
+      (let [kind (issuance-kind redeemed)]
+        (cond-> {"access_token"
+                 (sign realm-key access-token-type
+                       (update (access-claims issuer redeemed) "jti" token-jti kind))
+                 "token_type" "Bearer"
+                 "expires_in" lifetime-seconds
+                 "scope" (token-scope scopes openid?)}
+          (and (= :code kind) openid?)
+          (assoc "id_token" (sign realm-key JOSEObjectType/JWT (id-claims issuer redeemed))))))))

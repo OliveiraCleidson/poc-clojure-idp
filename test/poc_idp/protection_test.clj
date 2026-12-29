@@ -424,7 +424,19 @@
                 (is (= [{:allowed true}]
                        (d/query root "SELECT has_function_privilege(?, 'idp_api.accept_invite(uuid, uuid, text, uuid)', 'EXECUTE') AS allowed" login)))
                 (is (= [{:allowed true}]
-                       (d/query root "SELECT has_function_privilege(?, 'idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)', 'EXECUTE') AS allowed" login))))
+                       (d/query root "SELECT has_function_privilege(?, 'idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)', 'EXECUTE') AS allowed" login)))
+                (is (= [{:allowed true}]
+                       (d/query root "SELECT has_function_privilege(?, 'idp_api.prepare_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea)', 'EXECUTE') AS allowed" login)))
+                (is (= [{:allowed true}]
+                       (d/query root "SELECT has_function_privilege(?, 'idp_api.decide_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea, boolean, bytea)', 'EXECUTE') AS allowed" login)))
+                (doseq [routine ["idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"
+                                 "idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"]]
+                  (is (= [{:allowed true}]
+                         (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" login routine))
+                      routine)
+                  (is (= [{:allowed false}]
+                         (d/query root "SELECT has_function_privilege('idp_runtime', ?, 'EXECUTE') AS allowed" routine))
+                      routine)))
               (testing "sem a configuração, os parâmetros de log não bastam para o aceite"
                 (let [[state message] (failure #(migrate! database))]
                   (is (= "42501" state))
@@ -657,6 +669,8 @@
         accept "idp_api.accept_invite(uuid, uuid, text, uuid)"
         change "idp_api.change_password(uuid, text, uuid, bigint, text, uuid)"
         logout "idp_api.logout_all(uuid, text, uuid)"
+        renewal ["idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"
+                 "idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"]
         acl-state "SELECT proacl::text AS acl FROM pg_proc WHERE oid = 'idp_api.accept_invite(uuid, uuid, text, uuid)'::regprocedure"
         configured-url (fn [login]
                          (url-of database (str "options=-c%20idp.runtime_login%3D" login)))]
@@ -684,7 +698,11 @@
                 "REVOKE EXECUTE ON FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.list_oauth_grants(uuid, bytea) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.revoke_oauth_grant(uuid, bytea, uuid, uuid) FROM idp_runtime")
+                "REVOKE EXECUTE ON FUNCTION idp_api.revoke_oauth_grant(uuid, bytea, uuid, uuid) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.prepare_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.decide_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea, boolean, bytea) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid) FROM idp_runtime")
           (doseq [[label login bootstrap-state migrate-state]
                   [["operador configurado" "idp_operator" "42501" "42501"]
                    ["papel sem login" no-login "42501" "42501"]]]
@@ -701,6 +719,8 @@
               (sql! root (str "REVOKE EXECUTE ON FUNCTION " accept " FROM " login))))
           (testing "login alternativo com ACL própria permanece válido após os dois caminhos"
             (sql! root (str "GRANT EXECUTE ON FUNCTION " accept " TO " alternate))
+            (doseq [routine renewal]
+              (sql! root (str "GRANT EXECUTE ON FUNCTION " routine " TO " alternate)))
             (let [installed (d/query root acl-state)]
               (bootstrap! database alternate)
               (is (= installed (d/query root acl-state)) "bootstrap preserva ACL válida")
@@ -713,7 +733,17 @@
               (is (= [{:allowed false}]
                      (d/query root "SELECT has_function_privilege('idp_runtime', ?, 'EXECUTE') AS allowed"
                               "idp_api.redeem_oauth_code_v2(uuid, uuid, bytea, text, bytea, text, text)"))
-                  "o login anterior não fica com a troca nova")))))
+                  "o login anterior não fica com a troca nova")
+              (doseq [routine renewal]
+                (is (= [{:allowed true}]
+                       (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" alternate routine))
+                    routine)
+                (is (= [{:allowed false}]
+                       (d/query root "SELECT has_function_privilege('idp_runtime', ?, 'EXECUTE') AS allowed" routine))
+                    routine))
+              (is (= [{:allowed false}]
+                     (d/query root "SELECT has_function_privilege(?, 'idp_api.oauth_refresh_policy(uuid, uuid)', 'EXECUTE') AS allowed" alternate))
+                  "a política continua só do dono")))))
       (finally
         (with-open [root (d/superuser)]
           (sql! root

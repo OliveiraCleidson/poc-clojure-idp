@@ -160,7 +160,7 @@
     (str (.getScheme uri) "://" (.getRawAuthority uri))))
 
 (defn- authorization-decision-page
-  [realm-id intent-id {:keys [realm-name subject-name application-name client-id api-name environment audience scopes openid? registered-redirect-uri]} proof]
+  [realm-id intent-id {:keys [realm-name subject-name application-name client-id api-name environment audience scopes openid? refresh-enabled? registered-redirect-uri]} proof]
   (authorization-html
    (str "<main><h1>Autorizar acesso</h1><dl>"
         "<dt>Realm</dt><dd>" (escape-html realm-name) "</dd>"
@@ -173,6 +173,8 @@
         "<h2>Escopos solicitados</h2><ul>"
         (apply str (map #(str "<li>" (escape-html %) "</li>") scopes)) "</ul>"
         (when openid? "<p>Esta solicitação também pede identificação da conta (openid).</p>")
+        (when (true? refresh-enabled?)
+          "<p>Enquanto sua sessão estiver ativa, esta aplicação poderá renovar o acesso a esta API sem pedir sua autorização novamente. A renovação não prolonga a sessão.</p>")
         "<form method=\"post\" action=\"" (authorization-path realm-id intent-id "decision") "\"><input type=\"hidden\" name=\"proof\" value=\"" (escape-html proof) "\">"
         "<button type=\"submit\" name=\"decision\" value=\"allow\">Permitir</button>"
         "<button type=\"submit\" name=\"decision\" value=\"deny\">Recusar</button></form></main>")
@@ -297,8 +299,10 @@
         (if-not (#{"allow" "deny"} decision)
           (invalid)
           (let [result (oauth-authorization/decide! ds origin realm-id (assoc browser :proof proof) decision)]
-            (if (= :redirect (:outcome result))
-              (authorization-redirect (:location result))
+            (case (:outcome result)
+              :redirect (authorization-redirect (:location result))
+              ;; O GET do próprio pedido, montado só com os UUIDs da rota, apresenta o consentimento de novo.
+              :consent-changed (authorization-redirect path)
               (authorization-local-page realm-id intent-id "A decisão não pôde ser confirmada. Retome este pedido e tente novamente.")))))
 
       :else (invalid))))

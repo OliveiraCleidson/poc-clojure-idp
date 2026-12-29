@@ -287,7 +287,7 @@
               (doseq [result [refused accepted]]
                 ;; Controles: a saída foi capturada e o banco registrou o comando do resgate.
                 (check "linha do pedido capturada" (str/includes? (:log result) "http_request"))
-                (check "comando no log do banco" (str/includes? (:server result) "redeem_oauth_code_v2"))
+                (check "comando no log do banco" (str/includes? (:server result) "redeem_oauth_code_v3"))
                 (absent result))))
           (is (= #{:status :sub :client-id :audience :scopes :openid? :nonce :jti :issued-at :intent-id :realm-id}
                  (set (mapcat keys @signed))))
@@ -298,7 +298,9 @@
           (let [result (run (basic (:client fx) (:secret fx)))]
             (is (= [503 "temporarily_unavailable" nil nil] (outcome result)))
             (check "motivo" (str/includes? (:log result) "unsafe_database_logging"))
-            (check "o comando não saiu" (not (str/includes? (:server result) "redeem_oauth_code_v2")))
+            (check "nenhum comando de resgate ou de giro saiu"
+                   (not-any? #(str/includes? (:server result) %)
+                             ["redeem_oauth_code_v2" "redeem_oauth_code_v3" "rotate_oauth_refresh"]))
             (absent result)))
         (finally
           (sql! root (str role "RESET log_statement"))

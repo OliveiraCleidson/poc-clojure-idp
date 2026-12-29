@@ -1,7 +1,8 @@
 (ns poc-idp.oauth.redemption
   "Resgate do código de autorização (OAuth-06 e OAuth-07 parciais, RES-11 parcial), pela função da V020, que autentica
-  o cliente confidencial e aplica as regras da V018. Do código e do segredo do cliente só vão ao banco os digests, e do
-  verifier o S256. Não abre transação, não assina nem grava token e não responde HTTP."
+  o cliente confidencial e aplica as regras da V018, ou, para quem pode receber refresh token, pela V3, que a chama. Do
+  código, do segredo do cliente e do refresh token só vão ao banco os digests, e do verifier o S256. Não abre transação,
+  não assina nem grava token e não responde HTTP."
   (:require [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs]
             [poc-idp.db :as db]
@@ -25,6 +26,52 @@
 (defn- digest [^String code]
   (.digest (MessageDigest/getInstance "SHA-256") (.getBytes code StandardCharsets/US_ASCII)))
 
+(defn- redeem
+  "O resgate pela V2 ou, com refresh-digest, pela V3, que chama a V2 na mesma transação e diz se criou o refresh."
+  [^Connection tx realm-id {:keys [client-id redirect-uri code code-verifier resource secret-hash]} refresh-digest]
+  (when (.getAutoCommit tx)
+    (throw (ex-info "O resgate exige a transação do chamador" {:code :transaction-required})))
+  (let [challenge (request/s256-challenge code-verifier)]
+    (if-not (and challenge (uuid? client-id) (stored-uri redirect-uri)
+                 (string? code) (re-matches code-pattern code))
+      invalid-grant
+      (do
+        (when-let [reason (db/parameter-exposure tx)]
+          (throw (ex-info "Resgate recusado: o log do banco pode registrar parâmetros"
+                          {:code :unsafe-database-logging :reason reason})))
+        (let [row (jdbc/execute-one!
+                   tx
+                   (cond-> [(str "SELECT redemption_status, redemption_intent, redemption_issuance, "
+                                 "redemption_issued_at, redemption_subject, redemption_client, redemption_audience, "
+                                 "redemption_scopes, redemption_openid, redemption_nonce"
+                                 (if refresh-digest
+                                   ", refresh_created FROM idp_api.redeem_oauth_code_v3("
+                                   " FROM idp_api.redeem_oauth_code_v2(")
+                                 "?::uuid, ?::uuid, ?::bytea, ?::text, ?::bytea, ?::text, ?::text"
+                                 (when refresh-digest ", ?::bytea")
+                                 ")")
+                            realm-id client-id secret-hash redirect-uri (digest code) challenge
+                            ;; Um resource que nenhuma audiência pode ter segue como "": o banco decide quando ele
+                            ;; importa.
+                            (when (some? resource) (or (stored-uri resource) ""))]
+                     refresh-digest (conj refresh-digest))
+                   {:builder-fn rs/as-unqualified-lower-maps})]
+          (case (:redemption_status row)
+            "ok" (cond-> {:status :ok
+                          :sub (:redemption_subject row)
+                          :client-id (:redemption_client row)
+                          :audience (:redemption_audience row)
+                          :scopes (set (.getArray ^Array (:redemption_scopes row)))
+                          :openid? (:redemption_openid row)
+                          :nonce (:redemption_nonce row)
+                          :jti (:redemption_issuance row)
+                          :issued-at (.toInstant ^Timestamp (:redemption_issued_at row))
+                          :intent-id (:redemption_intent row)}
+                   refresh-digest (assoc :refresh-created (true? (:refresh_created row))))
+            "invalid_target" {:status :invalid-target}
+            "invalid_client" {:status :invalid-client}
+            "invalid_grant" invalid-grant))))))
+
 (defn redeem!
   "Troca o código na transação tx do chamador (READ COMMITTED), que fica com a trava do realm até o fim. grant é o
   que o cliente enviou: {:client-id uuid :redirect-uri :code :code-verifier :resource}, com :resource nil quando
@@ -38,38 +85,11 @@
   {:status :invalid-target}: primeiro uso elegível com resource diferente da audiência autorizada; nada muda.
   {:status :invalid-client}: a autenticação não serve ao cliente; o código nem é consultado. client_id, redirect_uri,
   code ou verifier fora da forma respondem :invalid-grant antes dela, sem ir ao banco."
-  [^Connection tx realm-id {:keys [client-id redirect-uri code code-verifier resource secret-hash]}]
-  (when (.getAutoCommit tx)
-    (throw (ex-info "O resgate exige a transação do chamador" {:code :transaction-required})))
-  (let [challenge (request/s256-challenge code-verifier)]
-    (if-not (and challenge (uuid? client-id) (stored-uri redirect-uri)
-                 (string? code) (re-matches code-pattern code))
-      invalid-grant
-      (do
-        (when-let [reason (db/parameter-exposure tx)]
-          (throw (ex-info "Resgate recusado: o log do banco pode registrar parâmetros"
-                          {:code :unsafe-database-logging :reason reason})))
-        (let [row (jdbc/execute-one!
-                   tx
-                   [(str "SELECT redemption_status, redemption_intent, redemption_issuance, redemption_issued_at, "
-                         "redemption_subject, redemption_client, redemption_audience, redemption_scopes, "
-                         "redemption_openid, redemption_nonce FROM idp_api.redeem_oauth_code_v2("
-                         "?::uuid, ?::uuid, ?::bytea, ?::text, ?::bytea, ?::text, ?::text)")
-                    realm-id client-id secret-hash redirect-uri (digest code) challenge
-                    ;; Um resource que nenhuma audiência pode ter segue como "": o banco decide quando ele importa.
-                    (when (some? resource) (or (stored-uri resource) ""))]
-                   {:builder-fn rs/as-unqualified-lower-maps})]
-          (case (:redemption_status row)
-            "ok" {:status :ok
-                  :sub (:redemption_subject row)
-                  :client-id (:redemption_client row)
-                  :audience (:redemption_audience row)
-                  :scopes (set (.getArray ^Array (:redemption_scopes row)))
-                  :openid? (:redemption_openid row)
-                  :nonce (:redemption_nonce row)
-                  :jti (:redemption_issuance row)
-                  :issued-at (.toInstant ^Timestamp (:redemption_issued_at row))
-                  :intent-id (:redemption_intent row)}
-            "invalid_target" {:status :invalid-target}
-            "invalid_client" {:status :invalid-client}
-            "invalid_grant" invalid-grant))))))
+  [tx realm-id grant]
+  (redeem tx realm-id grant nil))
+
+(defn redeem-with-refresh!
+  "Como redeem!, para o cliente com client_secret_basic, pela V3. refresh-digest são os 32 bytes do SHA-256 do refresh
+  token que o chamador gerou. No :ok, :refresh-created diz se ele passou a valer; sem isso, não deve ser entregue."
+  [tx realm-id grant refresh-digest]
+  (redeem tx realm-id grant refresh-digest))

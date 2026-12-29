@@ -141,6 +141,47 @@
       (holds (not= (get access-header "typ") (get id-header "typ")))
       (holds (not= (get access "aud") (get id "aud"))))))
 
+(deftest refresh-issuance-signs-only-an-access-token-with-a-distinct-text-jti
+  (let [signing-keys (loaded {(file realm-a) (jwks (private-fields 0))})
+        listed (published signing-keys realm-a)
+        sign (signing/signer signing-keys origin realm-a)
+        code-response (sign grant)
+        refresh-openid (sign (assoc grant :issuance-kind :refresh :nonce nil))
+        refresh-no-openid (sign (assoc grant :issuance-kind :refresh :openid? false :nonce nil))
+        [code-header code-access] (opened (get code-response "access_token") listed)
+        [refresh-header refresh-access] (opened (get refresh-openid "access_token") listed)
+        [no-openid-header no-openid-access] (opened (get refresh-no-openid "access_token") listed)
+        expected-jti (str (:jti grant))]
+    (holds (= #{"access_token" "token_type" "expires_in" "scope" "id_token"} (set (keys code-response))))
+    (holds (some? (re-matches #"r\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+                              (get refresh-access "jti"))))
+    (holds (= expected-jti (get code-access "jti")))
+    (holds (= (str "r." expected-jti) (get refresh-access "jti")))
+    (holds (not= (get code-access "jti") (get refresh-access "jti")))
+    (holds (= {"alg" "RS256" "typ" "at+jwt" "kid" (thumbprint 0)} code-header refresh-header no-openid-header))
+    (holds (= {"iss" (str origin "/realms/" realm-a)
+               "sub" (str (:sub grant))
+               "aud" audience
+               "client_id" (str (:client-id grant))
+               "scope" "alfa:ler zeta:ler"
+               "jti" (str "r." expected-jti)
+               "iat" iat
+               "exp" (+ iat 300)} refresh-access))
+    (holds (= {"iss" (str origin "/realms/" realm-a)
+               "sub" (str (:sub grant))
+               "aud" audience
+               "client_id" (str (:client-id grant))
+               "scope" "alfa:ler zeta:ler"
+               "jti" (str "r." expected-jti)
+               "iat" iat
+               "exp" (+ iat 300)} no-openid-access))
+    (holds (= ["Bearer" 300 "alfa:ler openid zeta:ler"]
+              (mapv refresh-openid ["token_type" "expires_in" "scope"])))
+    (holds (= ["Bearer" 300 "alfa:ler zeta:ler"]
+              (mapv refresh-no-openid ["token_type" "expires_in" "scope"])))
+    (holds (= #{"access_token" "token_type" "expires_in" "scope"} (set (keys refresh-openid))))
+    (holds (= #{"access_token" "token_type" "expires_in" "scope"} (set (keys refresh-no-openid))))))
+
 (deftest a-grant-without-openid-yields-no-id-token
   (let [signing-keys (loaded {(file realm-a) (jwks (private-fields 0))})
         response ((signing/signer signing-keys origin realm-a) (assoc grant :openid? false :nonce nil))]
@@ -300,7 +341,16 @@
                           (assoc grant :scopes #{})
                           (assoc grant :audience "")
                           (assoc grant :nonce nil)
-                          (assoc grant :openid? false)]]
+                          (assoc grant :openid? false)
+                          (assoc grant :issuance-kind nil)
+                          (assoc grant :issuance-kind "refresh")
+                          (assoc grant :issuance-kind :unknown)
+                          (assoc grant :jti (str (:jti grant)))
+                          (assoc grant :openid? "true")
+                          (assoc grant :issuance-kind :refresh :nonce nonce)
+                          (assoc grant :issuance-kind :refresh :realm-id realm-b :nonce nil)
+                          (assoc grant :issuance-kind :refresh :nonce nil :refresh-token "sintetico")
+                          (assoc grant :issuance-kind :refresh :nonce nil :secret-hash (byte-array [1 2 3]))]]
           (let [[code _ text] (refused #(sign redeemed))]
             (holds (= :grant-not-signable code))
             (holds (not (str/includes? text nonce)))

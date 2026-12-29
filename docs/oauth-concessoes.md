@@ -1,6 +1,6 @@
 # Concessões OAuth do titular (RES-08, RES-09 e parte de OAuth-12)
 
-A V019 e o adaptador `poc-idp.oauth.grants` listam e revogam as concessões de quem tem a sessão. A concessão começa no [resgate](oauth-resgate.md) do código, uma por realm e `intent_id`; código aprovado e não trocado ainda não é concessão. A [tela](#tela) usa o adaptador. Não há refresh nem introspecção. O runtime não ganha acesso a tabela: só `EXECUTE` em `idp_api.list_oauth_grants` e `idp_api.revoke_oauth_grant`.
+A V019 e o adaptador `poc-idp.oauth.grants` listam e revogam as concessões de quem tem a sessão. A concessão começa no [resgate](oauth-resgate.md) do código, uma por realm e `intent_id`; código aprovado e não trocado ainda não é concessão. A [tela](#tela) usa o adaptador. Não há introspecção. O [refresh token](oauth-renovacao.md), quando emitido, pertence à concessão. O runtime não ganha acesso a tabela: só `EXECUTE` em `idp_api.list_oauth_grants` e `idp_api.revoke_oauth_grant`.
 
 ## Contrato
 
@@ -46,7 +46,7 @@ O `GET` não grava no banco e não renova o prazo ocioso da sessão. Sem cookie 
 - A correlação da auditoria é a do servidor, a mesma de `X-Correlation-Id`.
 - A tela não carrega script e usa a `Referrer-Policy` `same-origin`, com a qual o navegador envia a `Origin` no `POST`.
 
-Revogar encerra só a concessão escolhida: o login e as outras ficam, e um token já emitido pode valer até expirar.
+Revogar encerra só a concessão escolhida: o login e as outras ficam, e um token de acesso já emitido pode valer até expirar. A família de refresh dela deixa de girar.
 
 Limites da tela: sem paginação, confirmação em duas etapas, nome de cliente (o cadastro só tem o id) ou histórico de revogadas. Concessão aprovada numa sessão já encerrada não aparece, ainda que um token dela continue válido até expirar. O campo `csrf_match` do log fica nulo nestas rotas, como nas telas do pedido.
 
@@ -58,15 +58,17 @@ A lista é do titular, lida de qualquer sessão válida dele no realm. Mas cada 
 
 ## Revogação e auditoria
 
-`oauth_redemptions.revoked_at` é a única autoridade, escrita pela revogação do titular ou pela repetição do código; a primeira marca fica. `oauth_grant_revocations` audita **o pedido do titular**, uma linha por concessão: motivo `owner_request`, correlação, login do banco e instante do primeiro pedido. `changed` é `false` quando a concessão já estava revogada: a linha não atribui ao titular a revogação anterior. A repetição do código não grava linha. Nenhum serviço lê a auditoria.
+`oauth_redemptions.revoked_at` é a única autoridade, escrita pela revogação do titular, pela repetição do código ou pelo [reuso de um refresh token](oauth-renovacao.md#reuso-e-revogação). A primeira marca fica. `oauth_grant_revocations` audita **o pedido do titular**, uma linha por concessão: motivo `owner_request`, correlação, login do banco e instante do primeiro pedido. `changed` é `false` quando a concessão já estava revogada: a linha não atribui ao titular a revogação anterior. A repetição do código e o reuso do refresh não gravam linha. Nenhum serviço lê a auditoria.
 
-A revogação não toca sessões, acesso (V009), consentimentos nem outras concessões. Sem introspecção nem refresh, um token já assinado continua aceito por quem só confere a assinatura, até expirar: este recorte de OAuth-12 não encerra tokens emitidos.
+A revogação não toca sessões, acesso (V009), consentimentos nem outras concessões. Sem introspecção, um token já assinado continua aceito por quem só confere a assinatura, até expirar: este recorte de OAuth-12 não encerra tokens emitidos.
 
 ## Implantação
 
 Aplicar `migrate` e depois reaplicar a matriz. Reaplicar é seguro e preserva os dados.
 
 ## Recuo à revisão anterior
+
+**Com a V022 aplicada, não execute este recuo nem o [recuo além da V018](#recuo-além-da-v018).** O giro depende desses objetos. O [recuo](oauth-renovacao.md#recuo-do-binário-para-a-v021) é só de binário.
 
 A V019 muda também a V018: `redeem_oauth_code` passa a depender de `oauth_grant_eligible`. **Revisão anterior** é a árvore inteira dela: o bootstrap, o `migrate`, a matriz `grants.sql` e o inventário do `ops-check.sh`. A matriz e o inventário atuais não servem, e o migrador anterior recusa os objetos que não conhece. O recuo remove a auditoria do banco, porque o inventário anterior não tem a tabela.
 

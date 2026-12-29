@@ -35,7 +35,7 @@ Com `issuer` = `<IDP_PUBLIC_ORIGIN>/realms/<uuid>`:
 | `authorization_response_iss_parameter_supported` | `true` |
 | `request_parameter_supported`, `request_uri_parameter_supported` | `false` |
 
-Os escopos das APIs são cadastrados por cliente e não são listados. Não há `userinfo_endpoint`, registro, refresh, introspecção, revogação nem logout: **o IdP não é um provedor OpenID Connect completo nem certificado.**
+Os escopos das APIs são cadastrados por cliente e não são listados. A descoberta não anuncia o [giro de refresh](oauth-renovacao.md), que o endpoint de token aceita do cliente confidencial. Não há `userinfo_endpoint`, registro, introspecção, endpoint de revogação nem logout. **o IdP não é um provedor OpenID Connect completo nem certificado.**
 
 ## Cache e sobreposição de chaves
 

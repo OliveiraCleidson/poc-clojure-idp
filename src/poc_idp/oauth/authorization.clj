@@ -18,10 +18,11 @@
 (def ^:private local {:outcome :local})
 
 ;; Só estes campos da preparação chegam à tela (contratos de authorization-login-page e authorization-decision-page).
+;; :refresh-enabled? só existe na preparação quando é true.
 (def ^:private login-fields [:realm-name])
 (def ^:private consent-fields
   [:realm-name :subject-name :application-name :client-id :api-name :environment :audience :scopes :openid?
-   :registered-redirect-uri])
+   :registered-redirect-uri :refresh-enabled?])
 
 (defn- secret
   "32 bytes do SecureRandom em base64url sem padding: cookie do pedido, prova de cada etapa e código."
@@ -112,7 +113,10 @@
                                                   (intent/approve! tx realm-id browser code)
                                                   (intent/deny! tx realm-id browser))]
     (if-not (#{:approved :denied} status)
-      (refusal status)
+      ;; Só a aprovação reapresenta. O retorno normal confirma a transação que invalidou a prova antiga.
+      (if (and code (= :consent-changed status))
+        {:outcome :consent-changed}
+        (refusal status))
       (let [registered (:client (client/read-client tx realm-id client-id nil))
             location (if (= :approved status)
                        (request/success-location decision origin realm-id registered code)
@@ -122,9 +126,10 @@
         {:outcome :redirect :location location}))))
 
 (defn decide!
-  "Decide o pedido: decision é \"allow\" ou \"deny\". O Location só é devolvido depois do commit. Sessão trocada ou
-  vencida, acesso revogado, prova usada e qualquer outra recusa são locais. Sem destino válido a decisão é desfeita e
-  o retorno é {:outcome :local :reason :destination}."
+  "Decide o pedido: decision é \"allow\" ou \"deny\". O Location só é devolvido depois do commit. Uma aprovação sobre
+  apresentação desatualizada devolve {:outcome :consent-changed}, já confirmado e sem código: a rota volta a show!.
+  Sessão trocada ou vencida, acesso revogado, prova usada e qualquer outra recusa são locais. Sem destino válido a
+  decisão é desfeita e o retorno é {:outcome :local :reason :destination}."
   [ds origin realm-id browser decision]
   (if-not (#{"allow" "deny"} decision)
     local

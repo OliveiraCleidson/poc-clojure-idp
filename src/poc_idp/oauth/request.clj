@@ -124,6 +124,15 @@
           (into {} pairs))))
     (catch Exception _ nil)))
 
+(defn read-token-form
+  "Corpo cru de POST /token (RFC 6749 §3.2 e apêndice B), com a decodificação estrita da query. Trecho vazio é
+  ignorado, nome sem \"=\" tem valor vazio e nome repetido, conferido já decodificado, recusa antes de os vazios
+  saírem. Devolve {nome valor}, só com os valores não vazios; nil é recusa."
+  [body]
+  (try
+    (parameters (decoded-pairs body))
+    (catch Exception _ nil)))
+
 ;; --- emissor ----------------------------------------------------------------
 
 (defn issuer

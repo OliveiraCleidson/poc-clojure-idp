@@ -46,6 +46,13 @@
     (throw (ex-info "Escopo inválido" {:code :invalid-scope})))
   value)
 
+(defn validate-scope-mark
+  "Marca de versão como client get-refresh a devolve: inteiro positivo em decimal, dentro do bigint."
+  [value]
+  (or (when (and (string? value) (re-matches #"[1-9][0-9]*" value))
+        (parse-long value))
+      (throw (ex-info "Marca de versão inválida" {:code :invalid-scope-mark}))))
+
 (defn- scopes-of [tx realm-id resource-id]
   (mapv :scope (jdbc/execute! tx ["SELECT scope FROM api_resource_scopes WHERE realm_id = ? AND resource_id = ? ORDER BY scope COLLATE \"C\""
                                   realm-id resource-id]
@@ -128,7 +135,7 @@
 (defn- require-client-and-resource!
   "O cliente pelo trio e a instância pelo mesmo realm. Qualquer um fora do escopo responde como ausente."
   [tx realm-id application-id client-id resource-id]
-  (when-not (jdbc/execute-one! tx ["SELECT c.id FROM application_clients c JOIN api_resources r ON r.realm_id = c.realm_id WHERE c.realm_id = ? AND c.application_id = ? AND c.id = ? AND r.id = ?"
+  (when-not (jdbc/execute-one! tx ["SELECT c.id FROM public.application_clients c JOIN public.api_resources r ON r.realm_id = c.realm_id WHERE c.realm_id = ? AND c.application_id = ? AND c.id = ? AND r.id = ?"
                                    realm-id application-id client-id resource-id])
     (throw (ex-info "Cliente ou API não encontrado" {:code :catalog-not-found}))))
 
@@ -183,3 +190,71 @@
       (require-client-and-resource! tx realm-id application-id client-id resource-id)
       (client-scopes realm-id application-id client-id resource-id
                      (allowed-scopes tx realm-id application-id client-id resource-id)))))
+
+;; Política de renovação por vínculo (cliente e API). É só configuração: nada aqui emite token.
+(defn get-client-refresh
+  "Versão vigente do vínculo em um só instantâneo: escopos, marca, indicador de renovação e se o indicador difere do
+  da versão anterior. Versão ausente conta como desligada."
+  [ds realm-id application-id client-id resource-id]
+  (let [realm-id (realms/parse-id realm-id)
+        application-id (realms/parse-id application-id)
+        client-id (realms/parse-id client-id)
+        resource-id (realms/parse-id resource-id)]
+    (jdbc/with-transaction [tx ds {:isolation :repeatable-read}]
+      (when-not (jdbc/execute-one! tx ["SELECT id FROM public.realms WHERE id = ? AND active = TRUE" realm-id])
+        (throw (ex-info "Realm indisponível" {:code :realm-unavailable})))
+      (require-client-and-resource! tx realm-id application-id client-id resource-id)
+      (let [[current previous] (jdbc/execute! tx ["SELECT s.id, s.refresh_enabled FROM public.client_scope_sets s WHERE s.realm_id = ? AND s.application_id = ? AND s.client_id = ? AND s.resource_id = ? ORDER BY s.id DESC LIMIT 2"
+                                                  realm-id application-id client-id resource-id]
+                                              row)
+            scopes (if current
+                     (mapv :scope (jdbc/execute! tx ["SELECT i.scope FROM public.client_scope_set_items i WHERE i.realm_id = ? AND i.resource_id = ? AND i.set_id = ? ORDER BY i.scope COLLATE \"C\""
+                                                     realm-id resource-id (:id current)]
+                                                 row))
+                     [])
+            enabled (boolean (:refresh_enabled current))]
+        (assoc (client-scopes realm-id application-id client-id resource-id scopes)
+               :scope_mark (:id current)
+               :refresh_enabled enabled
+               :refresh_changed (not= enabled (boolean (:refresh_enabled previous))))))))
+
+(defn set-client-refresh!
+  "Liga ou desliga a renovação do vínculo pela função do banco, sob a trava do realm. Ligar exige a marca da versão
+  conferida; desligar não aceita marca. Não repete: marca vencida é recusada para o operador decidir de novo.
+  :correlation só vem quando uma versão foi gravada."
+  [ds realm-id application-id client-id resource-id enabled mark]
+  (let [realm-id (realms/parse-id realm-id)
+        application-id (realms/parse-id application-id)
+        client-id (realms/parse-id client-id)
+        resource-id (realms/parse-id resource-id)
+        expected (cond
+                   enabled (validate-scope-mark mark)
+                   (some? mark) (throw (ex-info "Uso inválido" {:code :usage})))
+        correlation (UUID/randomUUID)
+        written (volatile! false)]
+    (try
+      (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+        (auth/lock-realm! tx realm-id)
+        (let [{:keys [policy_status scope_mark refresh_enabled]}
+              (jdbc/execute-one! tx ["SELECT policy_status, scope_mark, refresh_enabled FROM idp_api.set_client_refresh(?, ?, ?, ?, ?, ?, ?)"
+                                     realm-id application-id client-id resource-id (boolean enabled) expected correlation]
+                                 row)]
+          (case policy_status
+            ("ok" "unchanged")
+            (do (vreset! written (= "ok" policy_status))
+                (cond-> {:realm_id realm-id
+                         :application_id application-id
+                         :client_id client-id
+                         :resource_id resource-id
+                         :policy_status policy_status
+                         :scope_mark scope_mark
+                         :refresh_enabled refresh_enabled}
+                  (= "ok" policy_status) (assoc :correlation correlation)))
+            "stale" (throw (ex-info "Marca de versão vencida" {:code :stale-scope-mark}))
+            "unavailable" (throw (ex-info "Política indisponível" {:code :refresh-unavailable}))
+            (throw (ex-info "Resposta inesperada da política" {})))))
+      (catch Exception exception
+        ;; Depois de um ok, só o commit pode falhar, e o servidor pode ter gravado.
+        (if @written
+          (throw (ex-info "Commit sem confirmação" {:code :refresh-commit-unknown} exception))
+          (throw exception))))))

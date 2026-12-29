@@ -122,29 +122,31 @@ GRANT INSERT (set_id, realm_id, resource_id, scope) ON public.client_scope_set_i
 
 -- A guarda da V006 só confere nestas tabelas o dono da API. Esta confere dono e ACLs delas e da sequência da
 -- versão, por tabela e coluna: além do dono, só o operador, só o que está acima, e o dono da API, só a leitura de
--- colunas da V016; nada com repasse. Pega privilégio por default do migrador, que alteraria o limite sem passar
+-- colunas da V016 e, na versão dos escopos, o que a V021 lê e insere; nada com repasse. Pega privilégio por default do migrador, que alteraria o limite sem passar
 -- pela CLI. Não revoga o que não concedeu: recusa, e a transação inteira volta.
 DO $$
 DECLARE
     v_owner oid := (SELECT relowner FROM pg_class WHERE oid = 'public.application_clients'::regclass);
     v_found text;
 BEGIN
-    WITH objects(relation, selectable, insertable, readable) AS (
+    WITH objects(relation, selectable, insertable, readable, writable) AS (
         VALUES
             ('public.api_resources'::regclass, true,
              ARRAY['id', 'realm_id', 'resource_key', 'environment', 'audience_uri'],
-             ARRAY['id', 'realm_id', 'resource_key', 'environment', 'audience_uri']),
+             ARRAY['id', 'realm_id', 'resource_key', 'environment', 'audience_uri'], ARRAY[]::text[]),
             ('public.api_resource_registrations'::regclass, false, ARRAY['realm_id', 'resource_id', 'correlation'],
-             ARRAY[]::text[]),
+             ARRAY[]::text[], ARRAY[]::text[]),
             ('public.api_resource_scopes'::regclass, true, ARRAY['realm_id', 'resource_id', 'scope', 'correlation'],
-             ARRAY[]::text[]),
+             ARRAY[]::text[], ARRAY[]::text[]),
             ('public.client_scope_sets'::regclass, true,
              ARRAY['realm_id', 'application_id', 'client_id', 'resource_id', 'changed', 'correlation'],
-             ARRAY['id', 'realm_id', 'application_id', 'client_id', 'resource_id']),
+             ARRAY['id', 'realm_id', 'application_id', 'client_id', 'resource_id', 'refresh_enabled'],
+             ARRAY['realm_id', 'application_id', 'client_id', 'resource_id', 'changed', 'refresh_enabled',
+                   'actor_role', 'connection_role', 'correlation']),
             ('public.client_scope_set_items'::regclass, true, ARRAY['set_id', 'realm_id', 'resource_id', 'scope'],
-             ARRAY['set_id', 'realm_id', 'resource_id', 'scope']),
+             ARRAY['set_id', 'realm_id', 'resource_id', 'scope'], ARRAY['set_id', 'realm_id', 'resource_id', 'scope']),
             (pg_get_serial_sequence('public.client_scope_sets', 'id')::regclass, false, ARRAY[]::text[],
-             ARRAY[]::text[])
+             ARRAY[]::text[], ARRAY[]::text[])
     ),
     granted(relation, column_name, grantee, privilege, grantable) AS (
         SELECT o.relation, NULL::name, a.grantee, a.privilege_type, a.is_grantable
@@ -164,7 +166,9 @@ BEGIN
                    WHEN 'idp_operator' THEN
                        CASE WHEN g.column_name IS NULL THEN g.privilege = 'SELECT' AND o.selectable
                             ELSE g.privilege = 'INSERT' AND g.column_name::text = ANY (o.insertable) END
-                   WHEN 'idp_api_owner' THEN g.privilege = 'SELECT' AND g.column_name::text = ANY (o.readable)
+                   WHEN 'idp_api_owner' THEN
+                       CASE g.privilege WHEN 'SELECT' THEN g.column_name::text = ANY (o.readable)
+                                        WHEN 'INSERT' THEN g.column_name::text = ANY (o.writable) END
                END, false)
     )
     SELECT string_agg(item, '; ' ORDER BY item) INTO v_found FROM problems;

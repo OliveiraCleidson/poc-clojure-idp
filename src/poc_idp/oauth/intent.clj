@@ -1,7 +1,8 @@
 (ns poc-idp.oauth.intent
   "Persistência da intenção de autorização, da prova de cada etapa e da decisão (RES-05 a RES-07, OAuth-04 a
-  OAuth-06), pelas funções da V017. Cookie, prova, sessão e código chegam opacos do chamador e vão ao banco só como
-  digest. Não gera nenhum deles, não autentica, não cria sessão e não responde HTTP."
+  OAuth-06), pelas funções da V017 e, no consentimento e na decisão, pelas _v2. Cookie, prova, sessão e código chegam
+  opacos do chamador e vão ao banco só como digest. Não gera nenhum deles, não autentica, não cria sessão e não responde
+  HTTP."
   (:require [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs]
             [poc-idp.db :as db])
@@ -58,26 +59,31 @@
     unavailable))
 
 (defn- prepare!
+  "Com sessão é o consentimento, que tem função própria e a coluna intent_refresh_enabled a mais."
   [ds realm-id intent-id cookie-hash proof-hash session-hash]
-  (let [row (call! ds [(str "SELECT intent_status, intent_realm_name, intent_subject_name, intent_application_name, "
+  (let [[extra-column function] (if session-hash
+                                  [", intent_refresh_enabled" "prepare_oauth_consent_v2"]
+                                  ["" "prepare_oauth_intent"])
+        row (call! ds [(str "SELECT intent_status, intent_realm_name, intent_subject_name, intent_application_name, "
                             "intent_client, intent_api_name, intent_environment, intent_audience, intent_scopes, "
-                            "intent_openid, intent_redirect_uri, intent_expires_at FROM idp_api.prepare_oauth_intent("
-                            "?::uuid, ?::uuid, ?::bytea, ?::bytea, ?::bytea)")
+                            "intent_openid, intent_redirect_uri, intent_expires_at" extra-column
+                            " FROM idp_api." function "(?::uuid, ?::uuid, ?::bytea, ?::bytea, ?::bytea)")
                        realm-id intent-id cookie-hash proof-hash session-hash])]
     (if (= "ok" (:intent_status row))
-      {:status :ok
-       :intent-id intent-id
-       :expires-at (.toInstant ^Timestamp (:intent_expires_at row))
-       :realm-name (:intent_realm_name row)
-       :subject-name (:intent_subject_name row)
-       :application-name (:intent_application_name row)
-       :client-id (:intent_client row)
-       :api-name (:intent_api_name row)
-       :environment (:intent_environment row)
-       :audience (:intent_audience row)
-       :scopes (set (.getArray ^Array (:intent_scopes row)))
-       :openid? (:intent_openid row)
-       :registered-redirect-uri (:intent_redirect_uri row)}
+      (cond-> {:status :ok
+               :intent-id intent-id
+               :expires-at (.toInstant ^Timestamp (:intent_expires_at row))
+               :realm-name (:intent_realm_name row)
+               :subject-name (:intent_subject_name row)
+               :application-name (:intent_application_name row)
+               :client-id (:intent_client row)
+               :api-name (:intent_api_name row)
+               :environment (:intent_environment row)
+               :audience (:intent_audience row)
+               :scopes (set (.getArray ^Array (:intent_scopes row)))
+               :openid? (:intent_openid row)
+               :registered-redirect-uri (:intent_redirect_uri row)}
+        (true? (:intent_refresh_enabled row)) (assoc :refresh-enabled? true))
       {:status (status (:intent_status row))})))
 
 (defn prepare-login!
@@ -92,6 +98,7 @@
 
 (defn prepare-consent!
   "Como prepare-login!, vinculando a prova à sessão vigente e ao titular dela, cujo e-mail volta em :subject-name.
+  :refresh-enabled? true só aparece quando o banco devolve esse booleano; nos demais casos a chave não existe.
   Também recusa com {:status :session-invalid} ou {:status :access-denied}."
   [ds realm-id {:keys [intent-id cookie proof session]}]
   (let [cookie-hash (digest cookie)
@@ -129,7 +136,7 @@
           (let [row (jdbc/execute-one!
                      tx
                      [(str "SELECT decision_status, decision_client, decision_redirect_uri, decision_state "
-                           "FROM idp_api.decide_oauth_intent("
+                           "FROM idp_api.decide_oauth_consent_v2("
                            "?::uuid, ?::uuid, ?::bytea, ?::bytea, ?::bytea, ?::boolean, ?::bytea)")
                       realm-id intent-id cookie-hash proof-hash session-hash approve? code-hash]
                      rows)
@@ -147,7 +154,10 @@
 
   {:status :approved :client-id :redirect-uri :state}: o chamador relê o cliente em tx, confere o destino e só então
   confirma; lançar antes disso desfaz a decisão e preserva a prova. Depois do commit a decisão é terminal e o código
-  não é reemitido. Recusas, sem destino: :session-changed, :session-invalid, :access-denied ou :unavailable."
+  não é reemitido. Recusas, sem destino: :session-changed, :session-invalid, :access-denied ou :unavailable.
+
+  {:status :consent-changed}, também sem destino: a prova vale, mas a versão apresentada divergiu ou falta. O chamador
+  confirma tx, para a prova antiga ficar invalidada sem decisão nem código, e reapresenta o pedido."
   [tx realm-id browser code]
   (let [code-hash (or (digest code)
                       (throw (ex-info "Código fora do formato" {:code :invalid-authorization-code})))]
@@ -155,6 +165,6 @@
 
 (defn deny!
   "Recusa terminal, sem consentimento nem código, com as mesmas exigências, o mesmo contrato de transação e o mesmo
-  retorno de approve!, com :status :denied."
+  retorno de approve!, com :status :denied e sem :consent-changed."
   [tx realm-id browser]
   (decide! tx realm-id browser false nil))

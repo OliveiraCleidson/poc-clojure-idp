@@ -1,8 +1,8 @@
-# Entrada HTTP da troca do código (OAuth-07, parcial)
+# Entrada HTTP do endpoint de token (OAuth-07, parcial)
 
-`POST /realms/<uuid>/token` troca um código de autorização por token, com PKCE S256, para o cliente público e para o [confidencial](oauth-confidencial.md), que se autentica por `client_secret_basic`. `poc-idp.server.token-endpoint` lê o pedido, decide CORS e traduz o resultado. Quem resgata o código e monta a resposta é `poc-idp.oauth.exchange/exchange!`; quem assina é o `issue!` de `poc-idp.oauth.signing/signer`.
+`POST /realms/<uuid>/token` troca um código de autorização por token, com PKCE S256, para o cliente público e para o [confidencial](oauth-confidencial.md), que se autentica por `client_secret_basic`. A mesma rota [gira o refresh token](#giro-do-refresh-token) do confidencial. `poc-idp.server.token-endpoint` lê o pedido, decide CORS e traduz o resultado. Quem resgata o código e monta a resposta é `poc-idp.oauth.exchange/exchange!`; quem assina é o `issue!` de `poc-idp.oauth.signing/signer`.
 
-**Estado.** Conferido por testes sobre o handler Ring e o PostgreSQL, do `authorize` ao token (`oauth_emission_test.clj`, foco `--oauth-emission-tests`); o confidencial, do código ao token (`oauth_confidential_token_test.clj`, foco `--oauth-confidential-token-tests`). Exige o esquema V020 e a matriz reaplicada. Não há prova em navegador, com TLS real ou dessa jornada por HTTP na rede. Sem `IDP_SIGNING_KEYS_DIR` toda troca válida responde 503 e nenhum código é consumido.
+**Estado.** Conferido por testes sobre o handler Ring e o PostgreSQL, do `authorize` ao token (`oauth_emission_test.clj`, foco `--oauth-emission-tests`); o confidencial, do código ao token (`oauth_confidential_token_test.clj`, foco `--oauth-confidential-token-tests`). O servidor atual exige o esquema V022 e a matriz reaplicada. As referências de teste deste parágrafo não cobrem o giro. Não há prova em navegador, com TLS real ou dessa jornada por HTTP na rede. Sem `IDP_SIGNING_KEYS_DIR` toda troca válida responde 503 e nenhum código é consumido.
 
 ## Configuração
 
@@ -26,18 +26,32 @@ A recusa é a mesma em todos os casos e não registra caminho, conteúdo, `:reas
 | sem query string, nem vazia | 400 `invalid_request` |
 | `application/x-www-form-urlencoded`, sem charset ou com UTF-8 | 400 `invalid_request` |
 | corpo de até 8192 bytes, lido uma vez | 413 `invalid_request` |
-| todo trecho `nome=valor`, percent-encoding e UTF-8 válidos, nenhum nome repetido, conhecido ou não | 400 `invalid_request` |
+| percent-encoding e UTF-8 válidos, nenhum nome repetido, conhecido ou não | 400 `invalid_request` |
 
-Parâmetro vazio vale como omitido (RFC 6749 §3.2), inclusive `client_secret`. Um desconhecido presente uma vez é ignorado. As conferências seguem a ordem da tabela; depois vêm a origem (abaixo) e os campos:
+Trecho vazio (`&` no começo, no fim ou dobrado) é ignorado e nome sem `=` tem valor vazio; o nome repetido é conferido já decodificado, antes de vazios e desconhecidos saírem. Essa leitura é só de `/token`: os formulários das telas do `authorize` continuam exigindo `nome=valor` em todo trecho. Parâmetro vazio vale como omitido (RFC 6749 §3.2), inclusive `client_secret`. Um desconhecido presente uma vez é ignorado. As conferências seguem a ordem da tabela; depois vêm a origem (abaixo) e os campos:
 
 | Campo | Regra | Recusa (400) |
 | --- | --- | --- |
 | `client_secret`, `client_assertion`, `client_assertion_type` | ausentes | sem `Basic`: `invalid_client`; com `Basic`: `invalid_request` |
-| `grant_type` | `authorization_code` | ausente: `invalid_request`; outro: `unsupported_grant_type` |
+| `grant_type` | `authorization_code`, ou `refresh_token` pelas regras do [giro](#giro-do-refresh-token) | ausente: `invalid_request`; outro: `unsupported_grant_type` |
 | `client_id` | sem `Basic`: UUID em minúsculas, como no `authorize`; com `Basic`: ausente ou igual ao dele | `invalid_request` |
 | `redirect_uri` | literal, a troca compara | `invalid_request` se ausente |
 | `code`, `code_verifier` | a troca confere | `invalid_request` se ausentes |
 | `resource` | opcional, literal | decidido pela troca |
+
+## Giro do refresh token
+
+`grant_type=refresh_token` segue a leitura do cabeçalho, da query, do tipo, do limite e do corpo da tabela acima. Depois vêm as conferências próprias, nesta ordem. O comportamento da família está no [guia da renovação](oauth-renovacao.md).
+
+| Condição | Status e `error` |
+| --- | --- |
+| `Origin` presente | 400 `invalid_request` |
+| `Basic` com `client_id` diferente ou com credencial no corpo | 400 `invalid_request` |
+| credencial no corpo sem `Basic` | 400 `invalid_client` |
+| sem `Basic` | 401 `invalid_client`, desafio `Basic` |
+| sem `refresh_token` | 400 `invalid_request` |
+
+`resource` e `scope` são opcionais. Quem os julga é o banco, depois de reconhecer um reuso. O giro não exige `redirect_uri`, `code` nem `code_verifier`, não tem CORS e não devolve `id_token`.
 
 ## Cabeçalho `Authorization`
 
@@ -53,7 +67,7 @@ O cliente confidencial se autentica por `client_secret_basic` (RFC 6749 §2.3.1)
 
 Nenhuma dessas recusas lê o cadastro, consulta o assinador ou resgata o código. O desafio é uma constante: esquema, credencial, parâmetro e valor bruto nunca voltam nem vão ao log. O `realm` do desafio é o do HTTP (RFC 7235), fixo, e não o realm da rota.
 
-Do segredo só o SHA-256 do texto ASCII segue para o resgate, como `:secret-hash`; o texto não sai da leitura do cabeçalho. O assinador não recebe nem o segredo nem o digest, e o resgate só envia o digest depois de conferir que a conexão não registra parâmetros.
+Do segredo só o SHA-256 do texto ASCII segue para o resgate, como `:secret-hash`; o texto não sai da leitura do cabeçalho. O assinador não recebe nem o segredo nem o digest, e o resgate e o giro só enviam o digest depois de conferir que a conexão não registra parâmetros.
 
 Com `Basic`, o corpo não pode trazer outra credencial nem um `client_id` diferente (RFC 6749 §2.3 e §5.2: `invalid_request`). `client_secret` vazio vale como omitido.
 
@@ -91,12 +105,16 @@ Sempre `Content-Type: application/json`, `Cache-Control: no-store`, `Pragma: no-
 | `{:status :invalid-grant}` | 400 `invalid_grant` |
 | `{:status :invalid-target}` | 400 `invalid_target` |
 | `{:status :invalid-client}` | 401 `invalid_client`, `WWW-Authenticate: Basic realm="poc-idp"` |
-| `IDP_PUBLIC_ORIGIN` não HTTPS, ou realm sem chave | 503 `temporarily_unavailable`, troca não chamada |
+| `{:status :invalid-scope}`, só no giro | 400 `invalid_scope` |
+| troca do código com `IDP_PUBLIC_ORIGIN` não HTTPS ou realm sem chave | 503 `temporarily_unavailable`, troca não chamada |
+| giro de geração viva nas mesmas condições | 503 `temporarily_unavailable`, giro desfeito |
 | exceção, `Error` que não seja da JVM, ou `:status` desconhecido | 503 `temporarily_unavailable` |
 
 `temporarily_unavailable` não está na lista do RFC 6749 §5.2, a do endpoint de token; o nome vem do §4.1.2.1, o da autorização.
 
 Um 503 por exceção **depois** de chamar a troca não diz se o código foi gasto. O cliente não deve repetir o mesmo código: a repetição de um resgate concluído revoga (ver o [resgate](oauth-resgate.md)). Deve recomeçar a autorização.
+
+No giro, o cliente também não deve reenviar o mesmo refresh token depois de um 503 ou sem confirmação. O giro pode ter sido confirmado, e o reenvio conta como [reuso](oauth-renovacao.md#reuso-e-revogação).
 
 ## Falhas que são `Error`
 
@@ -116,8 +134,8 @@ O que escapa da aplicação chega ao Jetty, cuja página padrão (11.0.21) traz 
 | `(token-endpoint/handle deps realm-id request correlation)` | resposta Ring, sem `x-correlation-id`, que o servidor acrescenta |
 | `deps` | `:ds :origin :signer-for :exchange! :same-origin? :form-type? :max-body-bytes` |
 | `(signer-for realm-id)` | o `issue!` do realm, ou `nil` sem chave configurada |
-| `(exchange! ds realm-id grant issue!)` | `{:status :ok :body json}`, `{:status :invalid-grant}`, `{:status :invalid-target}` ou `{:status :invalid-client}` |
-| `grant` | `{:client-id UUID :redirect-uri :code :code-verifier :resource}`; `:resource` `nil` se ausente; com `Basic`, também `:secret-hash` (32 bytes) |
+| `(exchange! ds realm-id grant issue!)` | `{:status :ok :body json}`, `{:status :invalid-grant}`, `{:status :invalid-target}`, `{:status :invalid-scope}` ou `{:status :invalid-client}` |
+| `grant` | `{:client-id UUID :redirect-uri :code :code-verifier :resource}`; `:resource` `nil` se ausente; com `Basic`, também `:secret-hash` (32 bytes). No giro, `{:grant-type :refresh-token :refresh-token :resource :scope :correlation :client-id :secret-hash}` |
 
 O `deps` é montado a cada pedido em `server.clj`.
 
@@ -131,7 +149,7 @@ Não há limite de taxa, inclusive para tentativas de segredo, `client_credentia
 
 ## Desligar e retirar
 
-Para desligar sem mudar código, remover `IDP_SIGNING_KEYS_DIR` e reiniciar todas as réplicas: a troca responde 503 sem consumir o código, e a [descoberta e o JWKS](oauth-descoberta.md) respondem 404. O `authorize` continua entregando códigos, que vencem sem uso. Tokens já emitidos valem até `exp` para quem só confere a assinatura com o JWKS em cache.
+Para desligar sem mudar código, remover `IDP_SIGNING_KEYS_DIR` e reiniciar todas as réplicas: a troca responde 503 sem consumir o código, o giro de uma geração viva responde 503 sem consumi-la e um reuso continua revogando. A [descoberta e o JWKS](oauth-descoberta.md) respondem 404. O `authorize` continua entregando códigos, que vencem sem uso. Tokens já emitidos valem até `exp` para quem só confere a assinatura com o JWKS em cache.
 
 Para voltar o servidor anterior, que não autentica cliente, mantendo a V020, [suspender antes os confidenciais](oauth-confidencial.md#recuo-do-servidor-mantendo-a-v020).
 

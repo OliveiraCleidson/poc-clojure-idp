@@ -49,8 +49,11 @@ BEGIN
                                        'finish_password_recovery')
                         THEN ARRAY['idp_recovery_issuer']::name[]
                     WHEN p.proname IN ('retry_invitation_delivery', 'add_oauth_client_credential',
-                                       'retire_oauth_client_credential') THEN ARRAY['idp_operator']::name[]
-                    WHEN p.proname IN ('oauth_scope_mark', 'oauth_grant_eligible', 'redeem_oauth_code_core')
+                                       'retire_oauth_client_credential', 'set_client_refresh')
+                        THEN ARRAY['idp_operator']::name[]
+                    WHEN p.proname IN ('oauth_scope_mark', 'oauth_grant_eligible', 'redeem_oauth_code_core',
+                                       'prepare_oauth_consent_core', 'decide_oauth_consent_core',
+                                       'oauth_refresh_policy')
                         THEN ARRAY[]::name[]
                     ELSE ARRAY(SELECT r.rolname FROM pg_roles r
                                WHERE r.rolname::text = v_runtime AND r.rolcanlogin AND r.rolname <> 'idp_operator') END
@@ -78,7 +81,15 @@ BEGIN
                 ('redeem_oauth_code_core', 'uuid, uuid, text, bytea, text, text'),
                 ('redeem_oauth_code_v2', 'uuid, uuid, bytea, text, bytea, text, text'),
                 ('add_oauth_client_credential', 'uuid, uuid, uuid, bytea, uuid'),
-                ('retire_oauth_client_credential', 'uuid, uuid, uuid, uuid'))
+                ('retire_oauth_client_credential', 'uuid, uuid, uuid, uuid'),
+                ('set_client_refresh', 'uuid, uuid, uuid, uuid, boolean, bigint, uuid'),
+                ('prepare_oauth_consent_core', 'uuid, uuid, bytea, bytea, bytea, boolean'),
+                ('decide_oauth_consent_core', 'uuid, uuid, bytea, bytea, bytea, boolean, bytea, boolean'),
+                ('prepare_oauth_consent_v2', 'uuid, uuid, bytea, bytea, bytea'),
+                ('decide_oauth_consent_v2', 'uuid, uuid, bytea, bytea, bytea, boolean, bytea'),
+                ('oauth_refresh_policy', 'uuid, uuid'),
+                ('redeem_oauth_code_v3', 'uuid, uuid, bytea, text, bytea, text, text, bytea'),
+                ('rotate_oauth_refresh', 'uuid, uuid, bytea, bytea, bytea, text, text[], uuid'))
     ),
     allowed(item) AS (
         SELECT format('%s.%s:%s', t, c, 'SELECT') FROM (VALUES
@@ -101,14 +112,17 @@ BEGIN
             ('oauth_client_credentials', ARRAY['id', 'realm_id', 'application_id', 'client_id', 'slot',
                                                'secret_hash', 'retired_at']),
             ('api_resources', ARRAY['id', 'realm_id', 'resource_key', 'environment', 'audience_uri']),
-            ('client_scope_sets', ARRAY['id', 'realm_id', 'application_id', 'client_id', 'resource_id']),
+            ('client_scope_sets', ARRAY['id', 'realm_id', 'application_id', 'client_id', 'resource_id',
+                                        'refresh_enabled']),
             ('client_scope_set_items', ARRAY['set_id', 'realm_id', 'resource_id', 'scope']),
             ('oauth_intents', ARRAY['id', 'realm_id', 'application_id', 'client_id', 'resource_id', 'redirect_uri',
                                     'state', 'openid', 'scopes', 'cookie_hash', 'expires_at', 'step', 'proof_hash',
-                                    'session_hash', 'user_id', 'decision', 'nonce', 'code_challenge']),
+                                    'session_hash', 'user_id', 'decision', 'nonce', 'code_challenge',
+                                    'presented_scope_mark']),
             ('oauth_consents', ARRAY['intent_id', 'realm_id', 'user_id', 'session_hash', 'access_mark', 'scope_mark',
-                                     'code_hash', 'code_expires_at']),
-            ('oauth_redemptions', ARRAY['intent_id', 'issuance_id', 'revoked_at', 'redeemed_at']))
+                                     'code_hash', 'code_expires_at', 'refresh_authorized']),
+            ('oauth_redemptions', ARRAY['intent_id', 'issuance_id', 'revoked_at', 'redeemed_at']),
+            ('oauth_refresh_generations', ARRAY['intent_id', 'generation', 'digest', 'used_at']))
             AS s(t, cs), unnest(cs) AS c
         UNION ALL SELECT 'application_access_events.' || c || ':INSERT'
           FROM unnest(ARRAY['realm_id', 'application_id', 'user_id', 'action', 'changed', 'actor_role',
@@ -131,13 +145,23 @@ BEGIN
                             'openid', 'nonce', 'code_challenge', 'scopes', 'cookie_hash', 'created_at',
                             'expires_at']) AS c
         UNION ALL SELECT 'oauth_intents.' || c || ':UPDATE'
-          FROM unnest(ARRAY['step', 'proof_hash', 'session_hash', 'user_id', 'decision', 'decided_at']) AS c
+          FROM unnest(ARRAY['step', 'proof_hash', 'session_hash', 'user_id', 'decision', 'decided_at',
+                            'presented_scope_mark']) AS c
         UNION ALL SELECT 'oauth_consents.' || c || ':INSERT'
           FROM unnest(ARRAY['intent_id', 'realm_id', 'user_id', 'session_hash', 'access_mark', 'scope_mark',
-                            'code_hash', 'code_expires_at', 'approved_at']) AS c
+                            'code_hash', 'code_expires_at', 'approved_at', 'refresh_authorized']) AS c
+        UNION ALL SELECT 'client_scope_sets.' || c || ':INSERT'
+          FROM unnest(ARRAY['realm_id', 'application_id', 'client_id', 'resource_id', 'changed', 'refresh_enabled',
+                            'actor_role', 'connection_role', 'correlation']) AS c
+        UNION ALL SELECT 'client_scope_set_items.' || c || ':INSERT'
+          FROM unnest(ARRAY['set_id', 'realm_id', 'resource_id', 'scope']) AS c
         UNION ALL SELECT 'oauth_redemptions.' || c || ':INSERT'
           FROM unnest(ARRAY['intent_id', 'realm_id', 'redeemed_at']) AS c
         UNION ALL SELECT 'oauth_redemptions.revoked_at:UPDATE'
+        UNION ALL SELECT 'oauth_refresh_generations.' || c || ':INSERT'
+          FROM unnest(ARRAY['intent_id', 'generation', 'digest', 'issuance_id', 'issued_at']) AS c
+        UNION ALL SELECT 'oauth_refresh_generations.' || c || ':UPDATE'
+          FROM unnest(ARRAY['used_at', 'reused_at', 'reuse_correlation']) AS c
         UNION ALL SELECT 'oauth_grant_revocations.' || c || ':INSERT'
           FROM unnest(ARRAY['intent_id', 'realm_id', 'user_id', 'reason', 'changed', 'correlation',
                             'occurred_at']) AS c
@@ -159,7 +183,7 @@ BEGIN
                              'applications', 'invitation_deliveries', 'password_recoveries', 'application_clients',
                              'api_resources', 'client_scope_sets', 'client_scope_set_items',
                              'oauth_intents', 'oauth_consents', 'oauth_redemptions', 'oauth_grant_revocations',
-                             'oauth_client_credentials')
+                             'oauth_client_credentials', 'oauth_refresh_generations')
     ),
     -- Serviço: os logins da API, o provisionador e quem os recebe por vínculo. Superusuários e o migrador são a
     -- manutenção confiável.
@@ -288,10 +312,13 @@ BEGIN
                           AND pg_has_role(r.oid, g.oid, 'MEMBER'))
         -- A leitura do cliente (V016) é só do runtime configurado: nenhum outro login a alcança, por herança ou SET ROLE,
         -- e ela não se soma à autoridade de outro serviço. Superusuários e o migrador são a manutenção confiável.
-        -- A intenção (V017), o resgate (V018, V020) e as concessões (V019) seguem a mesma regra.
+        -- A intenção (V017, V021), o resgate (V018, V020, V022), as concessões (V019) e a rotação (V022) seguem a mesma
+        -- regra.
         UNION ALL SELECT DISTINCT CASE p.proname WHEN 'read_oauth_client' THEN 'leitura OAuth'
                                                  WHEN 'redeem_oauth_code' THEN 'resgate OAuth'
                                                  WHEN 'redeem_oauth_code_v2' THEN 'resgate OAuth'
+                                                 WHEN 'redeem_oauth_code_v3' THEN 'resgate OAuth'
+                                                 WHEN 'rotate_oauth_refresh' THEN 'refresh OAuth'
                                                  WHEN 'list_oauth_grants' THEN 'concessão OAuth'
                                                  WHEN 'revoke_oauth_grant' THEN 'concessão OAuth'
                                                  ELSE 'intenção OAuth' END
@@ -301,7 +328,9 @@ BEGIN
          WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
            AND p.proname IN ('read_oauth_client', 'open_oauth_intent', 'prepare_oauth_intent',
                              'consume_oauth_login_proof', 'decide_oauth_intent', 'redeem_oauth_code',
-                             'list_oauth_grants', 'revoke_oauth_grant', 'redeem_oauth_code_v2')
+                             'list_oauth_grants', 'revoke_oauth_grant', 'redeem_oauth_code_v2',
+                             'prepare_oauth_consent_v2', 'decide_oauth_consent_v2', 'redeem_oauth_code_v3',
+                             'rotate_oauth_refresh')
            AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
                 OR EXISTS (SELECT 1 FROM pg_roles g
                             WHERE g.rolname IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
@@ -315,13 +344,23 @@ BEGIN
            AND EXISTS (SELECT 1 FROM pg_roles g
                         WHERE g.rolname::text IN (v_runtime, 'idp_mailer', 'idp_recovery_issuer')
                           AND pg_has_role(r.oid, g.oid, 'MEMBER'))
-        -- Intenção, consentimento (V017), resgate (V018) e auditoria da concessão (V019): nenhum serviço nem PUBLIC
-        -- acessa as tabelas.
+        -- A política de refresh (V021) é do operador, como a gestão de credencial.
+        UNION ALL SELECT DISTINCT 'política de refresh: gestão ao alcance de ' || r.rolname FROM pg_roles r
+          JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+          JOIN pg_proc p ON p.pronamespace = v_schema AND has_function_privilege(held.oid, p.oid, 'EXECUTE')
+         WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+           AND p.proname = 'set_client_refresh'
+           AND EXISTS (SELECT 1 FROM pg_roles g
+                        WHERE g.rolname::text IN (v_runtime, 'idp_mailer', 'idp_recovery_issuer')
+                          AND pg_has_role(r.oid, g.oid, 'MEMBER'))
+        -- Intenção, consentimento (V017), resgate (V018), auditoria da concessão (V019) e gerações do refresh (V022):
+        -- nenhum serviço nem PUBLIC acessa as tabelas.
         UNION ALL SELECT DISTINCT t.label || ': acesso direto de ' || q.label
           FROM queue_reach q CROSS JOIN (VALUES ('intenção OAuth', to_regclass('public.oauth_intents')),
                                                 ('intenção OAuth', to_regclass('public.oauth_consents')),
                                                 ('resgate OAuth', to_regclass('public.oauth_redemptions')),
-                                                ('concessão OAuth', to_regclass('public.oauth_grant_revocations')))
+                                                ('concessão OAuth', to_regclass('public.oauth_grant_revocations')),
+                                                ('refresh OAuth', to_regclass('public.oauth_refresh_generations')))
                AS t(label, relation)
          WHERE t.relation IS NOT NULL
            AND (has_any_column_privilege(q.held, t.relation, 'SELECT, INSERT, UPDATE, REFERENCES')
@@ -349,7 +388,9 @@ BEGIN
                                                 ('oauth_grant_revocations',
                                                  to_regclass('public.oauth_grant_revocations')),
                                                 ('oauth_client_credentials',
-                                                 to_regclass('public.oauth_client_credentials')))
+                                                 to_regclass('public.oauth_client_credentials')),
+                                                ('oauth_refresh_generations',
+                                                 to_regclass('public.oauth_refresh_generations')))
                AS t(name, relation)
          WHERE pg_has_role(v_owner, held.oid, 'MEMBER') AND has_table_privilege(held.oid, t.relation, v_maintain)
         -- Cliente (V008): o runtime o lê só pela função; nem direto, nem por coluna, PUBLIC, herança ou SET ROLE.

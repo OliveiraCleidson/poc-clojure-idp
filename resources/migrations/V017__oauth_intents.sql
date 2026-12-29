@@ -412,15 +412,19 @@ BEGIN
              ARRAY['id', 'realm_id', 'application_id', 'client_id', 'resource_id', 'redirect_uri', 'state', 'openid',
                    'scopes', 'cookie_hash', 'expires_at', 'step', 'proof_hash', 'session_hash', 'user_id', 'decision',
                    -- V018: o resgate as lê.
-                   'nonce', 'code_challenge'],
+                   'nonce', 'code_challenge',
+                   -- V021: a aprovação a compara.
+                   'presented_scope_mark'],
              ARRAY['realm_id', 'application_id', 'client_id', 'resource_id', 'redirect_uri', 'state', 'openid',
                    'nonce', 'code_challenge', 'scopes', 'cookie_hash', 'created_at', 'expires_at'],
-             ARRAY['step', 'proof_hash', 'session_hash', 'user_id', 'decision', 'decided_at']),
+             ARRAY['step', 'proof_hash', 'session_hash', 'user_id', 'decision', 'decided_at', 'presented_scope_mark']),
             ('public.oauth_consents'::regclass, false,
              ARRAY['intent_id', 'realm_id', 'user_id', 'session_hash', 'access_mark', 'scope_mark', 'code_hash',
-                   'code_expires_at'],
+                   'code_expires_at',
+                   -- V022: a política do refresh a lê.
+                   'refresh_authorized'],
              ARRAY['intent_id', 'realm_id', 'user_id', 'session_hash', 'access_mark', 'scope_mark', 'code_hash',
-                   'code_expires_at', 'approved_at'],
+                   'code_expires_at', 'approved_at', 'refresh_authorized'],
              ARRAY[]::text[])
     ),
     granted(relation, column_name, grantee, privilege, grantable) AS (

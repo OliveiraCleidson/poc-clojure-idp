@@ -453,6 +453,25 @@
                (intent/approve! tx realm-id browser (secret))
                (intent/deny! tx realm-id browser)))))
 
+(defn- pending-state
+  "Da intenção, por consulta independente: se guarda o digest desta prova, a decisão e se há consentimento."
+  [{:keys [intent-id proof]}]
+  (first (it/independent-query
+          (str "SELECT COALESCE(i.proof_hash = ?, FALSE) AS current, i.decision, c.intent_id IS NOT NULL AS consented "
+               "FROM oauth_intents i LEFT JOIN oauth_consents c ON c.intent_id = i.id WHERE i.id = ?")
+          (it/token-hash proof) intent-id)))
+
+(defn- decided-marks
+  "Do consentimento da intenção: se as marcas são as vigentes e se autoriza renovação."
+  [{:keys [intent-id]}]
+  (it/independent-query
+   (str "SELECT c.access_mark = (SELECT max(e.id) FROM application_access_events e "
+        "WHERE e.realm_id = c.realm_id AND e.application_id = o.application_id AND e.user_id = c.user_id) AS access, "
+        "c.scope_mark = (SELECT max(s.id) FROM client_scope_sets s WHERE s.realm_id = c.realm_id "
+        "AND s.client_id = o.client_id AND s.resource_id = o.resource_id) AS scope, c.refresh_authorized AS renewal "
+        "FROM oauth_consents c JOIN oauth_intents o ON o.id = c.intent_id WHERE c.intent_id = ?")
+   intent-id))
+
 (defn- listed? [runtime-ds {:keys [realm-id session]} intent-id]
   (boolean (some #(= intent-id (:grant-id %)) (:grants (grants/list-grants runtime-ds realm-id session)))))
 
@@ -509,7 +528,20 @@
          (testing "a retomada só tira a suspensão"
            (run-guide! "retomar")
            (expect "abertura" :ok (:status (pending! runtime-ds fx)))
-           (expect "decisão pendente" :approved (decide runtime-ds fx consent true))
+           ;; Os escopos foram retirados e repostos: a prova apresentada antes é de outra versão.
+           (check "prova vigente até aqui"
+                  (= {:current true :decision nil :consented false} (pending-state consent)))
+           (expect "versão antiga" :consent-changed (decide runtime-ds fx consent true))
+           (check "prova inutilizada, sem decisão, consentimento ou código"
+                  (= {:current false :decision nil :consented false} (pending-state consent)))
+           (expect "a prova anterior não aprova" :unavailable (decide runtime-ds fx consent true))
+           (expect "nem recusa" :unavailable (decide runtime-ds fx consent false))
+           (let [again (assoc consent :proof (secret))]
+             (expect "nova apresentação" :ok (:status (intent/prepare-consent! runtime-ds realm-id again)))
+             (check "a mesma intenção guarda agora a prova nova" (:current (pending-state again)))
+             (expect "decisão pendente" :approved (decide runtime-ds fx again true))
+             (check "marcas da decisão, sem autorização de renovação"
+                    (= [{:access true :scope true :renewal false}] (decided-marks again))))
            (check "a revogação fica" (revoked? (:intent-id granted)))))
        (finally (run-guide! "retomar"))))))
 

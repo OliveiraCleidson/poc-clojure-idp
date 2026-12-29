@@ -115,6 +115,11 @@
    "SELECT i.id, i.step, encode(i.proof_hash, 'hex') AS proof, encode(i.session_hash, 'hex') AS session, i.user_id, i.decision, c.intent_id AS consent FROM oauth_intents i LEFT JOIN oauth_consents c ON c.intent_id = i.id WHERE i.realm_id = ? ORDER BY i.id"
    realm-id))
 
+(defn- row-of
+  "A linha de stored da intenção deste navegador."
+  [fx {:keys [intent-id]}]
+  (first (filter #(= intent-id (:id %)) (stored fx))))
+
 (defn- consents [{:keys [realm-id]}]
   (:total (first (it/independent-query "SELECT count(*) AS total FROM oauth_consents WHERE realm_id = ?" realm-id))))
 
@@ -272,11 +277,27 @@
           (check "recusa" (= {:status :unavailable} (prepare (fresh browser))))
           (permit! admin-ds fx "cursos:ler"))
         (is (zero? (consents fx)))
-        (is (= :approved (:status (approve! runtime-ds fx browser))))
-        (testing "as marcas são as da decisão, não as da preparação"
-          (is (= [{:access true :scope true}]
-                 (it/independent-query "SELECT c.access_mark = (SELECT max(e.id) FROM application_access_events e WHERE e.realm_id = c.realm_id AND e.user_id = c.user_id) AS access, c.scope_mark = (SELECT max(s.id) FROM client_scope_sets s WHERE s.realm_id = c.realm_id) AS scope FROM oauth_consents c WHERE c.realm_id = ?"
-                                       realm-id)))))
+        (testing "com o escopo de volta a versão é outra: a aprovação da prova anterior pede nova apresentação"
+          (check "prova vigente até aqui" (= (hex (:proof browser)) (:proof (row-of fx browser))))
+          (is (= :consent-changed (:status (approve! runtime-ds fx browser))))
+          (let [row (row-of fx browser)]
+            (check "prova inutilizada, sem decisão, consentimento ou código"
+                   (and (some? row) (not= (hex (:proof browser)) (:proof row)) (nil? (:decision row))
+                        (nil? (:consent row))))
+            (is (zero? (consents fx))))
+          (check "a prova anterior não aprova" (= {:status :unavailable} (approve! runtime-ds fx browser)))
+          (check "nem recusa" (= {:status :unavailable} (deny! runtime-ds fx browser))))
+        (let [again (consent! runtime-ds fx browser session-b)]
+          (check "a mesma intenção guarda agora a prova nova"
+                 (= (hex (:proof again)) (:proof (row-of fx browser))))
+          ;; Só o acesso muda depois da última apresentação: a marca gravada tem de ser a da decisão.
+          (access/revoke! admin-ds realm (str app) (str user-id))
+          (access/grant! admin-ds realm (str app) (str user-id))
+          (is (= :approved (:status (approve! runtime-ds fx again))))
+          (testing "as marcas são as da decisão, não as da preparação, e nada autoriza renovação"
+            (is (= [{:access true :scope true :renewal false}]
+                   (it/independent-query "SELECT c.access_mark = (SELECT max(e.id) FROM application_access_events e WHERE e.realm_id = c.realm_id AND e.user_id = c.user_id) AS access, c.scope_mark = (SELECT max(s.id) FROM client_scope_sets s WHERE s.realm_id = c.realm_id) AS scope, c.refresh_authorized AS renewal FROM oauth_consents c WHERE c.realm_id = ?"
+                                         realm-id))))))
       (testing "realm desativado não abre, não prepara e não decide"
         (let [pending (consent! runtime-ds fx (open! runtime-ds fx) session-b)]
           (realms/set-active! admin-ds realm false)
@@ -600,9 +621,19 @@
 
 ;; A reversão documentada em docs/oauth-intencao.md, como o idp_migrator a executa, precedida do que a V018 exige
 ;; (docs/oauth-resgate.md): a tabela dela referencia o consentimento. Antes dela, a auditoria da V019 referencia o
-;; resgate (docs/oauth-concessoes.md).
+;; resgate (docs/oauth-concessoes.md). Antes de tudo saem as funções da V021; as colunas dela em
+;; client_scope_sets e os gatilhos ficam (reversão da V021 ainda não documentada). Da V022 saem as três funções e as
+;; gerações, que referenciam o resgate; sem CASCADE.
 (def ^:private revert-statements
   ["SET LOCAL ROLE idp_api_owner"
+   "DROP FUNCTION idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
+   "DROP FUNCTION idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"
+   "DROP FUNCTION idp_api.oauth_refresh_policy(uuid, uuid)"
+   "DROP FUNCTION idp_api.decide_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea, boolean, bytea)"
+   "DROP FUNCTION idp_api.prepare_oauth_consent_v2(uuid, uuid, bytea, bytea, bytea)"
+   "DROP FUNCTION idp_api.decide_oauth_consent_core(uuid, uuid, bytea, bytea, bytea, boolean, bytea, boolean)"
+   "DROP FUNCTION idp_api.prepare_oauth_consent_core(uuid, uuid, bytea, bytea, bytea, boolean)"
+   "DROP FUNCTION idp_api.set_client_refresh(uuid, uuid, uuid, uuid, boolean, bigint, uuid)"
    "DROP FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text)"
    "DROP FUNCTION idp_api.decide_oauth_intent(uuid, uuid, bytea, bytea, bytea, boolean, bytea)"
    "DROP FUNCTION idp_api.consume_oauth_login_proof(uuid, uuid, bytea, bytea)"
@@ -614,6 +645,7 @@
    "DROP FUNCTION idp_api.oauth_grant_eligible(uuid, uuid, timestamptz)"
    "RESET ROLE"
    "DROP TABLE public.oauth_grant_revocations"
+   "DROP TABLE public.oauth_refresh_generations"
    "DROP TABLE public.oauth_redemptions"
    "DROP TABLE public.oauth_consents"
    "DROP TABLE public.oauth_intents"])
@@ -678,5 +710,5 @@
           (doseq [statement revert-statements]
             (jdbc/execute! tx [statement]))
           (is (= [{:gone true}]
-                 (d/query tx "SELECT to_regclass('public.oauth_intents') IS NULL AND to_regclass('public.oauth_consents') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace AND (proname LIKE '%oauth\\_intent%' OR proname IN ('consume_oauth_login_proof', 'oauth_scope_mark', 'oauth_grant_eligible', 'list_oauth_grants', 'revoke_oauth_grant'))) AS gone"))))
+                 (d/query tx "SELECT to_regclass('public.oauth_intents') IS NULL AND to_regclass('public.oauth_consents') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace AND (proname LIKE '%oauth\\_intent%' OR proname IN ('consume_oauth_login_proof', 'oauth_scope_mark', 'oauth_grant_eligible', 'list_oauth_grants', 'revoke_oauth_grant', 'decide_oauth_consent_v2', 'prepare_oauth_consent_v2', 'decide_oauth_consent_core', 'prepare_oauth_consent_core', 'set_client_refresh', 'oauth_refresh_policy', 'redeem_oauth_code_v3', 'rotate_oauth_refresh'))) AND to_regclass('public.oauth_refresh_generations') IS NULL AND to_regclass('public.oauth_refresh_generations_live_unique') IS NULL AS gone"))))
         (check "catálogo e dados" (= installed (catalog)))))))

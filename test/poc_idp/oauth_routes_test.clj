@@ -4,6 +4,7 @@
             [clojure.test :refer [deftest is testing]]
             [poc-idp.access :as access]
             [poc-idp.applications :as applications]
+            [poc-idp.auth :as auth]
             [poc-idp.clients :as clients]
             [poc-idp.db :as db]
             [poc-idp.delegation-test :as d]
@@ -12,6 +13,7 @@
             [poc-idp.oauth.redemption :as redemption]
             [poc-idp.resources :as resources]
             [next.jdbc :as jdbc]
+            [next.jdbc.result-set :as rs]
             [poc-idp.server :as server])
   (:import [java.io ByteArrayInputStream StringWriter]
            [java.net URLDecoder URLEncoder]
@@ -521,6 +523,37 @@
             (holds (str/includes? (:log response) "correlation"))
             (holds (not (str/includes? (str (:log response) (:body response)) sentinel)))))))))
 
+(deftest an-outdated-approval-goes-back-to-the-request-own-get
+  (let [calls (atom 0)
+        outcome (atom nil)
+        realm "00000000-0000-4000-8000-000000000001"
+        path (str "/realms/" realm "/authorize/00000000-0000-4000-8000-000000000002")
+        app (server/handler nil origin true)
+        post (fn [fields]
+               (send! app (form-request (str path "/decision") fields (cookie-header realm "synthetic" "synthetic"))))
+        fields {"decision" "allow" "proof" "prova-sintetica"}]
+    (with-redefs [authorization/decide! (fn [& _] (swap! calls inc) @outcome)]
+      (testing "o Location é só o caminho do pedido, mesmo que o resultado traga mais"
+        (reset! outcome {:outcome :consent-changed :location "https://outro.example.test/cb" :code "codigo-sintetico"
+                         :proof "prova-nova-sintetica"})
+        (let [response (post fields)]
+          (holds (= 303 (:status response)))
+          (holds (= {"location" path "cache-control" "no-store" "referrer-policy" "no-referrer"}
+                    (select-keys (:headers response) ["location" "cache-control" "referrer-policy" "set-cookie"])))
+          (holds (= "" (:body response)))))
+      (testing "a marca mandada pelo navegador não chega ao caso de uso"
+        (let [before @calls]
+          (holds (local? (post (assoc fields "consent_changed" "1"))))
+          (holds (= before @calls))))
+      (testing "recusa local continua sem Location"
+        (reset! outcome {:outcome :local :reason :consent-changed})
+        (holds (local? (post fields))))
+      (testing "o retorno ao cliente continua saindo do resultado"
+        (reset! outcome {:outcome :redirect :location "https://app.example.test/cb?error=access_denied"})
+        (let [response (post (assoc fields "decision" "deny"))]
+          (holds (= 303 (:status response)))
+          (holds (= "https://app.example.test/cb?error=access_denied" (get-in response [:headers "location"]))))))))
+
 (defn- login-attempts [realm-id]
   (:n (first (it/independent-query "SELECT COALESCE(sum(attempts), 0) AS n FROM login_attempts WHERE realm_id = ?"
                                    realm-id))))
@@ -646,3 +679,241 @@
     ;; A mensagem de uma falha do banco pode citar a linha: só a classe vai ao relatório.
     (catch Exception exception
       (is false (str "exceção " (.getName (class exception)))))))
+
+;; --- renovação ligada ou mudada entre a tela e a aprovação -------------------
+
+;; Handler Ring e PostgreSQL reais, sem substituição. Dependem da função de política e das _v2 (ver o relatório) e do
+;; aviso da tela de decisão. Cada afirmação leva ao relatório só o texto dela.
+
+(def ^:private confidential-redirect "https://confidential.example.test/callback?keep=1")
+
+(defn- confidential!
+  "O fixture com um cliente confidencial na aplicação Lena, com os mesmos escopos. Sem credencial: nada troca código."
+  [admin-ds runtime-ds]
+  (let [{:keys [realm realm-id lena-app tokens] :as fx} (fixture! admin-ds runtime-ds)
+        client (str (:id (clients/create-confidential! admin-ds realm lena-app confidential-redirect)))
+        resource (:id (first (it/independent-query
+                              "SELECT id FROM api_resources WHERE realm_id = ? AND audience_uri = ?"
+                              realm-id audience)))
+        world (assoc fx :admin-ds admin-ds :runtime-ds runtime-ds :client client :resource resource
+                     :session (first tokens) :handler (server/handler runtime-ds origin true))]
+    (resources/set-client-scopes! admin-ds realm lena-app client (str resource) ["pedidos:ler" "pedidos:escrever"])
+    world))
+
+(defn- with-confidential
+  "Roda run sobre um fixture novo. De uma exceção só a classe vai ao relatório: a mensagem pode citar a linha."
+  [run]
+  (try
+    (with-open [admin-ds (db/datasource :admin)
+                runtime-ds (db/datasource :runtime)]
+      (run (confidential! admin-ds runtime-ds)))
+    (catch Exception exception
+      (is false (str "exceção " (.getName (class exception)))))))
+
+(defn- latest-mark
+  "A versão vigente do vínculo confidencial."
+  [{:keys [realm-id client resource]}]
+  (:mark (first (it/independent-query
+                 (str "SELECT max(id) AS mark FROM client_scope_sets "
+                      "WHERE realm_id = ? AND client_id = ? AND resource_id = ?")
+                 realm-id (parse-uuid client) resource))))
+
+(defn- set-refresh!
+  "O comando de política pelo operador, sob a trava do realm. Ligar leva a marca vigente; desligar, NULL.
+  true quando o comando gravou uma versão com o valor pedido."
+  [{:keys [admin-ds realm-id lena-app client resource] :as world} enabled]
+  (let [row (jdbc/with-transaction [tx admin-ds {:isolation :read-committed}]
+              (auth/lock-realm! tx realm-id)
+              (jdbc/execute-one!
+               tx
+               [(str "SELECT policy_status, refresh_enabled FROM idp_api.set_client_refresh("
+                     "?::uuid, ?::uuid, ?::uuid, ?::uuid, ?::boolean, ?::bigint, ?::uuid)")
+                realm-id (parse-uuid lena-app) (parse-uuid client) resource enabled
+                (when enabled (latest-mark world)) (UUID/randomUUID)]
+               {:builder-fn rs/as-unqualified-lower-maps}))]
+    (= ["ok" enabled] [(:policy_status row) (:refresh_enabled row)])))
+
+(defn- same-scopes!
+  "set-scopes com o conjunto idêntico: versão nova, mesmos escopos, renovação desligada."
+  [{:keys [admin-ds realm lena-app client resource]}]
+  (resources/set-client-scopes! admin-ds realm lena-app client (str resource) ["pedidos:ler" "pedidos:escrever"]))
+
+(defn- request! [{:keys [handler realm client]}]
+  (open! handler realm client confidential-redirect nil))
+
+(defn- view [{:keys [handler realm session]} intent]
+  (internal-get handler realm intent {:cookie (:cookie intent) :session session} "idp.example.test"))
+
+(defn- answer
+  ([world intent decision proof] (answer world (:handler world) origin intent decision proof))
+  ([{:keys [realm session]} handler public-origin intent decision proof]
+   (post-form handler realm intent {"decision" decision "proof" proof} (:cookie intent) session public-origin
+              "idp.example.test")))
+
+(defn- decision-screen? [response]
+  (and (= 200 (:status response)) (some? (proof-from response))
+       (str/includes? (:body response) "name=\"decision\"")))
+
+(defn- renewal-notice? [response]
+  (str/includes? (:body response) "poderá renovar o acesso a esta API"))
+
+(defn- reshown?
+  "303 para o GET do próprio pedido, sem query, cookie ou corpo."
+  [intent response]
+  (and (= 303 (:status response))
+       (= (:path intent) (get-in response [:headers "location"]))
+       (nil? (get-in response [:headers "set-cookie"]))
+       (= "" (:body response))))
+
+(defn- returned-code
+  "O código de um retorno de sucesso ao cliente, com o state e o emissor esperados; senão nil."
+  [{:keys [realm]} response]
+  (let [location (str (get-in response [:headers "location"]))
+        query (decoded-query location)]
+    (when (and (= 303 (:status response))
+               (str/starts-with? location (str confidential-redirect "&code="))
+               (= "state synthetic" (get query "state"))
+               (= (str origin "/realms/" realm) (get query "iss")))
+      (get query "code"))))
+
+(defn- proof-current?
+  "A intenção ainda guarda o digest desta prova."
+  [{:keys [intent-id]} proof]
+  (:current (first (it/independent-query
+                    "SELECT COALESCE(proof_hash = ?, FALSE) AS current FROM oauth_intents WHERE id = ?"
+                    (digest proof) intent-id))))
+
+(defn- consent-rows [{:keys [intent-id]}]
+  (it/independent-query "SELECT refresh_authorized, scope_mark, code_hash FROM oauth_consents WHERE intent_id = ?"
+                        intent-id))
+
+(defn- nothing-decided? [intent]
+  (and (nil? (:decision (decided intent))) (empty? (consent-rows intent))))
+
+(defn- approved-with?
+  "Um consentimento, do código devolvido, na versão vigente e com a autorização de renovação esperada."
+  [world intent code renewal]
+  (let [rows (consent-rows intent)
+        row (first rows)]
+    (and (= 1 (count rows))
+         (= "approved" (:decision (decided intent)))
+         (= renewal (:refresh_authorized row))
+         (= (latest-mark world) (:scope_mark row))
+         (MessageDigest/isEqual (digest code) (:code_hash row)))))
+
+(deftest renewal-turned-on-before-the-approval-is-shown-again-and-recorded
+  (with-confidential
+    (fn [world]
+      (let [intent (request! world)
+            first-screen (view world intent)
+            old (proof-from first-screen)]
+        (testing "tela com a renovação desligada, com a prova vigente"
+          (holds (decision-screen? first-screen))
+          (holds (not (renewal-notice? first-screen)))
+          (holds (proof-current? intent old)))
+        (holds (set-refresh! world true))
+        (testing "a aprovação antiga volta ao GET e a invalidação fica confirmada, sem decisão nem código"
+          (holds (reshown? intent (answer world intent "allow" old)))
+          (holds (false? (proof-current? intent old)))
+          (holds (nothing-decided? intent)))
+        (testing "a prova antiga não volta a valer, ainda antes de outro GET"
+          (holds (local? (answer world intent "allow" old)))
+          (holds (local? (answer world intent "deny" old)))
+          (holds (nothing-decided? intent)))
+        (let [second-screen (view world intent)
+              proof (proof-from second-screen)]
+          (testing "nova apresentação da mesma intenção, com aviso e prova nova"
+            (holds (decision-screen? second-screen))
+            (holds (renewal-notice? second-screen))
+            (holds (not= old proof))
+            (holds (local? (answer world intent "allow" old))))
+          (let [approved (answer world intent "allow" proof)]
+            (holds (some? (returned-code world approved)))
+            (holds (approved-with? world intent (returned-code world approved) true))))))))
+
+(deftest simple-access-is-approved-at-once-without-renewal
+  (with-confidential
+    (fn [world]
+      (let [intent (request! world)
+            screen-response (view world intent)
+            approved (answer world intent "allow" (proof-from screen-response))]
+        (holds (not (renewal-notice? screen-response)))
+        (holds (some? (returned-code world approved)))
+        (holds (approved-with? world intent (returned-code world approved) false))))))
+
+(deftest a-new-version-is-shown-again-even-when-the-screen-would-read-the-same
+  (with-confidential
+    (fn [world]
+      (doseq [[label prepare! change! notice-before notice-after]
+              [["mesmos escopos, renovação desligada" (fn [] true) #(do (same-scopes! world) true) false false]
+               ["mesmos escopos desligam a renovação" #(set-refresh! world true) #(do (same-scopes! world) true)
+                true false]
+               ["desligar e religar" #(set-refresh! world true)
+                #(and (set-refresh! world false) (set-refresh! world true)) true true]]]
+        (testing label
+          (holds (prepare!))
+          (let [intent (request! world)
+                before (view world intent)
+                old (proof-from before)]
+            (holds (= notice-before (renewal-notice? before)))
+            (holds (change!))
+            (holds (reshown? intent (answer world intent "allow" old)))
+            (holds (false? (proof-current? intent old)))
+            (holds (nothing-decided? intent))
+            (let [after (view world intent)
+                  approved (answer world intent "allow" (proof-from after))]
+              (holds (= notice-after (renewal-notice? after)))
+              (holds (some? (returned-code world approved)))
+              (holds (approved-with? world intent (returned-code world approved) notice-after)))))))))
+
+(deftest a-refusal-with-a-current-proof-is-not-shown-again-after-a-policy-change
+  (with-confidential
+    (fn [world]
+      (let [intent (request! world)
+            old (proof-from (view world intent))]
+        (holds (set-refresh! world true))
+        (let [refused (answer world intent "deny" old)
+              location (str (get-in refused [:headers "location"]))]
+          (holds (= 303 (:status refused)))
+          (holds (str/starts-with? location (str confidential-redirect "&error=access_denied")))
+          (holds (nil? (get (decoded-query location) "code")))
+          (holds (= "denied" (:decision (decided intent))))
+          (holds (empty? (consent-rows intent))))))))
+
+(deftest lost-access-stays-local-and-keeps-the-proof-even-with-a-new-version
+  (with-confidential
+    (fn [{:keys [admin-ds realm lena-app user-id] :as world}]
+      (let [intent (request! world)
+            old (proof-from (view world intent))]
+        (holds (set-refresh! world true))
+        (access/revoke! admin-ds realm lena-app (str user-id))
+        (testing "sem acesso, a versão nova não muda a resposta"
+          (holds (local? (answer world intent "allow" old)))
+          (holds (proof-current? intent old))
+          (holds (nothing-decided? intent)))
+        (access/grant! admin-ds realm lena-app (str user-id))
+        (testing "com o acesso de volta, a mesma prova ainda pede a nova apresentação"
+          (holds (reshown? intent (answer world intent "allow" old)))
+          (holds (nothing-decided? intent)))))))
+
+(deftest a-refused-destination-rolls-back-the-approval-with-renewal
+  (with-confidential
+    (fn [{:keys [runtime-ds] :as world}]
+      (holds (set-refresh! world true))
+      (let [intent (request! world)
+            screen-response (view world intent)
+            proof (proof-from screen-response)
+            ;; Origem http: a borda não monta Location depois de o banco já ter decidido na transação.
+            http-origin "http://idp.example.test"
+            http-handler (server/handler runtime-ds http-origin true)
+            refused (answer world http-handler http-origin intent "allow" proof)]
+        (holds (renewal-notice? screen-response))
+        (testing "a recusa é a da decisão, não a do formulário, e nada fica gravado"
+          (holds (local? refused))
+          (holds (str/includes? (:body refused) "A decisão não pôde ser confirmada."))
+          (holds (proof-current? intent proof))
+          (holds (nothing-decided? intent)))
+        (testing "a mesma prova decide depois, com destino válido"
+          (let [approved (answer world intent "allow" proof)]
+            (holds (some? (returned-code world approved)))
+            (holds (approved-with? world intent (returned-code world approved) true))))))))

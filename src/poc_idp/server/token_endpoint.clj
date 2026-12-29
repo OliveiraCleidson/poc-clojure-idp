@@ -1,7 +1,8 @@
 (ns poc-idp.server.token-endpoint
   "Entrada HTTP de POST /realms/<uuid>/token (OAuth-07 parcial): lê o pedido, decide CORS e traduz o resultado da troca.
   De client_secret_basic (RFC 6749 §2.3.1) tira só o client_id e o SHA-256 do segredo: quem autentica o cliente é o
-  resgate. Não lê cookie, não resgata e não assina. A troca e o assinador do realm chegam do chamador."
+  resgate ou o giro. grant_type=refresh_token só vale com Basic e nunca tem CORS. Não lê cookie, não resgata, não gira
+  e não assina. A troca e o assinador do realm chegam do chamador."
   (:require [clojure.data.json :as json]
             [poc-idp.db :as db]
             [poc-idp.oauth.client :as client]
@@ -149,9 +150,9 @@
   (if (or (some? (:query-string request)) (not (form-type? request)))
     (refused 400 "invalid_request" nil)
     (if-let [text (body-text request max-body-bytes)]
-      ;; read-form recusa o ambíguo antes de qualquer campo vazio ou desconhecido ser posto de lado.
-      (if-let [fields (oauth-request/read-form text)]
-        {:fields (into {} (remove (comp empty? val)) fields)}
+      ;; O leitor recusa o ambíguo antes de qualquer campo vazio ou desconhecido ser posto de lado.
+      (if-let [fields (oauth-request/read-token-form text)]
+        {:fields fields}
         (refused 400 "invalid_request" nil))
       (refused 413 "invalid_request" nil))))
 
@@ -166,6 +167,11 @@
 
 ;; --- troca ------------------------------------------------------------------
 
+(defn- refresh?
+  "O pedido é de giro? Ele não é de navegador: a Origin o recusa antes de qualquer consulta de cadastro."
+  [fields]
+  (= "refresh_token" (fields "grant_type")))
+
 (defn- grant-of
   "O grant do resgate. Com Basic, o client_id vem dele e o :secret-hash acompanha."
   [fields basic]
@@ -176,14 +182,61 @@
           :resource (fields "resource")}
          basic))
 
+(defn- refresh-grant
+  "O grant do giro, com o cliente e o :secret-hash do Basic. resource e scope seguem como chegaram: quem os julga é o
+  banco, depois de reconhecer um reuso."
+  [fields basic correlation]
+  (merge {:grant-type :refresh-token
+          :refresh-token (fields "refresh_token")
+          :resource (fields "resource")
+          :scope (fields "scope")
+          :correlation (UUID/fromString correlation)}
+         basic))
+
 (defn- conflicting?
   "Um segundo método de autenticação no corpo, ou client_id diferente do Basic (RFC 6749 §2.3 e §5.2)."
   [fields basic]
   (boolean (or (some fields credential-fields)
                (some-> (fields "client_id") (not= (str (:client-id basic)))))))
 
+(defn- realm-issue
+  "O issue! do realm, ou nil sem origem HTTPS ou sem chave dele."
+  [{:keys [origin signer-for]} realm-id]
+  (when (oauth-request/issuer origin realm-id)
+    (signer-for realm-id)))
+
+(defn- deferred-issue
+  "Um issue! que só busca o assinador quando chamado. No giro a troca vai ao banco antes de haver o que assinar: um
+  reuso é revogado e confirmado mesmo sem chave, e numa geração viva a falta dela lança aqui e desfaz o giro."
+  [deps realm-id]
+  (fn [granted]
+    (if-let [issue! (realm-issue deps realm-id)]
+      (issue! granted)
+      (throw (ex-info "Assinador indisponível" {:code :signer-unavailable})))))
+
+(defn- trade
+  "Chama a troca e traduz o resultado."
+  [{:keys [ds exchange!]} realm-id grant issue! allowed]
+  (let [{:keys [status body]} (exchange! ds realm-id grant issue!)]
+    (case status
+      :ok (reply 200 body allowed)
+      :invalid-grant (refused 400 "invalid_grant" allowed)
+      :invalid-target (refused 400 "invalid_target" allowed)
+      :invalid-scope (refused 400 "invalid_scope" allowed)
+      :invalid-client (challenged "basic" allowed))))
+
+(defn- answer-refresh
+  "O giro: só com client_secret_basic. authentication já recusou o Basic com Origin."
+  [deps realm-id fields basic correlation]
+  (cond
+    (and basic (conflicting? fields basic)) (refused 400 "invalid_request" nil)
+    (some fields credential-fields) (refused 400 "invalid_client" nil)
+    (not basic) (challenged "basic" nil)
+    (not (fields "refresh_token")) (refused 400 "invalid_request" nil)
+    :else (trade deps realm-id (refresh-grant fields basic correlation) (deferred-issue deps realm-id) nil)))
+
 (defn- answer
-  [{:keys [ds origin signer-for exchange!]} realm-id fields basic allowed]
+  [deps realm-id fields basic allowed]
   (let [{:keys [client-id redirect-uri code code-verifier] :as grant} (grant-of fields basic)
         grant-type (fields "grant_type")]
     (cond
@@ -194,14 +247,8 @@
       (not (and client-id redirect-uri code code-verifier)) (refused 400 "invalid_request" allowed)
       :else
       ;; Sem origem HTTPS ou sem chave do realm a troca não é chamada, e o código não é consumido.
-      (if-let [issue! (when (oauth-request/issuer origin realm-id)
-                        (signer-for realm-id))]
-        (let [{:keys [status body]} (exchange! ds realm-id grant issue!)]
-          (case status
-            :ok (reply 200 body allowed)
-            :invalid-grant (refused 400 "invalid_grant" allowed)
-            :invalid-target (refused 400 "invalid_target" allowed)
-            :invalid-client (challenged "basic" allowed)))
+      (if-let [issue! (realm-issue deps realm-id)]
+        (trade deps realm-id grant issue! allowed)
         (refused 503 "temporarily_unavailable" allowed)))))
 
 (defn handle
@@ -210,10 +257,12 @@
   :ds :origin (IDP_PUBLIC_ORIGIN)
   :signer-for     (fn [realm-id]) -> issue! do realm, ou nil sem chave configurada
   :exchange!      (fn [ds realm-id grant issue!]) -> {:status :ok :body json} | {:status :invalid-grant}
-                  | {:status :invalid-target} | {:status :invalid-client}
+                  | {:status :invalid-target} | {:status :invalid-scope} | {:status :invalid-client}
   :same-origin?   (fn [uri-cadastrada origin-recebida])
   :form-type?     (fn [request]) -> urlencoded em UTF-8
-  :max-body-bytes limite do corpo"
+  :max-body-bytes limite do corpo
+
+  correlation é o texto do UUID que o servidor deu ao pedido; o giro o leva como UUID."
   [deps realm-id request correlation]
   (guarded
    correlation nil
@@ -221,12 +270,16 @@
      (let [{:keys [basic] :as identified} (authentication request)]
        (if (:status identified)
          identified
-         (let [{:keys [fields] :as outcome} (read-fields deps request)]
-           (if-not fields
-             outcome
+         (let [{:keys [fields] :as outcome} (read-fields deps request)
+               sent (get-in request [:headers "origin"])]
+           (cond
+             (not fields) outcome
+             (refresh? fields) (if sent
+                                 (refused 400 "invalid_request" nil)
+                                 (answer-refresh deps realm-id fields basic correlation))
+             :else
              ;; Com Basic não há Origin: authentication já a recusou.
-             (let [sent (get-in request [:headers "origin"])
-                   allowed (when sent
+             (let [allowed (when sent
                              (allowed-origin deps realm-id (client-uuid (fields "client_id")) sent))]
                (if (and sent (not allowed))
                  (refused 400 "invalid_request" nil)

@@ -3,6 +3,7 @@
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [poc-idp.oauth.client :as oauth-client]
             [poc-idp.oauth.exchange :as oauth-exchange]
             [poc-idp.oauth.signing :as oauth-signing]
             [poc-idp.server :as server])
@@ -172,3 +173,56 @@
     (testing "saúde"
       (let [response (:response (call {:request-method :get :uri "/api/health/live" :headers {}}))]
         (is (= 200 (:status response)))))))
+
+(deftest a-renewal-goes-through-the-server-without-cors-and-with-its-correlation
+  (let [client-secret (str "SENTINELA_segredo-" (apply str (repeat 24 "x")) "A")
+        encoded (.encodeToString (Base64/getEncoder)
+                                 (.getBytes (str "00000000-0000-4000-8000-0000000000aa:" client-secret)
+                                            StandardCharsets/US_ASCII))
+        body (str "grant_type=refresh_token&client_id=00000000-0000-4000-8000-0000000000aa&refresh_token="
+                  sentinel "-refresh")
+        anonymous #(token-request body)
+        authenticated #(assoc-in (token-request body) [:headers "authorization"] (str "Basic " encoded))
+        from-browser #(assoc-in % [:headers "origin"] "https://app.example.test")
+        printed #(str (:headers (:response %)) (:body (:response %)) (:log %))
+        contained? #(not-any? (fn [value] (str/includes? (printed %) value)) [client-secret encoded sentinel])
+        grants (atom [])
+        reads (atom 0)]
+    (with-redefs-fn {#'oauth-client/read-client (fn [& _]
+                                                  (swap! reads inc)
+                                                  {:client {:redirect_uri "https://app.example.test/cb"}})
+                     #'oauth-exchange/exchange! (fn [_ds realm-id grant _issue!]
+                                                  (swap! grants conj [realm-id grant])
+                                                  {:status :invalid-grant})}
+      (fn []
+        (testing "sem chave no servidor, a recusa da troca ainda é respondida"
+          (let [result (call (authenticated))
+                response (:response result)
+                [realm-id grant] (first @grants)]
+            (is (= [400 {"error" "invalid_grant"}] [(:status response) (json/read-str (:body response))]))
+            (is (= expected-headers (token-headers response)))
+            (is (nil? (get-in response [:headers "access-control-allow-origin"])))
+            (is (= realm realm-id))
+            (is (= :refresh-token (:grant-type grant)))
+            (is (uuid? (:correlation grant)))
+            (is (= (get-in response [:headers "x-correlation-id"]) (str (:correlation grant))))
+            (is (true? (contained? result)))))
+        (testing "com Origin, com ou sem Basic, e sem Basic"
+          (doseq [[label request status challenge]
+                  [["Basic com Origin" (from-browser (authenticated)) 400 nil]
+                   ["sem Basic, com Origin" (from-browser (anonymous)) 400 nil]
+                   ["sem Basic" (anonymous) 401 "Basic realm=\"poc-idp\""]]]
+            (let [result (call request ::keys)
+                  response (:response result)]
+              (is (= status (:status response)) label)
+              (is (= challenge (get-in response [:headers "www-authenticate"])) label)
+              (is (nil? (get-in response [:headers "access-control-allow-origin"])) label)
+              (is (true? (contained? result)) label))))
+        (is (= 1 (count @grants)))
+        (is (zero? @reads) "o cadastro não é lido")))
+    (testing "com geração viva e sem chave, issue! lança e a rota responde 503"
+      (with-redefs-fn {#'oauth-exchange/exchange! (fn [_ds _realm _grant issue!] (issue! ::granted))}
+        (fn []
+          (let [result (call (authenticated))]
+            (is (= 503 (get-in result [:response :status])))
+            (is (not-any? #(str/includes? (printed result) %) [client-secret encoded sentinel]))))))))

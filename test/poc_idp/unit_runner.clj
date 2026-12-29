@@ -1,10 +1,12 @@
 (ns poc-idp.unit-runner
   (:require [clojure.test :as test]
             [poc-idp.client-credential-unit-test]
+            [poc-idp.client-refresh-unit-test]
             [poc-idp.discovery-route-test]
             [poc-idp.grants-route-test]
             [poc-idp.oauth-discovery-test]
             [poc-idp.oauth-request-test]
+            [poc-idp.oauth-rotation-exchange-test]
             [poc-idp.oauth-signing-test]
             [poc-idp.t5t-contract-test]
             [poc-idp.t5t-db-test]
@@ -20,6 +22,8 @@
                                              'poc-idp.token-route-test
                                              'poc-idp.discovery-route-test
                                              'poc-idp.grants-route-test
-                                             'poc-idp.client-credential-unit-test)]
+                                             'poc-idp.client-credential-unit-test
+                                             'poc-idp.client-refresh-unit-test
+                                             'poc-idp.oauth-rotation-exchange-test)]
     (when (pos? (+ fail error))
       (System/exit 1))))

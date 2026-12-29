@@ -47,8 +47,9 @@
   "Chama a entrada com dublês e devolve a resposta, as chamadas à troca, as leituras de cadastro e o log."
   ([request] (call request {}))
   ([request doubles]
-   (let [{:keys [exchange signer public-origin read-client]}
-         (merge {:exchange (fn [& _] {:status :ok :body token-body})
+   (let [{:keys [exchange signer public-origin read-client correlation]}
+         (merge {:correlation "correlacao-sintetica"
+                 :exchange (fn [& _] {:status :ok :body token-body})
                  :signer (fn [_] ::issue)
                  :public-origin origin
                  :read-client (fn [& _] {:client {:redirect_uri redirect}})}
@@ -66,7 +67,7 @@
          sent (update request :body
                       #(when % (ByteArrayInputStream. (.getBytes ^String % StandardCharsets/UTF_8))))
          log (with-redefs [client/read-client (fn [& args] (swap! reads conj (vec args)) (apply read-client args))]
-               (with-out-str (reset! response (token-endpoint/handle deps realm sent "correlacao-sintetica"))))]
+               (with-out-str (reset! response (token-endpoint/handle deps realm sent correlation))))]
      {:response @response :exchanged @exchanged :reads @reads :log log})))
 
 (defn- error-of [response]
@@ -75,12 +76,18 @@
 (defn- allow-origin [response]
   (get-in response [:headers "access-control-allow-origin"]))
 
+;; Só a falha é relatada: o valor comparado não vai à saída.
+(defmacro ^:private check [label form]
+  `(let [ok# (boolean ~form)]
+     (is ok# ~label)))
+
 (defn- uncached-and-contained [{:keys [response log]}]
   (is (= ["application/json" "no-store" "no-cache" "Origin"]
          (mapv #(get (:headers response) %) ["content-type" "cache-control" "pragma" "vary"])))
   (is (not (contains? (:headers response) "access-control-allow-credentials")))
   (is (not (contains? (:headers response) "set-cookie")))
-  (is (not (str/includes? (str (:headers response) (:body response) log) sentinel))))
+  (check "sentinela fora dos cabeçalhos, do corpo e do log"
+         (not (str/includes? (str (:headers response) (:body response) log) sentinel))))
 
 (deftest only-a-token-post-on-a-uuid-realm-is-routed
   (is (= realm (token-endpoint/realm-of {:request-method :post :uri (str "/realms/" realm "/token")})))
@@ -112,7 +119,20 @@
                               [{"client_secret" ""} nil]]]
       (let [result (call (request-of (form (merge valid extra))))]
         (is (= 200 (get-in result [:response :status])) (pr-str extra))
-        (is (= resource (:resource (nth (first (:exchanged result)) 2))) (pr-str extra))))))
+        (is (= resource (:resource (nth (first (:exchanged result)) 2))) (pr-str extra)))))
+  (testing "trecho vazio é ignorado e nome sem igual é parâmetro vazio"
+    (let [ok (form valid)
+          literal (:exchanged (call (request-of ok)))]
+      (doseq [[label body] [["separador no começo" (str "&" ok)]
+                            ["separador no fim" (str ok "&")]
+                            ["separador duplicado entre os campos" (str/replace ok "&" "&&")]
+                            ["extensão sem igual" (str ok "&extensao")]
+                            ["resource sem igual" (str ok "&resource")]
+                            ["extensão e separadores nas pontas" (str "&&extensao&&" ok "&&")]]]
+        (let [result (call (request-of body))]
+          (is (= 200 (get-in result [:response :status])) label)
+          (check label (= literal (:exchanged result)))
+          (uncached-and-contained result))))))
 
 (deftest a-refused-request-never-reaches-the-exchange
   (let [ok (form valid)
@@ -129,8 +149,6 @@
              ["aspa incompleta" (content-type "application/x-www-form-urlencoded; charset=\"utf-8")
               400 "invalid_request"]
              ["sem corpo" (request-of nil) 400 "invalid_request"]
-             ["trecho sem =" (request-of (str ok "&extensao")) 400 "invalid_request"]
-             ["trecho vazio" (request-of (str ok "&")) 400 "invalid_request"]
              ["percent inválido" (request-of (str ok "&extensao=%zz")) 400 "invalid_request"]
              ["UTF-8 inválido" (request-of (str ok "&extensao=%ff")) 400 "invalid_request"]
              ["campo repetido" (request-of (str ok "&code=outro")) 400 "invalid_request"]
@@ -142,7 +160,7 @@
              ["client_assertion" (request-of (with {"client_assertion" sentinel})) 400 "invalid_client"]
              ["client_assertion_type" (request-of (with {"client_assertion_type" "urn:x"})) 400 "invalid_client"]
              ["sem grant_type" (request-of (without "grant_type")) 400 "invalid_request"]
-             ["outro grant_type" (request-of (with {"grant_type" "refresh_token"})) 400 "unsupported_grant_type"]
+             ["outro grant_type" (request-of (with {"grant_type" "client_credentials"})) 400 "unsupported_grant_type"]
              ["sem client_id" (request-of (without "client_id")) 400 "invalid_request"]
              ["client_id fora da forma" (request-of (with {"client_id" sentinel})) 400 "invalid_request"]
              ["sem redirect_uri" (request-of (without "redirect_uri")) 400 "invalid_request"]
@@ -330,11 +348,6 @@
         (uncached-and-contained result)))))
 ;; --- client_secret_basic ----------------------------------------------------
 
-;; Só a falha é relatada: o valor comparado não vai à saída.
-(defmacro ^:private check [label form]
-  `(let [ok# (boolean ~form)]
-     (is ok# ~label)))
-
 ;; Segredo sintético na forma emitida: 43 caracteres, com "_" e "-".
 (def ^:private client-secret (str "SENTINELA_segredo-" (apply str (repeat 24 "x")) "A"))
 (def ^:private basic-challenge "Basic realm=\"poc-idp\"")
@@ -454,7 +467,7 @@
   (doseq [[label body doubles status error]
           [["sem grant_type" (dissoc valid "grant_type") {} 400 "invalid_request"]
            ["outro grant_type" (assoc valid "grant_type" "client_credentials") {} 400 "unsupported_grant_type"]
-           ["refresh" (assoc valid "grant_type" "refresh_token") {} 400 "unsupported_grant_type"]
+           ["refresh sem refresh_token" (assoc valid "grant_type" "refresh_token") {} 400 "invalid_request"]
            ["sem code" (dissoc valid "code") {} 400 "invalid_request"]
            ["sem chave" valid {:signer (fn [_] nil)} 503 "temporarily_unavailable"]
            ["origem http" valid {:public-origin "http://idp.example.test"} 503 "temporarily_unavailable"]]]
@@ -538,3 +551,241 @@
                            [(subs long-user 0 36) (subs long-password 0 36) (subs header 6 60)]))
           (without-credential result))))
     (is (= [] @asked) "o assinador não é consultado")))
+
+;; --- grant_type=refresh_token -----------------------------------------------
+
+(def ^:private correlation "00000000-0000-4000-8000-0000000000cc")
+(def ^:private presented (str sentinel "-refresh"))
+(def ^:private renewal {"grant_type" "refresh_token" "refresh_token" presented})
+
+(defn- renewing
+  "Pedido com Basic e os campos dados."
+  [fields]
+  (authorized (request-of (form fields)) (basic)))
+
+(defn- renew
+  "call com a correlação em forma de UUID, como o servidor a gera."
+  ([request] (renew request {}))
+  ([request doubles] (call request (merge {:correlation correlation} doubles))))
+
+(defn- grant-sent [result]
+  (let [[[_ _ grant] & more] (:exchanged result)]
+    (is (and grant (nil? more)) "uma chamada à troca")
+    grant))
+
+(deftest a-renewal-with-basic-reaches-the-exchange-once-with-the-internal-grant
+  (doseq [[label extra resource scope]
+          [["sem alvo nem escopos" {} nil nil]
+           ["client_id igual" {"client_id" client-text} nil nil]
+           ["campos do código e marcador forjado são ignorados"
+            {"code" "x" "redirect_uri" redirect "issuance-kind" "refresh" "correlation" "x"} nil nil]
+           ["literais" {"resource" "https://api.example.test/a" "scope" "openid a:ler"}
+            "https://api.example.test/a" "openid a:ler"]
+           ["vazios valem como omitidos" {"resource" "" "scope" "" "client_id" "" "client_secret" ""} nil nil]
+           ["só espaços não são omissão" {"resource" "  " "scope" " "} "  " " "]
+           ["divergentes e malformados seguem" {"resource" "https://API.example.test/outra" "scope" "A:LER  x\"y"}
+            "https://API.example.test/outra" "A:LER  x\"y"]]]
+    (testing label
+      (let [result (renew (renewing (merge renewal extra)))
+            grant (grant-sent result)]
+        (is (= [200 token-body] ((juxt :status :body) (:response result))))
+        (check "grant do giro"
+               (= {:grant-type :refresh-token
+                   :client-id (parse-uuid client-text)
+                   :refresh-token presented
+                   :resource resource
+                   :scope scope
+                   :correlation (parse-uuid correlation)}
+                  (dissoc grant :secret-hash)))
+        (check "SHA-256 do texto ASCII" (Arrays/equals ^bytes (sha256 client-secret) ^bytes (:secret-hash grant)))
+        (check "realm da rota" (= realm (second (first (:exchanged result)))))
+        (is (= [] (:reads result)))
+        (is (nil? (allow-origin (:response result))))
+        (without-credential result))))
+  (testing "token só de espaços não é omissão: quem o recusa é a troca"
+    (is (= "  " (:refresh-token (grant-sent (renew (renewing (assoc renewal "refresh_token" "  ")))))))))
+
+(defn- renewing-raw
+  "Pedido com Basic e o corpo como veio."
+  [body]
+  (authorized (request-of body) (basic)))
+
+(deftest a-renewal-body-ignores-empty-segments-and-reads-a-bare-name-as-empty
+  (let [ok (form renewal)]
+    (doseq [[label body scope]
+            [["sem scope" ok nil]
+             ["scope sem igual" (str ok "&scope") nil]
+             ["scope com igual e vazio" (str ok "&scope=") nil]
+             ["extensão sem igual" (str ok "&extensao") nil]
+             ["separador no começo" (str "&" ok) nil]
+             ["separador no meio" (str/replace ok "&" "&&") nil]
+             ["separador no fim" (str ok "&") nil]
+             ["mais é espaço" (str ok "&scope=+") " "]]]
+      (testing label
+        (let [result (renew (renewing-raw body))
+              grant (grant-sent result)]
+          (check "200 com o corpo da troca" (= [200 token-body] ((juxt :status :body) (:response result))))
+          (check "scope e refresh_token" (= [scope presented] ((juxt :scope :refresh-token) grant)))
+          (without-credential result))))))
+
+(deftest an-ambiguous-or-incomplete-renewal-body-never-reaches-the-exchange
+  (let [ok (form renewal)]
+    (doseq [[label body] [["repetido sem igual e depois codificado" (str ok "&scope&sc%6Fpe=x")]
+                          ["repetido codificado e depois sem igual" (str ok "&sc%6Fpe=x&scope")]
+                          ["byte fora de UTF-8 sem igual" (str ok "&%FF")]
+                          ["refresh_token sem igual no lugar do obrigatório" "grant_type=refresh_token&refresh_token"]]]
+      (testing label
+        (let [result (renew (renewing-raw body))]
+          (is (= [400 "invalid_request"] (error-of (:response result))))
+          (check "sem troca nem leitura de cadastro" (= [] (:exchanged result) (:reads result)))
+          (is (nil? (allow-origin (:response result))))
+          (without-credential result))))))
+
+(deftest a-renewal-without-basic-is-challenged-before-anything
+  (let [asked (atom [])
+        recording {:signer (fn [id] (swap! asked conj id) ::issue)}]
+    (doseq [[label fields] [["sem client_id" renewal]
+                            ["cliente público" (assoc renewal "client_id" client-text)]
+                            ["sem refresh_token" {"grant_type" "refresh_token"}]
+                            ["com alvo e escopos" (assoc renewal "resource" "x" "scope" "y")]]]
+      (testing label
+        (let [result (renew (request-of (form fields)) recording)]
+          (is (= [401 "invalid_client"] (error-of (:response result))))
+          (is (= basic-challenge (get-in result [:response :headers "www-authenticate"])))
+          (is (= [] (:exchanged result) (:reads result)))
+          (is (nil? (allow-origin (:response result))))
+          (uncached-and-contained result))))
+    (is (= [] @asked) "o assinador não é consultado")))
+
+(deftest a-renewal-with-origin-is-refused-without-cors-or-a-client-read
+  (let [asked (atom [])
+        recording {:signer (fn [id] (swap! asked conj id) ::issue)}]
+    (doseq [[label request] [["com Basic" (renewing renewal)]
+                             ["sem Basic" (request-of (form renewal))]
+                             ["sem Basic, com o client_id cadastrado"
+                              (request-of (form (assoc renewal "client_id" client-text)))]]
+            sent [app-origin "null" "" "https://evil.example.test"]]
+      (testing (str label " " sent)
+        (let [result (renew (from request sent) recording)]
+          (is (= [400 "invalid_request"] (error-of (:response result))))
+          (is (nil? (get-in result [:response :headers "www-authenticate"])))
+          (is (nil? (allow-origin (:response result))))
+          (is (= [] (:exchanged result) (:reads result)))
+          (without-credential result))))
+    (is (= [] @asked) "o assinador não é consultado")))
+
+(deftest a-renewal-keeps-the-form-and-conflict-checks
+  (let [ok (form renewal)
+        raw #(authorized (request-of %) (basic))]
+    (doseq [[label request status error]
+            [["client_secret no corpo" (renewing (assoc renewal "client_secret" client-secret)) 400 "invalid_request"]
+             ["client_assertion no corpo" (renewing (assoc renewal "client_assertion" "x")) 400 "invalid_request"]
+             ["client_id divergente" (renewing (assoc renewal "client_id" "00000000-0000-4000-8000-0000000000bb"))
+              400 "invalid_request"]
+             ["client_id só espaços" (renewing (assoc renewal "client_id" " ")) 400 "invalid_request"]
+             ["client_secret sem Basic" (request-of (form (assoc renewal "client_secret" client-secret)))
+              400 "invalid_client"]
+             ["sem refresh_token" (renewing (dissoc renewal "refresh_token")) 400 "invalid_request"]
+             ["refresh_token vazio" (renewing (assoc renewal "refresh_token" "")) 400 "invalid_request"]
+             ["refresh_token repetido" (raw (str ok "&refresh_token=outro")) 400 "invalid_request"]
+             ["scope repetido" (raw (str ok "&scope=a&scope=b")) 400 "invalid_request"]
+             ["resource vazio repetido" (raw (str ok "&resource=&resource=a")) 400 "invalid_request"]
+             ["grant_type repetido" (raw (str ok "&grant_type=authorization_code")) 400 "invalid_request"]
+             ["query" (assoc (renewing renewal) :query-string "a=1") 400 "invalid_request"]
+             ["outro tipo" (assoc-in (renewing renewal) [:headers "content-type"] "application/json")
+              400 "invalid_request"]
+             ["grant_type em outra caixa" (renewing (assoc renewal "grant_type" "Refresh_Token"))
+              400 "unsupported_grant_type"]]]
+      (testing label
+        (let [result (renew request)]
+          (is (= [status error] (error-of (:response result))))
+          (is (= [] (:exchanged result) (:reads result)))
+          (is (nil? (allow-origin (:response result))))
+          (without-credential result))))))
+
+(deftest each-outcome-of-a-renewal-has-its-answer-and-no-cors
+  (doseq [[outcome expected challenge] [[:invalid-grant [400 "invalid_grant"] nil]
+                                        [:invalid-target [400 "invalid_target"] nil]
+                                        [:invalid-scope [400 "invalid_scope"] nil]
+                                        [:invalid-client [401 "invalid_client"] basic-challenge]]]
+    (testing (name outcome)
+      (let [result (renew (renewing renewal) {:exchange (fn [& _] {:status outcome})})]
+        (is (= expected (error-of (:response result))))
+        (is (= challenge (get-in result [:response :headers "www-authenticate"])))
+        (is (= 1 (count (:exchanged result))))
+        (is (nil? (allow-origin (:response result))))
+        (without-credential result)))))
+
+;; A troca de mentira chama issue! como a de verdade: só com geração viva, e antes de confirmar.
+(deftest a-renewal-reaches-the-exchange-even-without-a-key
+  (doseq [[label doubles] [["sem chave" {:signer (fn [_] nil)}]
+                           ["origem http" {:public-origin "http://idp.example.test"}]
+                           ["origem ausente" {:public-origin nil}]]]
+    (testing label
+      (testing "o reuso é respondido, e a troca pode confirmar a revogação"
+        (let [result (renew (renewing renewal)
+                            (assoc doubles :exchange (fn [& _] {:status :invalid-grant})))]
+          (is (= [400 "invalid_grant"] (error-of (:response result))))
+          (is (= 1 (count (:exchanged result))))
+          (without-credential result)))
+      (testing "com geração viva, issue! lança dentro da troca, que desfaz; 503"
+        (let [thrown (atom nil)
+              exchange (fn [_ _ _ issue!]
+                         (try (issue! ::granted)
+                              (catch clojure.lang.ExceptionInfo failure
+                                (reset! thrown (:code (ex-data failure)))
+                                (throw failure))))
+              result (renew (renewing renewal) (assoc doubles :exchange exchange))]
+          (is (= :signer-unavailable @thrown))
+          (is (= [503 "temporarily_unavailable"] (error-of (:response result))))
+          (is (= 1 (count (:exchanged result))))
+          (without-credential result))))))
+
+(deftest the-renewal-asks-for-the-signer-only-when-there-is-something-to-sign
+  (let [asked (atom [])
+        signed (atom [])
+        before (atom nil)
+        exchange (fn [_ _ _ issue!]
+                   (reset! before (count @asked))
+                   {:status :ok :body (issue! ::granted)})
+        signer (fn [id]
+                 (swap! asked conj id)
+                 (fn [granted]
+                   (swap! signed conj granted)
+                   token-body))
+        result (renew (renewing renewal) {:exchange exchange :signer signer})]
+    (is (= [200 token-body] ((juxt :status :body) (:response result))))
+    (is (= 0 @before) "nada pedido antes de a troca chamar issue!")
+    (is (= [realm] @asked))
+    (is (= [::granted] @signed))
+    (testing "falha ao obter o assinador ou ao assinar: 503, uma chamada"
+      (doseq [[label failing] [["ao obter" (fn [_] (throw (RuntimeException. presented)))]
+                               ["ao assinar" (fn [_] (fn [_] (throw (ex-info presented {:token presented}))))]]]
+        (let [result (renew (renewing renewal) {:exchange exchange :signer failing})]
+          (is (= [503 "temporarily_unavailable"] (error-of (:response result))) label)
+          (is (= 1 (count (:exchanged result))) label)
+          (without-credential result))))))
+
+(deftest an-uncertain-renewal-is-a-contained-503-and-is-not-repeated
+  (doseq [[label exchange reason]
+          [["commit sem confirmação" (fn [& _] (throw (SQLException. (str presented (basic)) "08007")))
+            "database-unavailable"]
+           ["exceção" (fn [& _] (throw (ex-info presented {:token presented}))) "internal"]
+           ["log do banco inseguro" (fn [& _] (throw (ex-info presented {:code :unsafe-database-logging})))
+            "unsafe_database_logging"]
+           ["estado desconhecido" (fn [& _] {:status :outro}) "internal"]]]
+    (testing label
+      (let [result (renew (renewing renewal) {:exchange exchange})]
+        (is (= [503 "temporarily_unavailable"] (error-of (:response result))))
+        (is (= 1 (count (:exchanged result))))
+        (is (= ["token_failure" correlation reason]
+               (mapv (json/read-str (str/trim (:log result))) ["event" "correlation" "reason"])))
+        (is (nil? (allow-origin (:response result))))
+        (without-credential result)))))
+
+(deftest renewal-fields-do-not-change-the-code-grant
+  (let [result (renew (renewing (assoc valid "refresh_token" presented "scope" "a:ler")))
+        grant (grant-sent result)]
+    (is (= #{:client-id :redirect-uri :code :code-verifier :resource :secret-hash} (set (keys grant))))
+    (is (= 200 (get-in result [:response :status])))
+    (without-credential result)))

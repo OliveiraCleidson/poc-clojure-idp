@@ -4,19 +4,24 @@
   (:require [clojure.string :as str]
             [clojure.test :as test :refer [deftest is testing]]
             [next.jdbc :as jdbc]
+            [next.jdbc.protocols :as jdbc-protocols]
             [poc-idp.access :as access]
             [poc-idp.applications :as applications]
+            [poc-idp.auth :as auth]
             [poc-idp.clients :as clients]
             [poc-idp.db :as db]
             [poc-idp.delegation-test :as d]
             [poc-idp.integration-test :as it]
             [poc-idp.oauth.authorization :as authorization]
+            [poc-idp.oauth.client :as client]
             [poc-idp.oauth.intent :as intent]
+            [poc-idp.oauth.request :as request]
             [poc-idp.resources :as resources])
   (:import [java.io StringWriter]
            [java.net URLEncoder]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
+           [java.sql Array Connection Timestamp]
            [java.util Arrays UUID]
            [java.util.regex Pattern]))
 
@@ -192,6 +197,110 @@
       (with-redefs [intent/prepare-consent! (preparing {:status :session-invalid})
                     intent/prepare-login! (preparing (assoc prepared :status :unavailable))]
         (same (refused :unavailable) (show))))))
+
+;; Sem banco: a linha devolvida pelas funções SQL é substituída. Não é evidência do fluxo nem da política.
+
+(def ^:private opaque (apply str (repeat 43 "a")))
+
+(def ^:private prepared-row
+  {:intent_status "ok" :intent_realm_name "realm" :intent_subject_name "titular" :intent_application_name "aplicação"
+   :intent_client "cliente" :intent_api_name "api" :intent_environment "prod" :intent_audience "audiência"
+   :intent_scopes (reify Array (getArray [_] (into-array String ["pedidos:ler"])))
+   :intent_openid false :intent_redirect_uri "https://app.example.test/cb" :intent_expires_at (Timestamp. 0)})
+
+(defn- called
+  "A função de idp_api que o SQL chama."
+  [sql]
+  (second (re-find #"idp_api\.(\w+)\(" sql)))
+
+(deftest the-refresh-notice-reaches-only-the-consent-screen-and-only-as-literal-true
+  (let [sent (atom [])
+        show (fn [session row consent-status]
+               (reset! sent [])
+               (with-redefs [intent/call! (fn [_ [sql]]
+                                            (swap! sent conj [(called sql) (str/includes? sql "refresh_enabled")])
+                                            (if (= "prepare_oauth_consent_v2" (called sql))
+                                              (assoc row :intent_status consent-status)
+                                              row))]
+                 (authorization/show! nil (UUID/randomUUID)
+                                      {:intent-id (UUID/randomUUID) :cookie opaque :session session})))]
+    (testing "true literal"
+      (let [{:keys [outcome view]} (show opaque (assoc prepared-row :intent_refresh_enabled true) "ok")]
+        (holds (= :consent outcome))
+        (holds (= (conj consent-screen :refresh-enabled?) (set (keys view))))
+        (holds (true? (:refresh-enabled? view))))
+      (holds (= [["prepare_oauth_consent_v2" true]] @sent)))
+    (testing "qualquer outro valor não cria a chave"
+      (doseq [value [false nil "true" "t" 1]]
+        (testing (pr-str value)
+          (let [{:keys [outcome view]} (show opaque (assoc prepared-row :intent_refresh_enabled value) "ok")]
+            (holds (= :consent outcome))
+            (holds (= consent-screen (set (keys view))))))))
+    (testing "o login continua na função anterior e nunca leva a chave"
+      (doseq [[session expected]
+              [[nil [["prepare_oauth_intent" false]]]
+               [opaque [["prepare_oauth_consent_v2" true] ["prepare_oauth_intent" false]]]]]
+        (let [{:keys [outcome view]} (show session (assoc prepared-row :intent_refresh_enabled true) "session_invalid")]
+          (holds (= :login outcome))
+          (holds (= login-screen (set (keys view))))
+          (holds (= expected @sent)))))))
+
+(defn- decided-on
+  "decide! sobre uma transação falsa, com a linha da decisão dada: o resultado, o fim da transação, o SQL de decisão e
+  quantas vezes o cadastro foi relido. location é o destino que a borda montaria; nil é destino recusado."
+  [decision decision-status location]
+  (let [ending (atom nil)
+        sent (atom [])
+        reads (atom 0)
+        connection (reify Connection (getAutoCommit [_] false))
+        ds (reify jdbc-protocols/Transactable
+             (-transact [_ body _]
+               (try (let [result (body connection)]
+                      (reset! ending :commit)
+                      result)
+                    (catch Exception exception
+                      (reset! ending :rollback)
+                      (throw exception)))))
+        result (with-redefs [auth/lock-realm! (fn [_ _])
+                             intent/require-silent-parameters! (fn [_])
+                             jdbc/execute-one! (fn [_ [sql & params] _]
+                                                 (swap! sent conj [(called sql) (nth params 5) (some? (nth params 6))])
+                                                 {:decision_status decision-status})
+                             client/read-client (fn [& _] (swap! reads inc) {:client {}})
+                             request/success-location (fn [& _] location)
+                             request/error-location (fn [& _] location)]
+                 (authorization/decide! ds origin (UUID/randomUUID)
+                                        {:intent-id (UUID/randomUUID) :cookie opaque :proof opaque :session opaque}
+                                        decision))]
+    {:result result :ending @ending :sent @sent :reads @reads}))
+
+(deftest an-outdated-approval-is-committed-and-asks-for-a-new-screen-without-code
+  (let [{:keys [result ending sent reads]} (decided-on "allow" "consent_changed" "não usar")]
+    (same {:outcome :consent-changed} result)
+    (holds (= :commit ending) "a invalidação da prova antiga é confirmada")
+    (holds (= [["decide_oauth_consent_v2" true true]] sent))
+    (holds (= 0 reads) "sem destino não há releitura do cadastro"))
+  (testing "a recusa não reapresenta"
+    (let [{:keys [result reads]} (decided-on "deny" "consent_changed" "não usar")]
+      (same (refused :consent-changed) result)
+      (holds (= 0 reads)))))
+
+(deftest the-decision-keeps-refusals-local-and-undoes-a-refused-destination
+  (doseq [[decision approve? recorded] [["allow" true "approved"] ["deny" false "denied"]]]
+    (testing decision
+      (let [{:keys [result ending sent]} (decided-on decision recorded "destino sintético")]
+        (holds (= {:outcome :redirect :location "destino sintético"} result))
+        (holds (= :commit ending))
+        (holds (= [["decide_oauth_consent_v2" approve? approve?]] sent)))
+      (let [{:keys [result ending]} (decided-on decision recorded nil)]
+        (same (refused :destination) result)
+        (holds (= :rollback ending)))
+      (doseq [status ["unavailable" "session_changed" "session_invalid" "access_denied"]]
+        (testing status
+          (let [{:keys [result ending reads]} (decided-on decision status "não usar")]
+            (same (refused (keyword (str/replace status "_" "-"))) result)
+            (holds (= :commit ending))
+            (holds (= 0 reads))))))))
 
 ;; --- sigilo do próprio teste -------------------------------------------------
 

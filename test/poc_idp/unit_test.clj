@@ -95,16 +95,24 @@
         realm-id #uuid "00000000-0000-4000-8000-000000000001"
         intent-id #uuid "00000000-0000-4000-8000-000000000002"
         proof "proof<&\"'"
+        decision-view {:realm-name "Realm <A&>" :subject-name "user<&@example.test"
+                       :application-name "App <One>" :client-id "client&1" :api-name "resource<api>"
+                       :environment "HML & QA" :audience "https://api.example.test/a?x=1&y=2"
+                       :scopes ["read<&" "write>"] :openid? true
+                       :registered-redirect-uri "https://client.example.test:8443/callback?registered=1"}
         login (login-page realm-id intent-id {:realm-name "Realm <A&>"} proof)
-        decision (decision-page realm-id intent-id
-                                {:realm-name "Realm <A&>" :subject-name "user<&@example.test"
-                                 :application-name "App <One>" :client-id "client&1" :api-name "resource<api>"
-                                 :environment "HML & QA" :audience "https://api.example.test/a?x=1&y=2"
-                                 :scopes ["read<&" "write>"] :openid? true
-                                 :registered-redirect-uri "https://client.example.test:8443/callback?registered=1"}
-                                proof)
+        decision (decision-page realm-id intent-id decision-view proof)
+        refresh-decision (decision-page realm-id intent-id (assoc decision-view :refresh-enabled? true) proof)
+        refresh-decision-no-openid (decision-page realm-id intent-id
+                                                  (assoc decision-view :refresh-enabled? true :openid? false) proof)
+        refresh-disabled (decision-page realm-id intent-id (assoc decision-view :refresh-enabled? false) proof)
+        refresh-text-value (decision-page realm-id intent-id (assoc decision-view :refresh-enabled? "true") proof)
         login-body (:body login)
-        decision-body (:body decision)]
+        decision-body (:body decision)
+        refresh-body (:body refresh-decision)
+        refresh-message "Enquanto sua sessão estiver ativa, esta aplicação poderá renovar o acesso a esta API sem pedir sua autorização novamente. A renovação não prolonga a sessão."
+        refresh-paragraph (str "<p>" refresh-message "</p>")
+        refresh-form (second (re-find #"(?s)(<form\b.*?</form>)" refresh-body))]
     (testing "login is script-free, uses only the UUID path, and has one proof field"
       (is (= "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
              (get-in login [:headers "content-security-policy"])))
@@ -136,6 +144,17 @@
       (is (str/includes? decision-body "identificação da conta (openid)"))
       (is (not (str/includes? decision-body "?registered=1")))
       (is (not (re-find #"(?i)state|nonce|challenge" decision-body)))
+      (is (str/includes? refresh-body refresh-message))
+      (is (= 1 (count (re-seq (re-pattern (java.util.regex.Pattern/quote refresh-paragraph)) refresh-body))))
+      (is (< (str/index-of refresh-body refresh-message) (str/index-of refresh-body "<button")))
+      (is (= decision-body (str/replace-first refresh-body refresh-paragraph "")))
+      (is (str/includes? (:body refresh-decision-no-openid) refresh-message))
+      (is (not (str/includes? (:body refresh-decision-no-openid) "identificação da conta (openid)")))
+      (is (= (:headers decision) (:headers refresh-decision)))
+      (is (= ["proof" "decision" "decision"]
+             (mapv second (re-seq #"name=\"([^\"]+)\"" refresh-form))))
+      (is (= decision-body (:body refresh-disabled)))
+      (is (= decision-body (:body refresh-text-value)))
       (is (thrown? clojure.lang.ExceptionInfo
                    (decision-page realm-id intent-id
                                   {:realm-name "Realm" :subject-name "user@example.test" :application-name "App"
