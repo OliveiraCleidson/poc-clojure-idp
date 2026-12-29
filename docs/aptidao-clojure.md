@@ -10,21 +10,37 @@ bash scripts/aptidao.sh --metrics            # tabela TSV por namespace de src
 bash scripts/aptidao.sh --self-test          # exemplos sintéticos, com desfecho esperado para cada um
 bash scripts/aptidao.sh --fixture <nome>     # um exemplo, com o código de saída real
 bash scripts/aptidao.sh --only-src <raiz>    # só fontes de src
+bash scripts/aptidao.sh --contracts <referencia.smithy> <nome>  # contrato Smithy offline
 ```
 
 Saída: `0` aprovado, `1` violação, `2` análise impossível (sintaxe inválida, fonte ausente, uso incorreto). Uma falha ao carregar o próprio verificador sai com `1`.
 
 `--only-src` não avalia os contratos por símbolo, os aliases de `deps.edn`, o classpath das suítes nem o registro dos testes.
 
-Na rotina, antes da regressão:
+
+## Verificação do contrato Smithy
+
+O comando focal valida o modelo local, compara duas gerações e compila e importa o pacote de consumo. Ele não inicia o IdP nem testa o servidor. Use um arquivo Smithy anterior, preservado fora do checkout, como referência independente. Por exemplo, guarde a versão aprovada de `contracts/list-realm-users.smithy` em um diretório protegido contra alterações antes de editar o modelo atual. Não use a própria candidata como referência. O SHA-256 do modelo usado pelos autocontroles desta versão é `6529fb448311d6de04d4eec23117c143c6996e07234cea5a633b54a74f55b792`.
 
 ```sh
-bash scripts/aptidao.sh && clojure -M:test && clojure -M:test-integration
+bash scripts/aptidao.sh --contracts <referencia.smithy> <nome>
 ```
 
-Não use `clojure -A:lint -M <arquivo>`: os `:main-opts` do alias são herdados, o clj-kondo imprime a ajuda e sai `0` sem verificar nada. O script reaproveita apenas o classpath.
+O nome precisa ser único. O comando cria as saídas `aptidao-<nome>-g1`, `aptidao-<nome>-g2` e o consumidor `aptidao-<nome>-n1`. Para a prova HTTP separada, informe `IDP_SDK_RUN=aptidao-<nome>-n1`; siga [`contracts/prova-http/README.md`](../contracts/prova-http/README.md). A igualdade do JSON decodificado com a página da SDK protege a fidelidade da resposta nesta revisão. Uma diferença detectada, sozinha, não demonstra quebra para clientes anteriores.
 
-Ao mudar uma regra, rode também `--self-test`.
+Requisitos locais: JDK 21, Maven 3.10.0, Node 24.22.0 e npm 11.19.1, com `JAVA_HOME`, `MAVEN_HOME` e `NODE_HOME` apontando para essas instalações. Os caches privados precisam existir em `.local/generated/smithy/m2/` e `.local/generated/npm/cache/`. Para prepará-los, use os comandos existentes `bash contracts/tooling/gerar.sh resolve <nome>` e `bash contracts/tooling/pacote.sh baixar <nome>` em ambiente autorizado. Depois disso, `--contracts` usa `gerar.sh resolve-offline`, confere os 22 JARs com `contracts/tooling/jars.sha256` e não resolve dependências pela rede. O comando também exige saídas ainda não usadas e grava somente sob `.local/generated/`. Com os caches prontos, execute em ambiente limpo, com diretórios de usuário e temporários privados e rede bloqueada.
+
+A comparação de evolução recebe os modelos Smithy puros. `validate` e `build` incluem o protocolo `contracts/tooling/protocolo-restjson1.smithy` para gerar OpenAPI. As verificações conferem serviço, operação, vínculos, campos, tipos, erros e correlação. O consumidor é empacotado e importado em diretório isolado. O tipo TypeScript para `int64` é `number`, sem precisão exata garantida para todos os valores possíveis.
+
+Os autocontroles sintéticos têm execução separada e usam a mesma referência independente:
+
+```sh
+bash contracts/tooling/aptidao-controles.sh <referencia.smithy> <nome>
+```
+
+Eles precisam também de Python 3 e `tar`. Criam cópias privadas e verificam mudanças compatíveis, remoção da operação, entrada obrigatória, diferenças de bytes, referência inválida e ferramenta ausente. Os resultados ficam sob `.local/generated/smithy/controles-<nome>/`. Essa verificação offline não testa o servidor.
+
+A prova HTTP da SDK é distinta e está descrita em [`contracts/prova-http/README.md`](../contracts/prova-http/README.md). Ela usa o consumidor produzido por `--contracts` e exercita o Ring/Jetty e o banco descartável segundo seus próprios pré-requisitos.
 
 ## Como decidir onde investigar
 

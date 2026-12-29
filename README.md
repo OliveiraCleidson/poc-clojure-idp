@@ -173,6 +173,10 @@ Saúde: `GET /api/health/live` mede progresso interno; `GET /api/health/ready` e
 
 A interface de login identifica claramente o realm pelo UUID na URL e mostra seu nome. Realm desconhecido falha sem fallback; inativos bloqueiam login e a administração pode reativar. Cookie é opaco, escopado por caminho/realm, HttpOnly, SameSite=Lax e Secure quando a origem canônica é HTTPS. Login/logout exigem Origin com mesmo scheme, host e porta efetiva da origem configurada, além de token CSRF de dupla submissão; diferenças de caixa em scheme/host e porta padrão explícita/implícita são aceitas, enquanto outra origem é recusada. Um script local mínimo envia os formulários no mesmo origin para que o navegador inclua Origin, sem adicionar uma etapa de build de frontend. Sessões persistem fora da JVM, expiram após 30 min de inatividade ou 8 h absolutas e são revogadas ao sair/desativar. Sessões anteriores à desativação não voltam após reativação; a geração também bloqueia emissão atrasada de login. Não há Svelte.
 
+## Contratos Smithy e SDK
+
+O contrato de `ListRealmUsers` está em [contracts/](contracts/CONVENCOES.md). Para validar o modelo, comparar gerações e compilar/importar o consumidor, use o [comando único de aptidão](docs/aptidao-clojure.md#verificação-do-contrato-smithy). A chamada contra o IdP é uma [prova HTTP separada](contracts/prova-http/README.md).
+
 ## Regressão Clojure
 
 As versões do Clojure e das ferramentas de desenvolvimento estão em [deps.edn](deps.edn). Consulte as [verificações de arquitetura](docs/aptidao-clojure.md) para interpretar os resultados e executar os autocontroles.
