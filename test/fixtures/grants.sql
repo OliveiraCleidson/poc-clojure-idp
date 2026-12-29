@@ -130,6 +130,11 @@ BEGIN
         GRANT EXECUTE ON FUNCTION idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid) TO idp_runtime;
     END IF;
 
+    -- V025: a web lê a decisão do UserInfo somente pela função.
+    IF to_regprocedure('idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid) TO idp_runtime;
+    END IF;
+
     -- O provisionador insere exatamente nas quatro colunas. Excesso conta o que herda, o que vem de PUBLIC e o
     -- que pode assumir por vínculo. A matriz não revoga concessão feita a terceiros: recusa.
     SELECT string_agg(a.attname, ', ' ORDER BY a.attnum) INTO v_wrong
@@ -184,9 +189,9 @@ BEGIN
         RAISE EXCEPTION 'grants: recuperação de senha: %', v_wrong USING ERRCODE = '42501';
     END IF;
 
-    -- V016 a V022 e V024: a leitura do cliente, a intenção, o resgate, as concessões, a rotação e a introspecção são
-    -- só do runtime: nenhum outro login os alcança, por herança ou SET ROLE, e eles não se somam à autoridade de outro
-    -- serviço.
+    -- V016 a V022, V024 e V025: a leitura do cliente, a intenção, o resgate, as concessões, a rotação, a introspecção
+    -- e o UserInfo são só do runtime: nenhum outro login os alcança, por herança ou SET ROLE, e eles não se somam à
+    -- autoridade de outro serviço.
     SELECT string_agg(DISTINCT CASE p.proname WHEN 'read_oauth_client' THEN 'leitura OAuth'
                                               WHEN 'redeem_oauth_code' THEN 'resgate OAuth'
                                               WHEN 'redeem_oauth_code_v2' THEN 'resgate OAuth'
@@ -196,6 +201,7 @@ BEGIN
                                               WHEN 'revoke_oauth_grant' THEN 'concessão OAuth'
                                               WHEN 'authenticate_oauth_resource' THEN 'introspecção OAuth'
                                               WHEN 'introspect_oauth_access' THEN 'introspecção OAuth'
+                                              WHEN 'read_oauth_userinfo' THEN 'UserInfo OAuth'
                                               ELSE 'intenção OAuth' END
                                || ' ao alcance de ' || r.rolname, '; ') INTO v_wrong
       FROM pg_proc p
@@ -206,7 +212,7 @@ BEGIN
                          'decide_oauth_intent', 'redeem_oauth_code', 'redeem_oauth_code_v2', 'list_oauth_grants',
                          'revoke_oauth_grant', 'prepare_oauth_consent_v2', 'decide_oauth_consent_v2',
                          'redeem_oauth_code_v3', 'rotate_oauth_refresh', 'authenticate_oauth_resource',
-                         'introspect_oauth_access')
+                         'introspect_oauth_access', 'read_oauth_userinfo')
        AND NOT r.rolsuper AND r.rolname <> 'idp_migrator'
        AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
             OR EXISTS (SELECT 1 FROM pg_roles g

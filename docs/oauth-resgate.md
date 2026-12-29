@@ -81,7 +81,7 @@ REVOKE SELECT (intent_id, realm_id, user_id, session_hash, access_mark, scope_ma
 ## Limites
 
 - **Recuperação e invalidação.** Sair, trocar ou recuperar a senha, suspender a conta ou desativar o realm apagam a sessão da decisão, e o código não trocado deixa de valer; o usuário recomeça o pedido.
-- **A [lista de concessões](oauth-concessoes.md), o [giro do refresh token](oauth-renovacao.md#giro) e a [verificação interna](oauth-introspeccao.md) consultam `revoked_at`.** Sem endpoint de introspecção, um token já assinado continua aceito por quem só confere a assinatura, até expirar.
+- **A [lista de concessões](oauth-concessoes.md), o [giro do refresh token](oauth-renovacao.md#giro) e a [verificação interna](oauth-introspeccao.md) consultam `revoked_at`.** Um token já assinado continua aceito por quem só confere a assinatura, até expirar.
 - O adaptador não distingue parâmetro ausente de inválido: o endpoint precisará responder `invalid_request` ao que faltar antes de chamá-lo.
 - Não há limite de taxa nas tentativas de troca.
 - Resgates não são apagados.

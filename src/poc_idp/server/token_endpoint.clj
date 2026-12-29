@@ -101,7 +101,7 @@
   (when (and (<= (count part) (* 3 size)) (re-matches form-encoded-pattern part))
     (URLDecoder/decode part StandardCharsets/ISO_8859_1)))
 
-(defn- basic-client
+(defn basic-client
   "{:client-id uuid :secret-hash bytes} das credenciais Basic, ou nil se não forem o base64 de um UUID e de um segredo
   na forma emitida. Do segredo só sai o SHA-256 do texto ASCII."
   [token68]

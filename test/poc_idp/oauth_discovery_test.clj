@@ -48,24 +48,48 @@
 (defn- active-realm [_ realm-id]
   {:id realm-id :display_name marker :active true})
 
+(defn announced
+  "O mapa exato que a descoberta publica para issuer sem a chave do logout, escrito por extenso."
+  [issuer]
+  {"issuer" issuer
+   "authorization_endpoint" (str issuer "/authorize")
+   "token_endpoint" (str issuer "/token")
+   "userinfo_endpoint" (str issuer "/userinfo")
+   "introspection_endpoint" (str issuer "/introspect")
+   "jwks_uri" (str issuer "/jwks")
+   "response_types_supported" ["code"]
+   "response_modes_supported" ["query"]
+   "grant_types_supported" ["authorization_code" "refresh_token"]
+   "code_challenge_methods_supported" ["S256"]
+   "token_endpoint_auth_methods_supported" ["none" "client_secret_basic"]
+   "introspection_endpoint_auth_methods_supported" ["client_secret_basic"]
+   "subject_types_supported" ["public"]
+   "id_token_signing_alg_values_supported" ["RS256"]
+   "scopes_supported" ["openid"]
+   "authorization_response_iss_parameter_supported" true
+   "request_parameter_supported" false
+   "request_uri_parameter_supported" false})
+
+(defn announced-with-logout
+  "announced mais o único campo que a chave do logout acrescenta."
+  [issuer]
+  (assoc (announced issuer) "end_session_endpoint" (str issuer "/end-session")))
+
 (deftest the-metadata-announces-only-this-profile
   (let [issuer (str origin "/realms/" realm-a)]
-    (is (= {"issuer" issuer
-            "authorization_endpoint" (str issuer "/authorize")
-            "token_endpoint" (str issuer "/token")
-            "jwks_uri" (str issuer "/jwks")
-            "response_types_supported" ["code"]
-            "response_modes_supported" ["query"]
-            "grant_types_supported" ["authorization_code"]
-            "code_challenge_methods_supported" ["S256"]
-            "token_endpoint_auth_methods_supported" ["none" "client_secret_basic"]
-            "subject_types_supported" ["public"]
-            "id_token_signing_alg_values_supported" ["RS256"]
-            "scopes_supported" ["openid"]
-            "authorization_response_iss_parameter_supported" true
-            "request_parameter_supported" false
-            "request_uri_parameter_supported" false}
-           (discovery/metadata issuer)))))
+    (is (= (announced issuer) (discovery/metadata issuer)))
+    (is (= (announced issuer) (discovery/metadata issuer false)))
+    (is (= (announced-with-logout issuer) (discovery/metadata issuer true)))))
+
+(deftest only-the-logout-endpoint-varies-with-the-key
+  (let [[signing-keys _] (loaded-keys realm-a)
+        issuer (str origin "/realms/" realm-a)
+        ask (fn [endpoint logout?] (discovery/response :ds signing-keys origin realm-a endpoint logout?))]
+    (with-redefs [realms/find-by-id active-realm]
+      (holds (= (announced issuer) (json/read-str (:body (ask :discovery false)))))
+      (holds (= (announced-with-logout issuer) (json/read-str (:body (ask :discovery true)))))
+      (holds (= (:headers (ask :discovery false)) (:headers (ask :discovery true))))
+      (holds (= (ask :jwks false) (ask :jwks true))))))
 
 (deftest each-realm-publishes-its-own-issuer-and-keys
   (let [[signing-keys private-values] (loaded-keys realm-a realm-b)
@@ -103,17 +127,19 @@
                  ["origem HTTP" signing-keys "http://idp.example.test" realm-a]
                  ["origem com caminho" signing-keys "https://idp.example.test/base" realm-a]
                  ["realm que não é UUID" signing-keys origin (str realm-a)]]
-                endpoint endpoints]
+                endpoint endpoints
+                logout? [false true]]
           (testing label
-            (holds (= not-found (discovery/response :ds keys-used public-origin realm-id endpoint)))))
+            (holds (= not-found (discovery/response :ds keys-used public-origin realm-id endpoint logout?)))))
         (holds (= not-found (discovery/response :ds signing-keys origin realm-a :token)))
         (holds (= [] @queried)))
       (doseq [[label found] [["realm inexistente" nil] ["realm desativado" {:id realm-a :active false}]]
-              endpoint endpoints]
+              endpoint endpoints
+              logout? [false true]]
         (testing label
           (reset! row found)
           (reset! queried [])
-          (holds (= not-found (discovery/response :ds signing-keys origin realm-a endpoint)))
+          (holds (= not-found (discovery/response :ds signing-keys origin realm-a endpoint logout?)))
           (holds (= [realm-a] @queried)))))))
 
 (deftest a-database-failure-leaks-nothing

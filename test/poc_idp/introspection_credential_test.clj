@@ -7,6 +7,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [next.jdbc :as jdbc]
+            [poc-idp.application-test :as app-test]
             [poc-idp.auth :as auth]
             [poc-idp.client-credential-test :as client-credential-test]
             [poc-idp.client-credential-unit-test :as files :refer [child present?]]
@@ -175,6 +176,23 @@
     (check (str label ": motivo") (str/includes? (str (:message seen)) reason))
     (check (str label ": sem DETAIL") (:without-detail? seen))))
 
+(def ^:private userinfo-guard "oauth_introspection_credentials_userinfo_guard")
+
+(defn- without-userinfo-guard
+  "Recusa de sql-params com a guarda do UserInfo desligada só nesta transação, sempre desfeita. O operador não
+  insere nesta tabela: a escrita sai pela manutenção, como na recusa da guarda."
+  [sql-params]
+  (with-open [root (d/superuser)]
+    (app-test/violation
+     #(jdbc/with-transaction [tx root {:rollback-only true}]
+        (jdbc/execute! tx [(str "ALTER TABLE " table " DISABLE TRIGGER " userinfo-guard)])
+        (jdbc/execute! tx sql-params)))))
+
+(defn- userinfo-guard-state []
+  (:state (first (it/independent-query
+                  "SELECT tgenabled::text AS state FROM pg_trigger WHERE tgrelid = ?::regclass AND tgname = ?"
+                  table userinfo-guard))))
+
 (deftest two-places-with-final-audited-retirement-through-the-cli
   (safely
    (with-fixture "Introspecção giro"
@@ -308,14 +326,20 @@
                      (redeem-status runtime-ds base (:secret base))))
            (testing "o banco recusa o vínculo cruzado e o terceiro lugar, também para a manutenção"
              (let [empty-one (assoc prod :resource (resource! admin-ds realm "vazia" "prod"))
+                   row (fn [realm resource slot size]
+                         [(str "INSERT INTO " table " (id, realm_id, resource_id, slot, secret_hash, actor_role, "
+                               "connection_role, correlation, created_at) VALUES (gen_random_uuid(), ?::uuid, "
+                               "?::uuid, ?, ?, 'fixture', 'fixture', gen_random_uuid(), clock_timestamp())")
+                          realm resource (short slot) (byte-array size)])
                    insert (fn [realm resource slot size]
-                            (d/sql-state
-                             #(it/independent-query
-                               (str "INSERT INTO " table " (id, realm_id, resource_id, slot, secret_hash, actor_role, "
-                                    "connection_role, correlation, created_at) VALUES (gen_random_uuid(), ?::uuid, "
-                                    "?::uuid, ?, ?, 'fixture', 'fixture', gen_random_uuid(), clock_timestamp())")
-                               realm resource (short slot) (byte-array size))))]
-               (expect "API de outro realm" "23503" (insert (:realm neighbour) (:resource empty-one) 1 32))
+                            (d/sql-state #(apply it/independent-query (row realm resource slot size))))
+                   crossed (row (:realm neighbour) (:resource empty-one) 1 32)]
+               (expect "API de outro realm: guarda do UserInfo" ["23503" userinfo-guard]
+                       (app-test/violation #(apply it/independent-query crossed)))
+               (expect "API de outro realm: sem a guarda, a própria FK"
+                       ["23503" "oauth_introspection_credentials_resource_fk"]
+                       (without-userinfo-guard crossed))
+               (expect "a guarda segue ligada" "O" (userinfo-guard-state))
                (expect "lugar ocupado" "23505" (insert realm (:resource prod) 1 32))
                (expect "terceiro lugar" "23514" (insert realm (:resource empty-one) 3 32))
                (expect "derivado curto" "23514" (insert realm (:resource empty-one) 1 31))))))))))

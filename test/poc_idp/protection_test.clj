@@ -432,7 +432,8 @@
                 (doseq [routine ["idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"
                                  "idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
                                  "idp_api.authenticate_oauth_resource(uuid, uuid, bytea)"
-                                 "idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid)"]]
+                                 "idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid)"
+                                 "idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid)"]]
                   (is (= [{:allowed true}]
                          (d/query root "SELECT has_function_privilege(?, ?, 'EXECUTE') AS allowed" login routine))
                       routine)
@@ -674,7 +675,8 @@
         renewal ["idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea)"
                  "idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)"
                  "idp_api.authenticate_oauth_resource(uuid, uuid, bytea)"
-                 "idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid)"]
+                 "idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid)"
+                 "idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid)"]
         acl-state "SELECT proacl::text AS acl FROM pg_proc WHERE oid = 'idp_api.accept_invite(uuid, uuid, text, uuid)'::regprocedure"
         configured-url (fn [login]
                          (url-of database (str "options=-c%20idp.runtime_login%3D" login)))]
@@ -708,7 +710,8 @@
                 "REVOKE EXECUTE ON FUNCTION idp_api.redeem_oauth_code_v3(uuid, uuid, bytea, text, bytea, text, text, bytea) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.authenticate_oauth_resource(uuid, uuid, bytea) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid) FROM idp_runtime")
+                "REVOKE EXECUTE ON FUNCTION idp_api.introspect_oauth_access(uuid, uuid, bytea, text, uuid) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid) FROM idp_runtime")
           (doseq [[label login bootstrap-state migrate-state]
                   [["operador configurado" "idp_operator" "42501" "42501"]
                    ["papel sem login" no-login "42501" "42501"]]]
@@ -846,6 +849,39 @@
           (assert-provisioning-by-column root database)
           (apply-grants! root database)
           (assert-provisioning-by-column root database))))))
+
+(deftest userinfo-migration-adds-only-its-routines-and-refuses-drift
+  (let [database "poc_idp_userinfo_acl_test"]
+    (with-database database
+      (fn [root]
+        (with-redefs [migrations/migrations (vec (take 24 migrations/migrations))]
+          (install! root database "idp_runtime"))
+        (testing "a V025 só acrescenta três rotinas, sem privilégio de relação e sem mudar as anteriores"
+          (let [routines (d/query root d/userinfo-routines)
+                privileges (d/query root d/userinfo-privileges)]
+            (is (migrate! database))
+            (let [upgraded (d/query root d/userinfo-routines)]
+              (is (= #{"public.guard_userinfo_resource" "public.guard_userinfo_dependency"
+                       "idp_api.read_oauth_userinfo"}
+                     (set (map :routine (remove (set routines) upgraded)))))
+              (is (empty? (remove (set upgraded) routines)) "rotinas anteriores intactas"))
+            (is (= privileges (d/query root d/userinfo-privileges)))
+            (is (= [] (d/query root d/userinfo-grantees)) "antes da matriz, só o dono")
+            (apply-grants! root database)
+            (is (= [{:routine "read_oauth_userinfo" :grantee "idp_runtime" :is_grantable false}]
+                   (d/query root d/userinfo-grantees)))))
+        (let [state #(mapv (partial d/query root) [boundary-state d/userinfo-routines d/userinfo-triggers])]
+          (doseq [[label expected finding [break restore]] d/userinfo-drifts]
+            (testing label
+              (sql! root break)
+              (try
+                (let [before (state)
+                      [code message] (failure #(migrate! database))]
+                  (is (= expected code))
+                  (is (str/includes? (str message) finding))
+                  (is (= before (state)) "recusa sem reparo"))
+                (finally (sql! root restore)))
+              (is (migrate! database) "restabelecido"))))))))
 
 (deftest effective-password-hash-write-by-a-service-role-is-refused
   (let [database "poc_idp_hash_write_test"

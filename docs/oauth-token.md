@@ -2,7 +2,7 @@
 
 `POST /realms/<uuid>/token` troca um código de autorização por token, com PKCE S256, para o cliente público e para o [confidencial](oauth-confidencial.md), que se autentica por `client_secret_basic`. A mesma rota [gira o refresh token](#giro-do-refresh-token) do confidencial. `poc-idp.server.token-endpoint` lê o pedido, decide CORS e traduz o resultado. Quem resgata o código e monta a resposta é `poc-idp.oauth.exchange/exchange!`; quem assina é o `issue!` de `poc-idp.oauth.signing/signer`.
 
-**Estado.** Conferido por testes sobre o handler Ring e o PostgreSQL, do `authorize` ao token (`oauth_emission_test.clj`, foco `--oauth-emission-tests`); o confidencial, do código ao token (`oauth_confidential_token_test.clj`, foco `--oauth-confidential-token-tests`). O servidor atual exige o esquema V022 e a matriz reaplicada. As referências de teste deste parágrafo não cobrem o giro. Não há prova em navegador, com TLS real ou dessa jornada por HTTP na rede. Sem `IDP_SIGNING_KEYS_DIR` toda troca válida responde 503 e nenhum código é consumido.
+**Estado.** Conferido por testes sobre o handler Ring e o PostgreSQL, do `authorize` ao token (`oauth_emission_test.clj`, foco `--oauth-emission-tests`); o confidencial, do código ao token (`oauth_confidential_token_test.clj`, foco `--oauth-confidential-token-tests`). O giro do refresh token entrou com a V022. A revisão atual vai até a V025: aplique o bootstrap, o `migrate` e a matriz desta revisão, [nesta ordem](oauth-userinfo.md#instalação-e-reaplicação). A subida não confere o esquema, e a falta do que uma rota usa só aparece na chamada dela. Quem vem da V021 segue também o [corte da V021 para a V022](oauth-renovacao.md#corte-da-v021-para-a-v022), escrito antes das migrações seguintes. As referências de teste deste parágrafo não cobrem o giro. Não há prova em navegador, com TLS real ou dessa jornada por HTTP na rede. Sem `IDP_SIGNING_KEYS_DIR` toda troca válida responde 503 e nenhum código é consumido.
 
 ## Configuração
 
@@ -120,7 +120,7 @@ No giro, o cliente também não deve reenviar o mesmo refresh token depois de um
 
 A entrada captura `Error` além de `Exception` e responde o mesmo 503, registrando só a classe da falha em `token_failure`. `VirtualMachineError` (`OutOfMemoryError`, `StackOverflowError`, `InternalError`, `UnknownError`) e `ThreadDeath` não são capturados: sobem como vieram, da entrada ao servidor. `LinkageError` e `AssertionError` contam como falha comum.
 
-O que escapa da aplicação chega ao Jetty, cuja página padrão (11.0.21) traz mensagem, causas e pilha. `start!` configura no `Server` um `ErrorHandler` de corpo fixo: o status é o que o Jetty escolheu e o corpo é `Erro interno.`, em `text/plain`, com `no-store`. Vale para qualquer rota e para requisição malformada. Respostas que a aplicação devolve não passam por ele. Métodos além de `GET`, `POST` e `HEAD` recebem o status sem corpo.
+O que escapa da aplicação chega ao Jetty, cuja página padrão (11.0.21) traz mensagem, causas e pilha. `start!` configura no `Server`, por `configure-jetty!` em `server/jetty.clj`, um `ErrorHandler` de corpo fixo: o status é o que o Jetty escolheu e o corpo é `Erro interno.`, em `text/plain`, com `no-store`. Vale para qualquer rota e para requisição malformada. Respostas que a aplicação devolve não passam por ele. Métodos além de `GET`, `POST` e `HEAD` recebem o status sem corpo.
 
 `token_jetty_test.clj` confere isso num Jetty local, em 127.0.0.1, com o mesmo configurador de `start!` e erros sintéticos; ele abre uma porta e por isso roda no runner de integração (`--oauth-jetty-tests`), não no de unidade.
 
@@ -130,14 +130,14 @@ O que escapa da aplicação chega ao Jetty, cuja página padrão (11.0.21) traz 
 
 | Ponto | Contrato |
 | --- | --- |
-| `(token-endpoint/realm-of request)` | UUID de um `POST /realms/<uuid minúsculo>/token`, senão `nil` |
+| `(routes/token-realm request)`, em `server/routes.clj` | UUID de um `POST /realms/<uuid minúsculo>/token`, senão `nil` |
 | `(token-endpoint/handle deps realm-id request correlation)` | resposta Ring, sem `x-correlation-id`, que o servidor acrescenta |
 | `deps` | `:ds :origin :signer-for :exchange! :same-origin? :form-type? :max-body-bytes` |
 | `(signer-for realm-id)` | o `issue!` do realm, ou `nil` sem chave configurada |
 | `(exchange! ds realm-id grant issue!)` | `{:status :ok :body json}`, `{:status :invalid-grant}`, `{:status :invalid-target}`, `{:status :invalid-scope}` ou `{:status :invalid-client}` |
 | `grant` | `{:client-id UUID :redirect-uri :code :code-verifier :resource}`; `:resource` `nil` se ausente; com `Basic`, também `:secret-hash` (32 bytes). No giro, `{:grant-type :refresh-token :refresh-token :resource :scope :correlation :client-id :secret-hash}` |
 
-O `deps` é montado a cada pedido em `server.clj`.
+O `deps` é montado a cada pedido em `server.clj`. O reconhecimento do pedido e as políticas de limite de corpo, `wrap-params` e `csrf_match` ficam em `server/routes.clj`.
 
 ## Log
 
@@ -145,14 +145,22 @@ A linha `http_request` traz `status`, `correlation` e `csrf_match` nulo (não h�
 
 ## Limites
 
-Não há limite de taxa, inclusive para tentativas de segredo, `client_credentials`, `client_secret_post`, refresh token, introspecção nem revogação. A [descoberta e o JWKS](oauth-descoberta.md) são rotas de leitura à parte, sobre as mesmas chaves. O limite do corpo é conferido aqui, para o erro sair em JSON; o servidor não o aplica antes nesta rota.
+- **Taxa.** Não há limite de taxa em `/token`, na troca do código e no giro, nem em `/introspect`, inclusive para tentativas de segredo.
+- **Refresh token.** O [giro](#giro-do-refresh-token) existe só para o cliente confidencial, que se autentica por `client_secret_basic`.
+- **Introspecção.** É outra [rota](oauth-introspeccao.md#rota-http). Quem se autentica nela é a instância da API, com a [credencial própria](oauth-introspeccao-credenciais.md), e não o cliente. Ela não dá refresh token por ativo.
+- **O que não existe.** `client_credentials`, `client_secret_post` e endpoint de revogação.
+- **Corpo de `/token`.** O próprio endpoint confere o teto, para o erro sair em JSON. O servidor não o aplica antes nessa rota.
+
+A [descoberta e o JWKS](oauth-descoberta.md) são rotas de leitura à parte, sobre as mesmas chaves.
 
 ## Desligar e retirar
 
-Para desligar sem mudar código, remover `IDP_SIGNING_KEYS_DIR` e reiniciar todas as réplicas: a troca responde 503 sem consumir o código, o giro de uma geração viva responde 503 sem consumi-la e um reuso continua revogando. A [descoberta e o JWKS](oauth-descoberta.md) respondem 404. O `authorize` continua entregando códigos, que vencem sem uso. Tokens já emitidos valem até `exp` para quem só confere a assinatura com o JWKS em cache.
+Para desligar sem mudar código, remover `IDP_SIGNING_KEYS_DIR` e reiniciar todas as réplicas: a troca responde 503 sem consumir o código, o giro de uma geração viva responde 503 sem consumi-la e um reuso continua revogando. A [introspecção](oauth-introspeccao.md#rota-http) responde 503 a uma credencial reconhecida. A [descoberta e o JWKS](oauth-descoberta.md) respondem 404. O `authorize` continua entregando códigos, que vencem sem uso. Tokens já emitidos valem até `exp` para quem só confere a assinatura com o JWKS em cache.
 
-Para voltar o servidor anterior, que não autentica cliente, mantendo a V020, [suspender antes os confidenciais](oauth-confidencial.md#recuo-do-servidor-mantendo-a-v020).
+Só em banco que parou na V020, voltar o servidor anterior, que não autentica cliente, exige [suspender antes os confidenciais](oauth-confidencial.md#recuo-do-servidor-mantendo-a-v020). Essa receita de suspensão é histórica, exclusiva da V020, e não se aplica à V021 nem a versões posteriores.
 
-Para retirar o código, remover os registros dos testes nos runners, depois as três rotas e a carga das chaves em `server.clj`, depois `server/token_endpoint.clj` e os testes. Não há migração: a V018 e os resgates gravados permanecem, com [reversão própria](oauth-resgate.md#implantação-e-reversão).
+A rota de introspecção compartilha com a troca o `basic-client`, de `server/basic.clj`, e as mesmas chaves. Antes de retirar este código, faça o [recuo só da rota HTTP](oauth-introspeccao.md#recuo-só-da-rota-http).
+
+Para retirar o código, remover os registros dos testes nos runners, depois as três rotas e a carga das chaves em `server.clj`, com `token-realm`, as entradas dele nas políticas e `discovery-route`, em `server/routes.clj`, depois `server/token_endpoint.clj` e os testes. `server/basic.clj` fica enquanto a introspecção o usar. Numa árvore com UserInfo ou logout, a carga das chaves e `discovery-route` ficam, porque os dois usam as chaves e são anunciados na descoberta. O roteiro não foi ensaiado nessa árvore. Não há migração: a V018 e os resgates gravados permanecem, com [reversão própria](oauth-resgate.md#implantação-e-reversão).
 
 Com a V024, retirar código não é recuar o esquema. Preserve dados, ACLs, guardas e migrador e não execute `migrate`, bootstrap ou matriz de revisão anterior. O recuo documentado é só da aplicação, conforme o [guia de introspecção](oauth-introspeccao.md#recuo-só-da-aplicação).

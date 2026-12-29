@@ -94,7 +94,8 @@ BEGIN
                 ('add_oauth_introspection_credential', 'uuid, uuid, uuid, bytea, uuid'),
                 ('retire_oauth_introspection_credential', 'uuid, uuid, uuid, uuid'),
                 ('authenticate_oauth_resource', 'uuid, uuid, bytea'),
-                ('introspect_oauth_access', 'uuid, uuid, bytea, text, uuid'))
+                ('introspect_oauth_access', 'uuid, uuid, bytea, text, uuid'),
+                ('read_oauth_userinfo', 'uuid, uuid, uuid, uuid'))
     ),
     allowed(item) AS (
         SELECT format('%s.%s:%s', t, c, 'SELECT') FROM (VALUES
@@ -326,8 +327,8 @@ BEGIN
                           AND pg_has_role(r.oid, g.oid, 'MEMBER'))
         -- A leitura do cliente (V016) é só do runtime configurado: nenhum outro login a alcança, por herança ou SET ROLE,
         -- e ela não se soma à autoridade de outro serviço. Superusuários e o migrador são a manutenção confiável.
-        -- A intenção (V017, V021), o resgate (V018, V020, V022), as concessões (V019), a rotação (V022) e a
-        -- introspecção (V024) seguem a mesma regra.
+        -- A intenção (V017, V021), o resgate (V018, V020, V022), as concessões (V019), a rotação (V022), a
+        -- introspecção (V024) e o UserInfo (V025) seguem a mesma regra.
         UNION ALL SELECT DISTINCT CASE p.proname WHEN 'read_oauth_client' THEN 'leitura OAuth'
                                                  WHEN 'redeem_oauth_code' THEN 'resgate OAuth'
                                                  WHEN 'redeem_oauth_code_v2' THEN 'resgate OAuth'
@@ -337,6 +338,7 @@ BEGIN
                                                  WHEN 'revoke_oauth_grant' THEN 'concessão OAuth'
                                                  WHEN 'authenticate_oauth_resource' THEN 'introspecção OAuth'
                                                  WHEN 'introspect_oauth_access' THEN 'introspecção OAuth'
+                                                 WHEN 'read_oauth_userinfo' THEN 'UserInfo OAuth'
                                                  ELSE 'intenção OAuth' END
                || ' ao alcance de ' || r.rolname FROM pg_roles r
           JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
@@ -346,7 +348,8 @@ BEGIN
                              'consume_oauth_login_proof', 'decide_oauth_intent', 'redeem_oauth_code',
                              'list_oauth_grants', 'revoke_oauth_grant', 'redeem_oauth_code_v2',
                              'prepare_oauth_consent_v2', 'decide_oauth_consent_v2', 'redeem_oauth_code_v3',
-                             'rotate_oauth_refresh', 'authenticate_oauth_resource', 'introspect_oauth_access')
+                             'rotate_oauth_refresh', 'authenticate_oauth_resource', 'introspect_oauth_access',
+                             'read_oauth_userinfo')
            AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
                 OR EXISTS (SELECT 1 FROM pg_roles g
                             WHERE g.rolname IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')

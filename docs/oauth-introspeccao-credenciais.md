@@ -1,6 +1,6 @@
 # Credenciais de introspecção pela CLI
 
-**Ainda não há consulta online.** Não existe rota de introspecção e a descoberta não a anuncia. A V024 acrescenta uma [verificação interna](oauth-introspeccao.md), que confere estas credenciais e que nada no servidor chama. Cadastrar uma credencial não muda o que as rotas aceitam. Um token já assinado continua válido para quem confere a assinatura, até `exp`.
+**A consulta online é a [rota de introspecção](oauth-introspeccao.md#rota-http).** A API se autentica nela com estas credenciais, e a [descoberta](oauth-descoberta.md) anuncia a rota. Cadastrar uma credencial não muda o que as outras rotas aceitam. Um token já assinado continua válido para quem confere só a assinatura, até `exp`.
 
 A credencial pertence a uma API em um ambiente, a instância `<recurso-uuid>` de [`resource create`](recursos-e-escopos.md). Não vale para outra API, nem para a mesma API em outro ambiente. Não é credencial de cliente: não autentica no `POST /token`, e o segredo de um [cliente confidencial](oauth-credenciais-cli.md) não serve no lugar dela.
 
@@ -36,7 +36,7 @@ Há no máximo duas credenciais vigentes por API e ambiente.
 2. Entregue o arquivo a quem opera a API, por um canal seu.
 3. `list-introspection-credentials` para achar a antiga e `retire-introspection-credential` com o ID dela.
 
-Não há rota de consulta, e a verificação interna não registra qual credencial foi usada. Por isso o IdP não confirma que a API passou a usar o segredo novo.
+Nem a rota nem a verificação interna registram qual credencial foi usada. Por isso o IdP não confirma que a API passou a usar o segredo novo.
 
 A retirada é definitiva: não há reativação, nem reativando o realm. Repeti-la responde `changed: false` e mantém o ator, a correlação e o horário da primeira. Depois do commit, nenhuma nova chamada da verificação interna aceita a credencial. Uma chamada que já estava em curso segue o [limite da sobreposição](oauth-introspeccao.md#relógio-retrato-e-commit).
 
@@ -70,12 +70,15 @@ Se o processo morrer sem responder, o ID não foi informado. Guarde o `id` de ca
 
 ## Recuo só dos comandos
 
-O recuo tira os três comandos e mantém no lugar o esquema atual (V023 e V024), a matriz de privilégios e o migrador novos. Nada no banco muda.
+O recuo tira os três comandos e mantém no lugar o esquema atual (V023, V024 e V025), a matriz de privilégios e o migrador novos. Nada no banco muda.
 
-1. Com os comandos ainda disponíveis, liste e retire as credenciais que não devem continuar vigentes. Depois do recuo não há comando para isso. A que ficar vigente continua sendo aceita pela [verificação interna](oauth-introspeccao.md), ainda sem rota.
-2. Prepare a revisão atual sem os comandos: saem as entradas deles em `cli.clj`, o namespace `poc-idp.introspection-credentials` e o teste unitário dele, com o registro no `unit_runner`. Ficam o SQL da V023 e da V024, as duas em `migrations.clj`, a matriz ampliada na V006, em `api-bootstrap.sql` e em `grants.sql`, e o `delegation_test` com o inventário ampliado.
+1. Com os comandos ainda disponíveis, liste e retire as credenciais que não devem continuar vigentes. Depois do recuo não há comando para isso. A que ficar vigente continua sendo aceita pela [rota de introspecção](oauth-introspeccao.md#rota-http).
+2. Prepare a revisão atual sem os comandos: saem as entradas deles em `cli.clj`, o namespace `poc-idp.introspection-credentials` e o teste unitário dele, com o registro no `unit_runner`. Ficam o SQL da V023, da V024 e da V025, as três em `migrations.clj`, a matriz ampliada na V006, em `api-bootstrap.sql` e em `grants.sql`, e o `delegation_test` com o inventário ampliado.
 3. Ajuste o teste integrado `poc-idp.introspection-credential-test`, que também chama os comandos. O seletor `--oauth-introspection-credential-cli-tests` e a lista padrão do `test_runner` o executam: sem o ajuste, o executor cobra comandos que não existem mais. Mantenha o namespace e os registros dele, porque há provas de banco ali.
    - Ficam como estão `the-verifier-is-never-accepted-twice`, `concurrent-realms-cannot-both-register-the-same-verifier`, `the-functions-keep-the-v020-states-and-the-check-order`, `only-the-operator-reaches-the-metadata-and-the-management-functions` e `reapplies-populated-and-refuses-drift-and-undue-reach`.
+   - Os testes `oauth-introspection-route-test` e `oauth-userinfo-route-test` também preparam a credencial por `poc-idp.introspection-credentials`. Troque essa preparação por chamadas às funções da V023 e mantenha os dois registrados. O `oauth-logout-route-test` reaproveita as duas preparações por var privada, e a troca o alcança.
+   - O `oauth-userinfo-guard-test` chama os comandos pela CLI, inclusive num caso que precisa ser recusado pela guarda. Sem o comando ele recebe `usage_error` e falha: siga o [ajuste descrito](oauth-userinfo.md#introspecção-numa-árvore-com-userinfo), sem afrouxar o controle.
+   - Tirar um seletor não tira o namespace da lista padrão nem do `require`. Não apague namespace ou var que outro teste use, porque o `test_runner` inteiro deixa de carregar. O [guia do UserInfo](oauth-userinfo.md#introspecção-numa-árvore-com-userinfo) lista o que mais depende da introspecção.
    - Nos demais saem os passos que dependem dos comandos (`add`, `list-of`, `retire` e `it/cli`). As asserções de banco ficam, como as de FK, lugares, retirada definitiva e escrita sem efeito. Quando precisarem de preparação, use `add!` e `retire!`, que chamam as funções da V023.
 4. Revalide a suíte antes de publicar:
 
@@ -83,11 +86,13 @@ O recuo tira os três comandos e mantém no lugar o esquema atual (V023 e V024),
    bash scripts/aptidao.sh
    clojure -M:test
    clojure -M:test-integration --oauth-introspection-credential-cli-tests
+   clojure -M:test-integration --oauth-userinfo-guard-tests
+   clojure -M:test-integration --oauth-logout-route-tests
    clojure -M:test-integration
    ```
 
    Uma falha barra o recuo até a causa ser corrigida. Não pule nem esvazie teste, não afrouxe guarda e não tire o namespace dos registros para a suíte passar. Confira que o seletor ainda executa os casos que ficaram: um namespace esvaziado também passa.
-5. Não volte a uma revisão sem a V024 para rodar o bootstrap ou o `migrate`, e não reaplique a matriz antiga, porque a V006 anterior recusa função que não está na matriz dela.
+5. Não volte a uma revisão sem a V024, ou sem a V025 num banco que já a tem, para rodar o bootstrap ou o `migrate`, e não reaplique a matriz antiga, porque a V006 anterior recusa função que não está na matriz dela.
 
 O histórico fica: não apague tabela, funções nem linhas. Credenciais vigentes e retiradas, com ator, login, correlação e horários, permanecem, e os comandos voltam a listá-las se forem republicados.
 

@@ -1,6 +1,7 @@
 (ns poc-idp.introspection-credentials
   "Credenciais de uma API para a introspecção (V023), geridas só pelo operador. É outra autoridade, à parte da
-  credencial de cliente: outra tabela e outras funções. A consulta online que as aceitaria ainda não existe."
+  credencial de cliente: outra tabela e outras funções. A API as usa em POST /realms/<realm-uuid>/introspect, não em
+  POST /realms/<realm-uuid>/token."
   (:require [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs]
             [poc-idp.auth :as auth]

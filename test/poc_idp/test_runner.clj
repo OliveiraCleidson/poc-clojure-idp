@@ -26,6 +26,9 @@
             [poc-idp.oauth-exchange-test]
             [poc-idp.oauth-grants-test]
             [poc-idp.oauth-intent-test]
+            [poc-idp.oauth-logout-jetty-test]
+            [poc-idp.oauth-logout-route-test]
+            [poc-idp.oauth-logout-session-test]
             [poc-idp.oauth-redemption-test]
             [poc-idp.oauth-refresh-policy-test]
             [poc-idp.oauth-refresh-rotation-test]
@@ -40,7 +43,12 @@
             [poc-idp.recovery-delivery-test]
             [poc-idp.recovery-test]
             [poc-idp.resource-test]
-            [poc-idp.token-jetty-test])
+            [poc-idp.token-jetty-test]
+            [poc-idp.oauth-introspection-route-test]
+            [poc-idp.oauth-introspection-jetty-test]
+            [poc-idp.oauth-userinfo-jetty-test]
+            [poc-idp.oauth-userinfo-route-test]
+            [poc-idp.oauth-userinfo-guard-test])
   (:import [java.sql DriverManager]
            [org.testcontainers.postgresql PostgreSQLContainer]))
 
@@ -191,6 +199,22 @@
                                                  (test/run-tests 'poc-idp.oauth-introspection-test)
                                                  ["--oauth-introspection-concurrency-tests"]
                                                  (test/run-tests 'poc-idp.oauth-introspection-concurrency-test)
+                                                 ["--oauth-introspection-route-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-introspection-route-test)
+                                                 ["--oauth-introspection-jetty-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-introspection-jetty-test)
+                                                 ["--oauth-userinfo-jetty-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-userinfo-jetty-test)
+                                                 ["--oauth-userinfo-route-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-userinfo-route-test)
+                                                 ["--oauth-userinfo-guard-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-userinfo-guard-test)
+                                                 ["--oauth-logout-session-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-logout-session-test)
+                                                 ["--oauth-logout-jetty-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-logout-jetty-test)
+                                                 ["--oauth-logout-route-tests"]
+                                                 (test/run-tests 'poc-idp.oauth-logout-route-test)
                                                  ["--oauth-client-tests"] (test/run-tests 'poc-idp.oauth-client-test)
                                                  ["--oauth-intent-tests"] (test/run-tests 'poc-idp.oauth-intent-test)
                                                  ["--oauth-authorization-tests"]
@@ -273,7 +297,15 @@
                                                                  'poc-idp.oauth-rotation-jti-test
                                                                  'poc-idp.introspection-credential-test
                                                                  'poc-idp.oauth-introspection-test
-                                                                 'poc-idp.oauth-introspection-concurrency-test)))]
+                                                                 'poc-idp.oauth-introspection-concurrency-test
+                                                                 'poc-idp.oauth-introspection-route-test
+                                                                 'poc-idp.oauth-introspection-jetty-test
+                                                                 'poc-idp.oauth-userinfo-jetty-test
+                                                                 'poc-idp.oauth-userinfo-route-test
+                                                                 'poc-idp.oauth-userinfo-guard-test
+                                                                 'poc-idp.oauth-logout-session-test
+                                                                 'poc-idp.oauth-logout-jetty-test
+                                                                 'poc-idp.oauth-logout-route-test)))]
                     (pos? (+ fail error)))
                   (finally
                     (try

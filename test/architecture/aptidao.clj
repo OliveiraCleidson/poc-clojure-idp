@@ -20,6 +20,7 @@
     poc-idp.oauth.request/read-request
     poc-idp.oauth.request/read-form
     poc-idp.oauth.request/read-token-form
+    poc-idp.oauth.request/read-introspection-form
     poc-idp.oauth.request/issuer
     poc-idp.oauth.request/success-location
     poc-idp.oauth.request/evaluate

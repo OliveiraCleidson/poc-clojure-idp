@@ -182,12 +182,15 @@
             [:operator :admin] [:retire :admin zero zero zero]]
            @calls))))
 
-(deftest help-lists-the-commands-and-says-there-is-no-online-query
+(deftest help-lists-the-commands-and-says-where-the-api-credential-is-used
   (doseq [text ["resource add-introspection-credential <realm-uuid> <recurso-uuid> <arquivo-novo>"
                 "resource list-introspection-credentials <realm-uuid> <recurso-uuid>"
                 "resource retire-introspection-credential <realm-uuid> <recurso-uuid> <credencial-uuid>"
-                "Ainda não há consulta online."]]
-    (is (str/includes? cli/usage text) text)))
+                "A credencial de introspecção é da API e não serve como credencial de cliente."
+                "A API a usa em POST /realms/<realm-uuid>/introspect."
+                "O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token."]]
+    (is (str/includes? cli/usage text) text))
+  (is (false? (str/includes? cli/usage "não há consulta online"))))
 
 (deftest refusals-have-stable-codes-and-commit-doubts-point-to-the-resource-commands
   (let [error-info (ns-resolve 'poc-idp.cli 'error-info)

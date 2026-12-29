@@ -540,6 +540,62 @@
           (jdbc/execute! migration-ds ["ALTER TABLE user_admin_events DROP CONSTRAINT IF EXISTS fixture_no_audit"])))
       (is (= "state_changed" (:outcome (delegate! runtime-ds token ana "suspend"))) "sem a falha, aplica"))))
 
+(def userinfo-routines
+  "Rotinas de public e idp_api: dono, modo, configuração, corpo e ACL sem depender da ordem."
+  (str "SELECT n.nspname || '.' || p.proname AS routine, oidvectortypes(p.proargtypes) AS args, "
+       "p.proowner::regrole::text AS owner, p.prosecdef, p.provolatile::text, "
+       "coalesce(array_to_string(p.proconfig, ';'), '') AS config, md5(p.prosrc) AS body, "
+       "coalesce((SELECT string_agg(x::text, ',' ORDER BY x::text) FROM unnest(p.proacl) x), '') AS acl "
+       "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN ('public', 'idp_api') "
+       "ORDER BY 1, 2"))
+
+(def userinfo-privileges
+  "Privilégios nominais de schema, relação e coluna, que a V025 não altera."
+  (str "SELECT 'schema:' || n.nspname AS object, a.grantee::regrole::text AS grantee, a.privilege_type, "
+       "a.is_grantable FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a "
+       "WHERE n.nspname IN ('public', 'idp_api') "
+       "UNION ALL SELECT c.relname::text, a.grantee::regrole::text, a.privilege_type, a.is_grantable "
+       "FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE c.relnamespace = 'public'::regnamespace "
+       "UNION ALL SELECT t.attrelid::regclass::text || '.' || t.attname, a.grantee::regrole::text, "
+       "a.privilege_type, a.is_grantable FROM pg_attribute t CROSS JOIN LATERAL aclexplode(t.attacl) a "
+       "ORDER BY 1, 2, 3, 4"))
+
+(def userinfo-grantees
+  "Quem, além do dono, executa as três rotinas da V025."
+  (str "SELECT p.proname::text AS routine, a.grantee::regrole::text AS grantee, a.is_grantable "
+       "FROM pg_proc p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a "
+       "WHERE p.proname IN ('guard_userinfo_resource', 'guard_userinfo_dependency', 'read_oauth_userinfo') "
+       "AND a.grantee <> p.proowner ORDER BY 1, 2"))
+
+(def userinfo-triggers
+  "SELECT tgname::text, tgenabled::text FROM pg_trigger WHERE tgname LIKE '%userinfo_guard' ORDER BY 1")
+
+(def userinfo-drifts
+  "Rótulo, SQLSTATE e trecho esperados, e o par que desvia e restabelece."
+  (let [reading "idp_api.read_oauth_userinfo(uuid, uuid, uuid, uuid)"
+        dependency "public.guard_userinfo_dependency()"
+        sets "ALTER TABLE public.client_scope_sets "
+        granted #(vector (str "GRANT EXECUTE ON FUNCTION " %1 " TO " %2)
+                         (str "REVOKE EXECUTE ON FUNCTION " %1 " FROM " %2))]
+    [["leitura a PUBLIC" "42501" "ACL inesperada em read_oauth_userinfo: PUBLIC" (granted reading "PUBLIC")]
+     ["leitura ao operador" "42501" "ACL inesperada em read_oauth_userinfo: idp_operator"
+      (granted reading "idp_operator")]
+     ["leitura com repasse" "42501" "ACL inesperada em read_oauth_userinfo: idp_runtime"
+      [(str "GRANT EXECUTE ON FUNCTION " reading " TO idp_runtime WITH GRANT OPTION")
+       (str "REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION " reading " FROM idp_runtime")]]
+     ["guarda ao runtime" "42501" "V025: ACL incompatível: guard_userinfo_dependency para idp_runtime"
+      (granted dependency "idp_runtime")]
+     ["guarda a PUBLIC" "42501" "V025: ACL incompatível: guard_userinfo_resource para PUBLIC"
+      (granted "public.guard_userinfo_resource()" "PUBLIC")]
+     ["guarda como definer" "55000" "função guard_userinfo_dependency ausente ou divergente"
+      [(str "ALTER FUNCTION " dependency " SECURITY DEFINER")
+       (str "ALTER FUNCTION " dependency " SECURITY INVOKER")]]
+     ["leitura com outra volatilidade" "55000" "função read_oauth_userinfo ausente ou divergente"
+      [(str "ALTER FUNCTION " reading " STABLE") (str "ALTER FUNCTION " reading " VOLATILE")]]
+     ["gatilho desligado" "55000" "gatilho client_scope_sets_userinfo_guard ausente ou divergente"
+      [(str sets "DISABLE TRIGGER client_scope_sets_userinfo_guard")
+       (str sets "ENABLE TRIGGER client_scope_sets_userinfo_guard")]]]))
+
 (def ^:private acl-of
   "SELECT c.relname || ':' || a.privilege_type AS grant_name, a.is_grantable FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE a.grantee = ?::regrole UNION ALL SELECT c.relname || '.' || t.attname || ':' || a.privilege_type, a.is_grantable FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid CROSS JOIN LATERAL aclexplode(t.attacl) a WHERE a.grantee = ?::regrole")
 
@@ -684,7 +740,7 @@
         (doseq [role ["idp_runtime" "idp_admin" "idp_cli_operator"]]
           (is (= [{:owner false}] (query root "SELECT pg_has_role(?, 'idp_api_owner', 'MEMBER') AS owner" role)) role))
         (is (= [{:operator false}] (query root "SELECT pg_has_role('idp_runtime', 'idp_operator', 'MEMBER') AS operator"))))
-      (testing "só as trinta e nove funções privilegiadas, sem PUBLIC e com search_path fixo"
+      (testing "só as quarenta funções privilegiadas, sem PUBLIC e com search_path fixo"
         (is (= (mapv (fn [name] {:proname name :owner "idp_api_owner" :prosecdef true
                                  :provolatile (if (= "authenticate_oauth_resource" name) "s" "v")
                                  :config "search_path=pg_catalog, pg_temp"})
@@ -698,7 +754,7 @@
                       "oauth_grant_eligible"
                       "oauth_refresh_policy" "oauth_scope_mark" "open_oauth_intent"
                       "prepare_oauth_consent_core" "prepare_oauth_consent_v2"
-                      "prepare_oauth_intent" "prepare_password_recovery" "read_oauth_client"
+                      "prepare_oauth_intent" "prepare_password_recovery" "read_oauth_client" "read_oauth_userinfo"
                       "redeem_oauth_code" "redeem_oauth_code_core" "redeem_oauth_code_v2" "redeem_oauth_code_v3"
                       "request_password_recovery"
                       "retire_oauth_client_credential"
@@ -719,6 +775,7 @@
                 "prepare_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}
                 "finish_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}
                 "read_oauth_client" #{"idp_api_owner" "idp_runtime"}
+                "read_oauth_userinfo" #{"idp_api_owner" "idp_runtime"}
                 "oauth_scope_mark" #{"idp_api_owner"}
                 "open_oauth_intent" #{"idp_api_owner" "idp_runtime"}
                 "prepare_oauth_intent" #{"idp_api_owner" "idp_runtime"}

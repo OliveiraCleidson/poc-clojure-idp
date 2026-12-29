@@ -65,7 +65,9 @@
 Todo client set-scopes desliga a renovação do vínculo, mesmo repetindo o conjunto.
 client set-refresh grava a política. Mantenha off até toda a frota ser compatível.
 A renovação exige nova habilitação e novo consentimento.
-A credencial de introspecção é da API e não serve como credencial de cliente. Ainda não há consulta online.")
+A credencial de introspecção é da API e não serve como credencial de cliente.
+A API a usa em POST /realms/<realm-uuid>/introspect.
+O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.")
 
 (def ^:private account-writes #{"suspend" "reactivate" "grant-admin" "revoke-admin"})
 

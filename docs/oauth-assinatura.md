@@ -69,7 +69,7 @@ As chaves são lidas uma vez e ficam na memória: mudar ou apagar o arquivo não
 2. Esperar o cache de JWKS dos verificadores (a rota anuncia 60 s). Trocar: a nova entra privada e a atual fica só pública. Reiniciar.
 3. Depois de 300 s da última réplica trocada, mais a folga de relógio dos verificadores, remover a antiga e reiniciar.
 
-**Chave exposta:** removê-la e reiniciar sem sobreposição. Tokens assinados com ela continuam aceitos por quem ainda tiver o JWKS antigo em cache, até expirarem.
+**Chave privada exposta:** pôr uma nova no lugar, sem manter a comprometida nem como pública, e reiniciar todas as réplicas. Isso não é instantâneo. Cada processo só deixa de publicá-la e de aceitá-la quando reinicia, e um verificador com o JWKS antigo em cache continua aceitando assinaturas dela até renovar a cópia: a rota anuncia 60 s, mas ele pode guardar por mais tempo. O `exp` não limita o risco, porque quem tem a privada assina tokens novos com o `exp` que quiser. Force a renovação do cache em cada verificador em que isso for possível.
 
 Para desfazer uma troca, restaurar o arquivo da fase 1 e reiniciar todas as réplicas. A pública que chegou a assinar só sai depois de 300 s da última assinatura com ela, mais a folga de relógio dos verificadores.
 
@@ -83,4 +83,4 @@ Para desfazer uma troca, restaurar o arquivo da fase 1 e reiniciar todas as rép
 
 - Sem HSM ou KMS: a privada fica em arquivo local e na memória do processo.
 - Sem recarga em execução, comando de geração ou alerta de idade da chave.
-- Sem endpoint de introspecção nem revogação de token já assinado. Para quem confere a assinatura, ele vale até `exp`. A [verificação interna](oauth-introspeccao.md) não tem rota.
+- Sem revogação de token já assinado. Para quem confere só a assinatura, ele vale até `exp`. Quem precisa enxergar a revogação consulta a [rota de introspecção](oauth-introspeccao.md#rota-http).

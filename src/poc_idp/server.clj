@@ -9,16 +9,22 @@
             [poc-idp.oauth.discovery :as oauth-discovery]
             [poc-idp.oauth.exchange :as oauth-exchange]
             [poc-idp.oauth.grants :as oauth-grants]
+            [poc-idp.oauth.introspection :as oauth-introspection]
+            [poc-idp.oauth.logout-proof :as logout-proof]
             [poc-idp.oauth.request :as oauth-request]
             [poc-idp.oauth.signing :as oauth-signing]
+            [poc-idp.oauth.userinfo :as oauth-userinfo]
             [poc-idp.realms :as realms]
+            [poc-idp.server.introspection-endpoint :as introspection-endpoint]
+            [poc-idp.server.logout-endpoint :as logout-endpoint]
             [poc-idp.server.token-endpoint :as token-endpoint]
+            [poc-idp.server.userinfo-endpoint :as userinfo-endpoint]
             [ring.adapter.jetty :as jetty]
             [ring.middleware.params :refer [params-request]])
-  (:import [jakarta.servlet.http HttpServletResponse]
+  (:import [jakarta.servlet.http HttpServletRequest HttpServletResponse]
            [org.eclipse.jetty.http HttpFields$Mutable HttpHeader]
            [org.eclipse.jetty.server Request Server]
-           [org.eclipse.jetty.server.handler ErrorHandler StatisticsHandler]
+           [org.eclipse.jetty.server.handler ErrorHandler HandlerWrapper StatisticsHandler]
            [java.io ByteArrayInputStream InputStream UnsupportedEncodingException]
            [java.nio ByteBuffer]
            [java.security MessageDigest SecureRandom]
@@ -673,8 +679,13 @@
 
 (defn- wrap-request-body-limit [handler origin]
   (fn [request]
-    ;; A troca aplica o mesmo limite por conta própria, para recusar em JSON.
-    (if (and (instance? InputStream (:body request)) (not (token-endpoint/realm-of request)))
+    ;; A troca, a introspecção e o UserInfo aplicam o próprio limite, para recusar em JSON. O logout também, porque sem
+    ;; configuração ou método válidos responde sem ler o corpo.
+    (if (and (instance? InputStream (:body request))
+             (not (token-endpoint/realm-of request))
+             (not (introspection-endpoint/realm-of request))
+             (not (userinfo-endpoint/realm-of request))
+             (not (logout-endpoint/route-of request)))
       (let [bytes (.readNBytes ^InputStream (:body request) (inc max-request-body-bytes))]
         (if (> (alength bytes) max-request-body-bytes)
           (let [correlation (str (java.util.UUID/randomUUID))
@@ -711,9 +722,10 @@
          :body "Requisição inválida."}))))
 
 (defn handler
-  "signing-keys é o retorno de signing/load-keys; sem ele a troca do código fica indisponível e a leitura pública
-  responde 404."
-  [ds origin secure? & [signing-keys]]
+  "signing-keys é o retorno de signing/load-keys; sem ele a troca do código, a introspecção e o UserInfo ficam
+  indisponíveis e a leitura pública responde 404. logout-key é o retorno de logout-proof/proof-key; sem ela, ou sem
+  emissor HTTPS, as rotas do end-session respondem 404 e a descoberta não as anuncia."
+  [ds origin secure? & [signing-keys logout-key]]
   (let [dispatch
         (fn [request]
           (let [correlation (str (java.util.UUID/randomUUID))
@@ -731,9 +743,37 @@
                                                      :form-type? utf8-form-type? :max-body-bytes max-request-body-bytes}
                                                     (token-endpoint/realm-of request) request correlation)
 
+                             ;; Sem cookie e sem wrap-params: a API que pergunta se autentica pelo Basic.
+                             (introspection-endpoint/realm-of request)
+                             (introspection-endpoint/handle {:ds ds :origin origin :signing-keys signing-keys
+                                                             :introspect! oauth-introspection/introspect!
+                                                             :form-type? utf8-form-type?}
+                                                            (introspection-endpoint/realm-of request) request)
+
+                             ;; Sem cookie e sem wrap-params: quem autoriza é o access token no Bearer.
+                             (userinfo-endpoint/realm-of request)
+                             (userinfo-endpoint/handle {:ds ds :origin origin :signing-keys signing-keys
+                                                        :userinfo! oauth-userinfo/userinfo!}
+                                                       (userinfo-endpoint/realm-of request) request)
+
+                             ;; Sem wrap-params: o logout lê query e corpo por conta própria, com decodificação estrita.
+                             (logout-endpoint/route-of request)
+                             (logout-endpoint/handle
+                              {:ds ds :origin origin :secure? secure? :signing-keys signing-keys :proof-key logout-key
+                               :realm realms/find-by-id :session auth/logout-session
+                               :end-session! auth/end-logout-session! :page grants-page :refusal grants-refusal
+                               :redirect authorization-redirect :escape escape-html
+                               :cookie-state authorization-cookie-state :form authorization-form
+                               :form-type? utf8-form-type? :same-origin? same-origin?
+                               :max-body-bytes max-request-body-bytes :csrf-cookie csrf-cookie :new-token token
+                               :constant-equal? constant-equal?}
+                              (logout-endpoint/route-of request) request)
+
                              (discovery-route request)
                              (let [[realm-id endpoint] (discovery-route request)]
-                               (oauth-discovery/response ds signing-keys origin realm-id endpoint))
+                               ;; Sem a chave a chamada é a de sempre; com ela, o sexto argumento anuncia o logout.
+                               (apply oauth-discovery/response ds signing-keys origin realm-id endpoint
+                                      (when logout-key [true])))
 
                              (authorization-route-match (:uri request))
                              (let [[realm-id intent-id action] (authorization-route-match (:uri request))]
@@ -810,7 +850,10 @@
                                                               (same-origin? origin (header request "origin")))
                                            "csrf_match" (when-not (or (authorization-uri? (:uri request))
                                                                       (grants-route-match (:uri request))
-                                                                      (token-endpoint/realm-of request))
+                                                                      (token-endpoint/realm-of request)
+                                                                      (introspection-endpoint/realm-of request)
+                                                                      (userinfo-endpoint/realm-of request)
+                                                                      (logout-endpoint/route-of request))
                                                           (if (= :post (:request-method request))
                                                             (let [[_ realm-id route] (re-matches #"/realms/([^/]+)/(login|logout|logout-all|password|recovery|recovery-consume|admin|invitations)(?:/.*)?" (:uri request))]
                                                               (constant-equal? (cookie request (str "idp_csrf_" realm-id))
@@ -822,10 +865,14 @@
         parsed (wrap-form-params dispatch origin)]
     (wrap-request-body-limit
      (fn [request]
-       ;; As rotas do pedido e a troca leem query e corpo por conta própria, com decodificação estrita.
+       ;; As rotas do pedido, a troca, a introspecção, o UserInfo e o logout leem query e corpo por conta própria, com
+       ;; decodificação estrita.
        (if (or (authorization-uri? (:uri request))
                (grants-route-match (:uri request))
-               (token-endpoint/realm-of request))
+               (token-endpoint/realm-of request)
+               (introspection-endpoint/realm-of request)
+               (userinfo-endpoint/realm-of request)
+               (logout-endpoint/route-of request))
          (dispatch request)
          (parsed request)))
      origin)))
@@ -848,11 +895,58 @@
       (.put fields HttpHeader/CONTENT_TYPE ^String container-error-type)
       (ByteBuffer/wrap container-error-body))))
 
+(defn- recased-introspection-post?
+  "Método que não é o POST literal, mas que o Ring, ao passá-lo a minúsculas, entregaria como :post à introspecção. O
+  caminho é o cru, o mesmo :uri que o Ring monta."
+  [^HttpServletRequest request]
+  (let [method (.getMethod request)]
+    (and (not= "POST" method)
+         (= "post" (.toLowerCase method Locale/ENGLISH))
+         (some? (introspection-endpoint/realm-of {:request-method :post :uri (.getRequestURI request)})))))
+
+(defn- recased-userinfo-method?
+  "Como recased-introspection-post?, para o UserInfo: só GET e POST literais chegam a ele."
+  [^HttpServletRequest request]
+  (let [method (.getMethod request)]
+    (and (not (contains? #{"GET" "POST"} method))
+         (some? (userinfo-endpoint/realm-of {:request-method (keyword (.toLowerCase method Locale/ENGLISH))
+                                             :uri (.getRequestURI request)})))))
+
+(defn- recased-logout-method?
+  "Como recased-introspection-post?, para os caminhos do logout: só GET e POST literais chegam a eles."
+  [^HttpServletRequest request]
+  (let [method (.getMethod request)]
+    (and (not (contains? #{"GET" "POST"} method))
+         (contains? #{"get" "post"} (.toLowerCase method Locale/ENGLISH))
+         (some? (logout-endpoint/route-of {:uri (.getRequestURI request)})))))
+
+(defn- method-guard
+  "Recusa o pedido que recased? aceitar com 404 vazio, sem ler o corpo. O resto segue para o handler seguinte."
+  [recased?]
+  (proxy [HandlerWrapper] []
+    (handle [target ^Request base-request ^HttpServletRequest request ^HttpServletResponse response]
+      (if (recased? request)
+        (do (.setStatus response 404)
+            (.setHeader response "cache-control" "no-store")
+            (.setHandled base-request true))
+        ;; Sem proxy-super, que não é seguro entre threads: um pedido concorrente passaria sem a recusa.
+        (.handle (.getHandler ^HandlerWrapper this) target base-request request response)))))
+
+(defn- introspection-method-guard
+  "A guarda do recased-introspection-post?."
+  []
+  (method-guard recased-introspection-post?))
+
 (defn- configure-jetty!
-  "Ajustes do Jetty de start!: página de erro genérica e drenagem."
+  "Ajustes do Jetty de start!: página de erro genérica, recusa dos métodos em outra caixa na introspecção, no UserInfo
+  e no logout e drenagem."
   [^Server server]
   (.setErrorHandler server (generic-error-handler))
   (.setStopTimeout server shutdown-grace-ms)
+  ;; insertHandler põe logo abaixo do servidor: o StatisticsHandler, por último, fica por fora e conta a recusa.
+  (.insertHandler server (introspection-method-guard))
+  (.insertHandler server (method-guard recased-userinfo-method?))
+  (.insertHandler server (method-guard recased-logout-method?))
   (.insertHandler server (StatisticsHandler.)))
 
 (defn start! [ds]
@@ -863,9 +957,10 @@
     (when-not settings
       (throw (ex-info "IDP_PUBLIC_ORIGIN inválida" {:code :configuration})))
     (reset! draining? false)
-    ;; O argumento é avaliado antes de run-jetty: chave recusada não expõe o servidor.
+    ;; Os argumentos são avaliados antes de run-jetty: chave recusada não expõe o servidor.
     (jetty/run-jetty (handler ds (:origin settings) (:secure? settings)
-                              (load-signing-keys (System/getenv "IDP_SIGNING_KEYS_DIR") (:origin settings)))
+                              (load-signing-keys (System/getenv "IDP_SIGNING_KEYS_DIR") (:origin settings))
+                              (logout-proof/proof-key (System/getenv "IDP_LOGOUT_PROOF_KEY")))
                      {:host host :port port :join? false :max-threads 16 :min-threads 2
                       :configurator configure-jetty!})))
 

@@ -20,32 +20,37 @@
 
 (defn metadata
   "Os metadados do emissor (RFC 8414 e OpenID Connect Discovery 1.0): só o que este perfil atende. Os falsos e as
-  listas curtas substituem padrões da especificação que anunciariam mais."
-  [issuer]
-  {"issuer" issuer
-   "authorization_endpoint" (str issuer "/authorize")
-   "token_endpoint" (str issuer "/token")
-   "jwks_uri" (str issuer "/jwks")
-   "response_types_supported" ["code"]
-   "response_modes_supported" ["query"]
-   "grant_types_supported" ["authorization_code"]
-   "code_challenge_methods_supported" ["S256"]
-   "token_endpoint_auth_methods_supported" ["none" "client_secret_basic"]
-   "subject_types_supported" ["public"]
-   "id_token_signing_alg_values_supported" ["RS256"]
-   "scopes_supported" ["openid"]
-   "authorization_response_iss_parameter_supported" true
-   "request_parameter_supported" false
-   "request_uri_parameter_supported" false})
+  listas curtas substituem padrões da especificação que anunciariam mais. end-session? verdadeiro acrescenta o
+  end_session_endpoint, só para quando o servidor atende o logout (OAuth-14)."
+  [issuer & [end-session?]]
+  (cond-> {"issuer" issuer
+           "authorization_endpoint" (str issuer "/authorize")
+           "token_endpoint" (str issuer "/token")
+           "userinfo_endpoint" (str issuer "/userinfo")
+           "introspection_endpoint" (str issuer "/introspect")
+           "jwks_uri" (str issuer "/jwks")
+           "response_types_supported" ["code"]
+           "response_modes_supported" ["query"]
+           "grant_types_supported" ["authorization_code" "refresh_token"]
+           "code_challenge_methods_supported" ["S256"]
+           "token_endpoint_auth_methods_supported" ["none" "client_secret_basic"]
+           "introspection_endpoint_auth_methods_supported" ["client_secret_basic"]
+           "subject_types_supported" ["public"]
+           "id_token_signing_alg_values_supported" ["RS256"]
+           "scopes_supported" ["openid"]
+           "authorization_response_iss_parameter_supported" true
+           "request_parameter_supported" false
+           "request_uri_parameter_supported" false}
+    end-session? (assoc "end_session_endpoint" (str issuer "/end-session"))))
 
 (defn published
   "A resposta 200 de um realm que pode ser publicado. CORS aberto e sem credenciais, porque o conteúdo é público."
-  [endpoint issuer jwks]
+  [endpoint issuer jwks & [end-session?]]
   {:status 200
    :headers {"content-type" "application/json"
              "cache-control" (if (= :jwks endpoint) "public, max-age=60" "no-store")
              "access-control-allow-origin" "*"}
-   :body (json/write-str (if (= :jwks endpoint) jwks (metadata issuer)))})
+   :body (json/write-str (if (= :jwks endpoint) jwks (metadata issuer end-session?)))})
 
 (defn- realm
   "A linha do realm, nil sem ela ou ::unavailable se o banco falhar. Da falha só a categoria vai ao log."
@@ -64,8 +69,8 @@
   signing/load-keys devolveu, ou nil.
 
   200 só para realm ativo, com chave carregada e origem HTTPS. Banco indisponível é 503; todo o resto é o mesmo 404,
-  sem consultar o banco quando a configuração já basta para recusar."
-  [ds signing-keys public-origin realm-id endpoint]
+  sem consultar o banco quando a configuração já basta para recusar. end-session? segue para metadata."
+  [ds signing-keys public-origin realm-id endpoint & [end-session?]]
   (let [issuer (request/issuer public-origin realm-id)
         jwks (signing/public-jwks signing-keys realm-id)]
     (if-not (and issuer jwks (#{:discovery :jwks} endpoint))
@@ -73,5 +78,5 @@
       (let [row (realm ds realm-id)]
         (cond
           (= ::unavailable row) unavailable
-          (:active row) (published endpoint issuer jwks)
+          (:active row) (published endpoint issuer jwks end-session?)
           :else not-found)))))

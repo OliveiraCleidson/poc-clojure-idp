@@ -19,6 +19,21 @@
             [poc-idp.resources :as resources])
   (:import [java.util UUID]))
 
+(defn- without-userinfo-guard
+  "Recusa de write com a guarda do UserInfo de table desligada só nesta transação, sempre desfeita. A escrita sai com
+  o papel do operador, como na recusa da guarda. Devolve o que app-test/violation devolve."
+  [root table write]
+  (app-test/violation
+   #(jdbc/with-transaction [tx root {:rollback-only true}]
+      (jdbc/execute! tx [(str "ALTER TABLE public." table " DISABLE TRIGGER " table "_userinfo_guard")])
+      (jdbc/execute! tx ["SET LOCAL ROLE idp_operator"])
+      (write tx))))
+
+(defn- userinfo-guard-state [table]
+  (:state (first (it/independent-query
+                  "SELECT tgenabled::text AS state FROM pg_trigger WHERE tgrelid = ?::regclass AND tgname = ?"
+                  (str "public." table) (str table "_userinfo_guard")))))
+
 (defn- fixture!
   "Realm sintético com as aplicações Lena e Tutor, um cliente em cada."
   [admin-ds runtime-ds label]
@@ -370,10 +385,11 @@
                             (app-test/violation
                              #(jdbc/execute! operator ["INSERT INTO api_resources (id, realm_id, resource_key, environment, audience_uri) VALUES (?, ?, ?, ?, ?)"
                                                        (UUID/randomUUID) realm-id resource-key environment audience])))
+          scope-insert "INSERT INTO api_resource_scopes (realm_id, resource_id, scope, correlation) VALUES (?, ?, ?, ?)"
+          scope-row (fn [resource scope]
+                      [scope-insert realm-id (uuid resource) scope (UUID/randomUUID)])
           insert-scope (fn [resource scope]
-                         (app-test/violation
-                          #(jdbc/execute! operator ["INSERT INTO api_resource_scopes (realm_id, resource_id, scope, correlation) VALUES (?, ?, ?, ?)"
-                                                    realm-id (uuid resource) scope (UUID/randomUUID)])))
+                         (app-test/violation #(jdbc/execute! operator (scope-row resource scope))))
           header "INSERT INTO client_scope_sets (realm_id, application_id, client_id, resource_id, changed, correlation) VALUES (?, ?, ?, ?, TRUE, ?) RETURNING id"
           insert-set (fn [ds app client resource]
                        (:id (jdbc/execute-one! ds [header realm-id (uuid app) (uuid client) (uuid resource) (UUID/randomUUID)]
@@ -418,14 +434,28 @@
           (is (= ["23514" "api_resource_scopes_reserved_check"] (insert-scope prod scope)) scope))
         (doseq [scope ["" "*" "cursos:*" "com espaço" "a\"b" "a\\b" "ação" (apply str (repeat 129 "a"))]]
           (is (= ["23514" "api_resource_scopes_scope_check"] (insert-scope prod scope)) scope))
-        (is (= ["23503" "api_resource_scopes_resource_fk"] (insert-scope external "novo"))))
+        (is (= ["23503" "api_resource_scopes_userinfo_guard"] (insert-scope external "novo"))))
       (testing "versão só com o trio e a API do mesmo realm"
         (doseq [[constraint app client resource]
                 [["client_scope_sets_client_fk" (:app lena) (:client tutor) prod]
                  ["client_scope_sets_client_fk" (:app (:lena other)) (:client (:lena other)) prod]
-                 ["client_scope_sets_resource_fk" (:app lena) (:client lena) external]]]
+                 ["client_scope_sets_userinfo_guard" (:app lena) (:client lena) external]]]
           (is (= ["23503" constraint]
                  (app-test/violation #(insert-set operator app client resource))))))
+      (testing "sem a guarda do UserInfo, só numa transação desfeita, a própria FK recusa a API de outro realm"
+        (is (= ["23503" "api_resource_scopes_resource_fk"]
+               (without-userinfo-guard root "api_resource_scopes"
+                                       #(jdbc/execute! % (scope-row external "novo")))))
+        (is (= ["23503" "client_scope_sets_resource_fk"]
+               (without-userinfo-guard root "client_scope_sets"
+                                       #(insert-set % (:app lena) (:client lena) external))))
+        (is (= ["O" "O"] (mapv userinfo-guard-state ["api_resource_scopes" "client_scope_sets"]))
+            "as guardas seguem ligadas"))
+      (testing "realm_id ou resource_id nulo segue para o NOT NULL, com a guarda ligada"
+        (doseq [[column row-realm row-resource] [["realm_id" nil (uuid prod)] ["resource_id" realm-id nil]]
+                statement [[scope-insert row-realm row-resource "nulo" (UUID/randomUUID)]
+                           [header row-realm (uuid (:app lena)) (uuid (:client lena)) row-resource (UUID/randomUUID)]]]
+          (is (= ["23502" nil] (app-test/violation #(jdbc/execute! operator statement))) column)))
       (testing "item preso à mesma instância da versão e do catálogo"
         (is (nil? (insert-item realm-id prod "so-prod")) "controle: o par correto passa")
         (is (= ["23503" "client_scope_set_items_scope_fk"] (insert-item realm-id prod "so-dev")))

@@ -5,10 +5,12 @@
             [clojure.test :refer [deftest is testing]]
             [poc-idp.oauth-discovery-test :as discovery-test]
             [poc-idp.oauth.discovery :as discovery]
+            [poc-idp.oauth.logout-proof :as logout-proof]
             [poc-idp.oauth.signing :as signing]
             [poc-idp.realms :as realms]
             [poc-idp.server :as server])
-  (:import [java.net URI]))
+  (:import [java.net URI]
+           [java.util Base64]))
 
 (def ^:private realm #uuid "00000000-0000-4000-8000-00000000000a")
 (def ^:private origin "https://idp.example.test")
@@ -64,6 +66,36 @@
         ;; true?: a falha não imprime o material privado, mesmo sintético.
         (is (true? (not-any? #(str/includes? bodies %) private-values)))
         (is (= [[::ds realm] [::ds realm]] @read-realms))))))
+
+(deftest only-the-logout-endpoint-follows-the-proof-key
+  (let [[signing-keys _] (discovery-test/loaded-keys realm)
+        logout-key (logout-proof/proof-key (.encodeToString (Base64/getEncoder) (byte-array 32)))
+        issuer (str origin "/realms/" realm)
+        read-both (fn [app] (mapv #(select-keys (call app :get %) [:status :body]) [discovery-path jwks-path]))
+        path-of (fn [document] (.getRawPath (URI. (get document "end_session_endpoint"))))
+        active (atom true)]
+    (with-redefs [realms/find-by-id (fn [_ realm-id] {:id realm-id :display_name "Realm sintético" :active @active})]
+      (let [without (server/handler ::ds origin true signing-keys)
+            with (server/handler ::ds origin true signing-keys logout-key)
+            [plain plain-keys] (read-both without)
+            [announcing announcing-keys] (read-both with)
+            expected (discovery-test/announced-with-logout issuer)
+            document (json/read-str (:body announcing))]
+        (is (= [200 200] [(:status plain) (:status announcing)]))
+        (is (= (discovery-test/announced issuer) (json/read-str (:body plain))))
+        (is (= expected document))
+        (is (= [200 200] [(:status plain-keys) (:status announcing-keys)]))
+        (is (= plain-keys announcing-keys))
+        ;; O caminho só sai do documento correto; o incorreto já falhou acima.
+        (when (= expected document)
+          (testing "o destino anunciado só existe com a chave"
+            (is (= [303 404] [(:status (call with :get (path-of document)))
+                              (:status (call without :get (path-of document)))]))))
+        (testing "sem chave de assinatura"
+          (is (= [404 404] (mapv :status (read-both (server/handler ::ds origin true nil logout-key))))))
+        (testing "realm inativo"
+          (reset! active false)
+          (is (= [404 404] (mapv :status (read-both with)))))))))
 
 (deftest only-a-get-on-the-exact-path-is-a-public-read
   (let [asked (atom 0)

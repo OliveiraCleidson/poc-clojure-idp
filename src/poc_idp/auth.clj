@@ -5,8 +5,10 @@
             [next.jdbc.result-set :as rs])
   (:import [de.mkammerer.argon2 Argon2Factory Argon2Factory$Argon2Types]
            [java.security MessageDigest SecureRandom]
+           [java.sql Connection]
            [java.util Base64 Locale UUID]
-           [java.util.concurrent Semaphore TimeUnit]))
+           [java.util.concurrent Semaphore TimeUnit]
+           [javax.sql DataSource]))
 
 (def ^:private random (SecureRandom.))
 (def ^:private hash-slots (Semaphore. 2))
@@ -419,3 +421,90 @@
                           (realms-id realm-id) (realms-id event-id)]
                          {:builder-fn rs/as-unqualified-lower-maps})
       (throw (ex-info "Evento não encontrado" {:code :not-found}))))
+
+;; --- logout iniciado pela aplicação -------------------------------------------
+;; Leitura e exclusão para a futura rota de confirmação. Aqui não há prova assinada, CSRF, cookie nem HTTP: quem chama
+;; autentica a prova e entrega o token do próprio cookie já conferido, o mesmo que vinculou à confirmação.
+
+(def ^:private logout-state-query
+  (str "SELECT pg_is_in_recovery() AS recovery, "
+       "floor(extract(epoch FROM statement_timestamp()))::bigint AS db_second"))
+
+(def ^:private logout-end-query
+  ;; Uma instrução só: a vigência da sessão, o prazo de 300 s da prova e o DELETE usam o mesmo statement_timestamp().
+  (str "WITH agora AS (SELECT floor(extract(epoch FROM statement_timestamp()))::bigint AS s), "
+       "vigente AS (SELECT s.realm_id, s.token_hash, ? <= a.s AND ? > a.s - 300 AS no_prazo "
+       "FROM realm_sessions s JOIN realm_users u ON u.realm_id = s.realm_id AND u.id = s.user_id "
+       "JOIN realms r ON r.id = s.realm_id CROSS JOIN agora a "
+       "WHERE s.realm_id = ? AND s.token_hash = ? AND u.active = TRUE AND r.active = TRUE "
+       "AND s.idle_expires_at > statement_timestamp() AND s.absolute_expires_at > statement_timestamp()), "
+       "encerrada AS (DELETE FROM realm_sessions d USING vigente v "
+       "WHERE d.realm_id = v.realm_id AND d.token_hash = v.token_hash AND v.no_prazo RETURNING 1) "
+       "SELECT v.no_prazo, EXISTS (SELECT 1 FROM encerrada) AS apagada FROM vigente v"))
+
+(defn- require-datasource! [ds]
+  (when-not (instance? DataSource ds)
+    (throw (ex-info "O logout exige o DataSource do runtime, sem Connection nem embrulho"
+                    {:code :unsupported-connectable}))))
+
+(defn- in-logout-transaction
+  "(work tx segundo-do-banco) numa conexão e transação próprias de ds. Antes de qualquer bind sensível, confere nessa
+  conexão o log de parâmetros e que o banco é o primário."
+  [^DataSource ds options work]
+  (with-open [^Connection connection (jdbc/get-connection ds)]
+    ;; Fora de autocommit há trabalho de outro, que o commit daqui confirmaria.
+    (when-not (.getAutoCommit connection)
+      (throw (ex-info "O logout abre a própria transação" {:code :transaction-open})))
+    (jdbc/with-transaction [tx connection options]
+      (require-silent-parameters! tx)
+      (let [state (jdbc/execute-one! tx [logout-state-query] {:builder-fn rs/as-unqualified-lower-maps})]
+        (when-not (false? (:recovery state))
+          (throw (ex-info "O logout exige o banco primário" {:code :not-primary})))
+        (work tx (:db_second state))))))
+
+(defn logout-session
+  "Sessão a confirmar, só por leitura: não renova os prazos. Devolve {:status :present :email e :issued-at s}, com s o
+  instante do banco em segundos inteiros para a emissão da prova, ou {:status :absent}. Qualquer outra situação lança."
+  [ds realm-id token]
+  (let [realm-id (realms-id realm-id)]
+    (require-datasource! ds)
+    (or (when (session-token? token)
+          (in-logout-transaction
+           ds {:isolation :read-committed :read-only true}
+           (fn [tx db-second]
+             (when-let [{:keys [email]} (current-session tx realm-id token)]
+               {:status :present :email email :issued-at db-second}))))
+        {:status :absent})))
+
+(defn end-logout-session!
+  "Encerra somente a sessão de token, sob a trava do realm. issued-at é o instante de emissão da prova, em segundos
+  inteiros, que o chamador já autenticou junto com sessão, realm, CSRF e ação. Devolve {:status :ended}, só depois do
+  commit; {:status :absent}; ou {:status :reconfirm}, sem excluir, quando a sessão está vigente e a hora do banco,
+  depois da trava, não atende issued-at <= agora < issued-at + 300. Qualquer outra situação lança, e com
+  :logout-commit-unknown a sessão pode ter sido encerrada."
+  [ds realm-id token issued-at]
+  (let [realm-id (realms-id realm-id)]
+    (require-datasource! ds)
+    (when-not (int? issued-at)
+      (throw (ex-info "Instante de emissão da prova inválido" {:code :logout-instant-invalid})))
+    (if-not (session-token? token)
+      {:status :absent}
+      (let [committing (volatile! false)]
+        (try
+          (in-logout-transaction
+           ds {:isolation :read-committed}
+           (fn [tx _]
+             (lock-realm! tx realm-id)
+             (let [{:keys [no_prazo apagada] :as live}
+                   (jdbc/execute-one! tx [logout-end-query issued-at issued-at realm-id (digest token)]
+                                      {:builder-fn rs/as-unqualified-lower-maps})]
+               (cond
+                 (nil? live) {:status :absent}
+                 (not no_prazo) {:status :reconfirm}
+                 apagada (do (vreset! committing true) {:status :ended})
+                 ;; Sessão vigente, dentro do prazo e não excluída: não é ausência.
+                 :else (throw (ex-info "A sessão vigente não foi excluída" {:code :logout-not-applied}))))))
+          (catch Exception exception
+            (if @committing
+              (throw (ex-info "Commit sem confirmação" {:code :logout-commit-unknown} exception))
+              (throw exception))))))))

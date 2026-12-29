@@ -133,6 +133,21 @@
 (defn- with-claims [altered]
   (with-payload (json/write-str altered)))
 
+(defn- id-token-for [signing-keys redeemed]
+  (get ((signing/signer signing-keys origin realm) redeemed) "id_token"))
+
+(defn- id-claims []
+  (signing/id-claims issuer grant))
+
+(defn- id-header []
+  {"alg" "RS256" "typ" "JWT" "kid" (kid 0)})
+
+(defn- with-id-claims [altered]
+  (compact 0 (json/write-str (id-header)) (json/write-str altered)))
+
+(defn- verify-hint [signing-keys expected-client token]
+  (introspection/verify-logout-hint signing-keys origin realm expected-client token))
+
 (defn- facts [kind]
   {:kind kind
    :issuance-id issuance-id
@@ -419,3 +434,84 @@
                      (assoc-in verified [:claims "extra"] "x")
                      (update verified :claims dissoc "scope")]]
         (holds (false? (introspection/matches-issuance? other issuer base)))))))
+
+(deftest logout-hints-accept-local-id-profile-and-compatible-extra-claims
+  (let [token (id-token-for @current grant)
+        old-issued-at (Instant/parse "2001-02-03T04:05:06Z")
+        old-token (id-token-for @previous (assoc grant :issued-at old-issued-at))
+        extended (with-id-claims (assoc (id-claims) "auth_time" 981173106))
+        padded-nonce (with-id-claims (assoc (id-claims) "nonce" " n-0 "))]
+    (holds (= :verified (verify-hint @current nil token)))
+    (holds (= :verified (verify-hint @current (str client-id) token)))
+    (holds (= :verified (verify-hint @current nil old-token)))
+    (holds (= :verified (verify-hint @current nil extended)))
+    (holds (= :verified (verify-hint @current nil padded-nonce)))
+    (holds (= #{:verified :invalid :unavailable}
+              #{(verify-hint @current nil token)
+                (verify-hint @current nil "malformed")
+                (verify-hint nil nil token)}))))
+
+(deftest logout-hints-refuse-other-issuer-audience-subject-and-profile
+  (let [claims (id-claims)]
+    (doseq [altered [(assoc claims "iss" (str other-origin "/realms/" realm))
+                     (assoc claims "iss" (str origin "/realms/" other-realm))
+                     (assoc claims "iss" (str issuer "/"))
+                     (assoc claims "aud" (str/upper-case (str client-id)))
+                     (assoc claims "aud" [(str client-id)])
+                     (assoc claims "sub" (str/upper-case (str sub)))
+                     (assoc claims "sub" "1-1-1-1-1")
+                     (dissoc claims "nonce")
+                     (assoc claims "nonce" nil)
+                     (assoc claims "nonce" "")
+                     (assoc claims "nonce" "   ")
+                     (assoc claims "nonce" (apply str (repeat 513 "n")))
+                     (assoc claims "nonce" ["n-0"])
+                     (assoc claims "extra" [])
+                     (assoc claims "extra" {})
+                     (assoc claims "extra" ["scalar"])
+                     (assoc claims "extra" {"nested" "scalar"})
+                     (assoc claims "iat" (double (get claims "iat")))
+                     (assoc claims "iat" -1)
+                     (assoc claims "exp" (double (get claims "exp")))
+                     (assoc claims "exp" (dec (get claims "exp")))]]
+      (holds (= :invalid (verify-hint @current nil (with-id-claims altered))))
+      (holds (= :invalid (verify-hint @current (str client-id) (with-id-claims altered)))))
+    (let [id-token (with-id-claims claims)
+          access-token (code-token)]
+      (holds (= :invalid (verify-hint @current nil access-token)))
+      (holds (= {:status :invalid}
+                (introspection/verify-token @current origin realm audience id-token))))))
+
+(deftest logout-hint-audience-is-a-canonical-client-uuid
+  (let [alternate-audience (str sub)
+        token (with-id-claims (assoc (id-claims) "aud" alternate-audience))]
+    (holds (= :verified (verify-hint @current nil token)))
+    (holds (= :verified (verify-hint @current alternate-audience token)))
+    (holds (= :invalid (verify-hint @current (str client-id) token)))))
+
+(deftest logout-hints-follow-overlapping-key-publication
+  (let [old-token (id-token-for @previous grant)
+        current-only (loaded (private-fields 0))
+        access-header-id-claims (compact 0 (json/write-str (header)) (json/write-str (id-claims)))
+        unknown-kid (compact 0 (json/write-str (assoc (id-header) "kid" "desconhecido"))
+                             (json/write-str (id-claims)))]
+    (holds (= :verified (verify-hint @current nil old-token)))
+    (holds (= :invalid (verify-hint current-only nil old-token)))
+    (holds (= :invalid (verify-hint @current nil unknown-kid)))
+    (holds (= :invalid (verify-hint @current nil access-header-id-claims)))))
+
+(deftest logout-hint-signature-refusal-is-invalid-and-technical-failure-unavailable
+  (let [token (id-token-for @current grant)
+        [_head _payload signature] (str/split token #"\.")
+        flipped (str (subs token 0 (- (count token) (count signature)))
+                     (if (str/starts-with? signature "A") "B" "A") (subs signature 1))]
+    (holds (= :invalid (verify-hint @current nil flipped)))
+    (holds (= :unavailable (introspection/verify-logout-hint nil origin realm nil token)))
+    (holds (= :unavailable (introspection/verify-logout-hint @current nil realm nil token)))
+    (holds (= :unavailable (introspection/verify-logout-hint @current origin nil nil token)))
+    (doseq [failure [(JOSEException. "SENTINELA")
+                     (ProviderException. "SENTINELA")
+                     (NoClassDefFoundError. "SENTINELA")]]
+      (with-redefs-fn {#'introspection/signature-verified? (fn [_ _] (throw failure))}
+        (fn []
+          (holds (= :unavailable (verify-hint @current nil token))))))))

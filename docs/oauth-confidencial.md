@@ -1,6 +1,6 @@
 # Cliente confidencial OAuth (V020)
 
-A V020 dá a `application_clients` um tipo e guarda, para o confidencial, o verificador das credenciais dele. Este guia cobre o banco; o cadastro e as credenciais pelo operador estão nos [comandos da CLI](oauth-credenciais-cli.md). Não há endpoint de introspecção (há só a [verificação interna](oauth-introspeccao.md)) nem client credentials (M2M). No [`POST /token`](oauth-token.md) o cliente confidencial se autentica por `client_secret_basic`. O código dele é resgatado por `redeem_oauth_code_v3`, que aplica `redeem_oauth_code_v2`, e o [refresh token](oauth-renovacao.md) dele gira por `rotate_oauth_refresh`. A assinatura antiga, `redeem_oauth_code`, continua no banco como contrato do servidor anterior, que não autentica cliente: por ela o confidencial recebe `invalid_grant`.
+A V020 dá a `application_clients` um tipo e guarda, para o confidencial, o verificador das credenciais dele. Este guia cobre o banco; o cadastro e as credenciais pelo operador estão nos [comandos da CLI](oauth-credenciais-cli.md). Não há client credentials (M2M). Na [rota de introspecção](oauth-introspeccao.md#rota-http) quem se autentica é a API, com a [credencial própria](oauth-introspeccao-credenciais.md), e não o cliente. No [`POST /token`](oauth-token.md) o cliente confidencial se autentica por `client_secret_basic`. O código dele é resgatado por `redeem_oauth_code_v3`, que aplica `redeem_oauth_code_v2`, e o [refresh token](oauth-renovacao.md) dele gira por `rotate_oauth_refresh`. A assinatura antiga, `redeem_oauth_code`, continua no banco como contrato do servidor anterior, que não autentica cliente: por ela o confidencial recebe `invalid_grant`.
 
 ## Tipo do cliente
 
@@ -99,6 +99,8 @@ GRANT INSERT (id, realm_id, application_id, redirect_uri, client_type)
 
 ## Recuo do servidor, mantendo a V020
 
+**Receita exclusiva da V020.** Não use os blocos desta seção em banco com a V021 ou migração posterior, em especial a V024.
+
 O servidor anterior não autentica cliente. Antes de subi-lo, [congelar o cadastro](#congelar-o-cadastro) e só então suspender os confidenciais, como `idp_migrator`, numa transação única (`psql -X -1 -v ON_ERROR_STOP=1 -f suspender.sql`):
 
 <!-- v020:suspender -->
@@ -166,7 +168,7 @@ Avançar de novo é implantar a V020 como acima. Todos os clientes voltam como p
 ## Limites
 
 - Confidencial que omite o segredo na assinatura antiga recebe `invalid_grant`, não `invalid_client`.
-- Não há função nem comando para suspender: é SQL de manutenção.
+- Não há função nem comando para suspender: é SQL de manutenção. A receita de suspensão deste guia é exclusiva da V020.
 - A [CLI](oauth-credenciais-cli.md) cadastra o confidencial e gere as credenciais. Quem chama as funções direto dispensa as conferências dela.
 - Sem limite de taxa para credencial inválida.
 - O verificador chega como parâmetro. O login do runtime não registra parâmetros (bootstrap). O do operador não é configurado pelo bootstrap: a CLI confere a conexão antes de enviar e recusa; quem chamar `add_oauth_client_credential` por fora precisa conferir o mesmo.

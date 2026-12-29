@@ -101,6 +101,6 @@ Se o processo morrer sem responder, o ID não foi informado. Guarde o `id` de ca
 
 ## Implantação e reversão
 
-Aplique a V020 antes de usar estes comandos. `client create` e `client get` não dependem dela. Voltar o código desta CLI não remove clientes nem credenciais: retire antes as credenciais que não devem continuar valendo. Antes de subir um servidor anterior, siga o [recuo do servidor](oauth-confidencial.md#recuo-do-servidor-mantendo-a-v020).
+Aplique a V020 antes de usar estes comandos. `client create` e `client get` não dependem dela. Voltar o código desta CLI não remove clientes nem credenciais: retire antes as credenciais que não devem continuar valendo. Em banco que parou na V020, antes de subir um servidor anterior, siga o [recuo do servidor](oauth-confidencial.md#recuo-do-servidor-mantendo-a-v020), cuja receita de suspensão é exclusiva da V020.
 
-Esse recuo do servidor é histórico para banco V020. Não o aplique à V024 nem rode nela migrador, bootstrap ou matriz anteriores. Preserve dados, ACLs, guardas e migrador atuais. Para V024, o único recuo documentado é só da aplicação, conforme o [guia de introspecção](oauth-introspeccao.md#recuo-só-da-aplicação).
+Esse recuo do servidor é histórico e exclusivo da V020. Não o aplique a um banco com a V021 ou migração posterior, em especial a V024, nem rode nela migrador, bootstrap ou matriz anteriores. Preserve dados, ACLs, guardas e migrador atuais. Para V024, o único recuo documentado é só da aplicação, conforme o [guia de introspecção](oauth-introspeccao.md#recuo-só-da-aplicação).

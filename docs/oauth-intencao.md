@@ -53,7 +53,7 @@ A [política de renovação](recursos-e-escopos.md#política-de-renovação-por-
 - **Recusa.** Não compara a versão: continua terminal mesmo que ela tenha mudado. As demais conferências valem.
 - **Registro.** `oauth_consents.refresh_authorized` é verdadeiro só na aprovação pela v2 de uma versão ligada. Consentimentos anteriores à V021 e aprovações por `decide_oauth_intent` ficam sem autorização de renovação, ainda que o vínculo esteja ligado.
 
-**A emissão e o giro são da V022**, no [guia da renovação](oauth-renovacao.md). O resgate autenticado só entrega `refresh_token` quando `refresh_authorized` é verdadeiro e a versão aprovada continua sendo a última, ligada. A descoberta não anuncia o giro. Mantenha a política desligada fora dos ensaios.
+**A emissão e o giro são da V022**, no [guia da renovação](oauth-renovacao.md). O resgate autenticado só entrega `refresh_token` quando `refresh_authorized` é verdadeiro e a versão aprovada continua sendo a última, ligada. A descoberta anuncia o grant `refresh_token`, que continua condicional a essas regras. Mantenha a política desligada fora dos ensaios.
 
 **Frota mista.** Não ligue a política enquanto houver servidores antigos e novos em serviço. Há dois servidores anteriores diferentes. O da V020 é legado e decide pela assinatura da V017. Mesmo com a política desligada, uma aprovação preparada por ele e decidida com o consentimento v2 responde `consent_changed` e reapresenta o pedido, e a decidida por ele nunca autoriza renovação. O da V021 já usa o consentimento v2, como o da V022. Ele grava `refresh_authorized` quando a versão apresentada está ligada, mas não emite nem gira refresh token. Na passagem da V021 para a V022 vale o [corte](oauth-renovacao.md#corte-da-v021-para-a-v022), com reabertura só na frota compatível.
 
@@ -67,7 +67,7 @@ A [política de renovação](recursos-e-escopos.md#política-de-renovação-por-
 
 ## Rotas
 
-Em `server.clj`, sobre o caso de uso. Exigem `IDP_PUBLIC_ORIGIN` HTTPS: com origem `http://` (laboratório local) tudo é recusa local. O servidor não termina TLS. `<pedido>` é `/realms/<realm>/authorize/<intenção>`, com os dois UUIDs em minúsculas.
+Sobre o caso de uso: `server/routes.clj` reconhece os caminhos, `server/authorization_endpoint.clj` monta as telas e `server.clj` faz o despacho. Exigem `IDP_PUBLIC_ORIGIN` HTTPS: com origem `http://` (laboratório local) tudo é recusa local. O servidor não termina TLS. `<pedido>` é `/realms/<realm>/authorize/<intenção>`, com os dois UUIDs em minúsculas.
 
 | Método e caminho | Entrada | Resposta |
 | --- | --- | --- |
@@ -136,13 +136,13 @@ As tabelas `oauth_intents` e `oauth_consents` são do migrador. Nenhum serviço 
 
 ## Implantação e reversão
 
-Aplicar `migrate` e depois reaplicar a matriz. Reaplicar é seguro e preserva os dados. O servidor atual precisa da V022 e da matriz antes de subir. O consentimento chama as funções `_v2`, e o endpoint de token, o resgate `_v3` e o giro.
+A revisão atual vai até a V025. Para prepará-la, aplicar o bootstrap, o `migrate` e reaplicar a matriz, nessa ordem e os três da mesma revisão ([detalhes](oauth-userinfo.md#instalação-e-reaplicação)). Reaplicar é seguro e preserva os dados. Faça isso antes de subir: a subida não confere o esquema, e a falta do que uma rota usa só aparece na chamada dela. Quem vem da V021 segue também o [corte da V021 para a V022](oauth-renovacao.md#corte-da-v021-para-a-v022), escrito antes das migrações seguintes. O giro do refresh token entrou com a V022: o consentimento chama as funções `_v2`, e o endpoint de token, o resgate `_v3` e o giro.
 
-As rotas não têm migração. Para tirá-las, remover de `server.clj` só o que é delas, sem voltar o arquivo inteiro: a correção do charset desconhecido nas rotas comuns permanece (`wrap-form-params` e o teste `unknown-form-charset-is-a-client-error-only-while-reading-parameters`). Saem também `read-form` e a regra de aptidão dele, `oauth_routes_test.clj` e suas entradas no runner, e o teste `authorization-presentation-pages-are-contained-and-escaped`: pedidos abertos vencem em 5 minutos e as sessões emitidas continuam válidas. O que segue reverte a persistência.
+As rotas não têm migração. Para tirá-las, remover só o que é delas, sem voltar arquivos compartilhados inteiros: em `server.clj`, o `require` de `poc-idp.server.authorization-endpoint`, os dois ramos do despacho e, no log da recusa por tamanho, a consulta a `oversize-csrf-match-omitted?`; em `server/routes.clj`, `authorization-route`, `authorization-start-realm`, `authorization-uri?`, com `start-realm` e `authorization-start-path`, que só elas usam, os usos nas políticas e `oversize-csrf-match-omitted?`; e o arquivo `server/authorization_endpoint.clj`. Ficam `server/pages.clj`, inclusive `authorization-html`, `server/cookies.clj` e `server/input.clj`, que as concessões e o logout usam, e portanto `read-form` e a regra de aptidão dele. A correção do charset desconhecido nas rotas comuns permanece (`wrap-form-params` e o teste `unknown-form-charset-is-a-client-error-only-while-reading-parameters`). Saem também `oauth_routes_test.clj` e suas entradas no runner, e o teste `authorization-presentation-pages-are-contained-and-escaped`: pedidos abertos vencem em 5 minutos e as sessões emitidas continuam válidas. O roteiro não foi ensaiado numa árvore com troca, introspecção, UserInfo e logout: os testes de fluxo deles passam por essas telas, e `oauth_emission_test` e `oauth_rotation_route_test` tomam vars privadas de `oauth_routes_test`. Ajuste-os na mesma revisão, ou o `test_runner` não carrega. O que segue reverte a persistência.
 
-**Com a V021, V022, V023 ou V024 aplicada, não execute a reversão abaixo nem a da V018**, e não rode o `migrate` anterior: o recuo é só de binário, pelo [roteiro do guia de recursos](recursos-e-escopos.md#recuo-de-binário-com-o-banco-na-v021), ou, com a V022 aplicada, pelo [guia da renovação](oauth-renovacao.md#recuo-do-binário-para-a-v021). O que segue vale para banco sem a V021.
+**Com a V021, V022, V023, V024 ou V025 aplicada, não execute a reversão abaixo nem a da V018**, e não rode o `migrate` anterior: o recuo é só de binário, pelo [roteiro do guia de recursos](recursos-e-escopos.md#recuo-de-binário-com-o-banco-na-v021), ou, com a V022 aplicada, pelo [guia da renovação](oauth-renovacao.md#recuo-do-binário-para-a-v021). Com a V025, vale o [recuo do guia UserInfo](oauth-userinfo.md#recuo-na-v025), que mantém o esquema, o bootstrap, o migrador e a matriz. O que segue vale para banco sem a V021.
 
-O SQL abaixo é histórico para o esquema V017, após retirar a V018 e antes da V019. Não o execute no esquema V024. Na V024, preserve dados, ACLs, guardas e migrador. O recuo é só da aplicação, conforme o [guia de introspecção](oauth-introspeccao.md#recuo-só-da-aplicação), sem downgrade do banco.
+O SQL abaixo é histórico para o esquema V017, após retirar a V018 e antes da V019. Não o execute no esquema V024 nem no V025: na V025, siga o [guia UserInfo](oauth-userinfo.md#recuo-na-v025). Na V024, preserve dados, ACLs, guardas e migrador. O recuo é só da aplicação, conforme o [guia de introspecção](oauth-introspeccao.md#recuo-só-da-aplicação), sem downgrade do banco.
 
 Para reverter, com a V018 aplicada, [reverta-a antes](oauth-resgate.md#implantação-e-reversão). Depois, parar o uso pelo runtime e, como `idp_migrator`, numa transação (o teste `reapplies-keeping-data-refuses-undue-reach-and-reverts` a executa):
 
@@ -162,7 +162,7 @@ DROP TABLE public.oauth_intents;
 
 ## Fora desta etapa
 
-- Anúncio de refresh na descoberta. A emissão e o giro têm [guia próprio](oauth-renovacao.md).
+- A emissão e o giro de refresh têm [guia próprio](oauth-renovacao.md), e o anúncio é da [descoberta](oauth-descoberta.md).
 - `POST` no endpoint de autorização. O resgate, o [token](oauth-token.md) e a [descoberta](oauth-descoberta.md) têm guias próprios.
 - **Limite de taxa.** Pedidos anônimos podem ocupar os 1000 de um realm por até 5 minutos.
 - **Retenção.** Pedidos decididos e consentimentos não são apagados. Vencidos sem decisão de um realm sem novas aberturas ficam.

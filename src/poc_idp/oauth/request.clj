@@ -46,6 +46,8 @@
    :access-denied "access_denied"})
 
 (def ^:private uuid-pattern #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+(def ^:private userinfo-audience-pattern
+  #"https://userinfo\.invalid/realms/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 ;; 32 bytes em base64url sem padding: 43 caracteres, o último com os dois bits baixos em zero.
 (def ^:private challenge-pattern #"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
 ;; code_verifier (RFC 7636 §4.1): só caracteres não reservados.
@@ -81,22 +83,28 @@
     (str (.decode (.newDecoder StandardCharsets/UTF_8) (ByteBuffer/wrap octets)))))
 
 (defn- decoded-pairs
-  "Pares decodificados, com as repetições; nil se o texto não tiver forma de query."
-  [query]
-  ;; ASCII visível, sem \"#\", e todo \"%\" seguido de dois hexadecimais: o URLDecoder aceitaria \"%+1\".
-  (when (and (within? max-query-chars query)
-             (not (re-find #"[^!-~]|#|%(?![0-9A-Fa-f]{2})" query)))
-    (mapv (fn [part]
-            (let [[name value] (str/split part #"=" 2)]
-              [(decode name) (decode (or value ""))]))
-          (remove #{""} (str/split query #"&")))))
+  "Pares decodificados, com as repetições; nil se o texto não tiver forma de query ou passar de limit caracteres."
+  ([query]
+   (decoded-pairs query max-query-chars))
+  ([query limit]
+   ;; ASCII visível, sem \"#\", e todo \"%\" seguido de dois hexadecimais: o URLDecoder aceitaria \"%+1\".
+   (when (and (within? limit query)
+              (not (re-find #"[^!-~]|#|%(?![0-9A-Fa-f]{2})" query)))
+     (mapv (fn [part]
+             (let [[name value] (str/split part #"=" 2)]
+               [(decode name) (decode (or value ""))]))
+           (remove #{""} (str/split query #"&"))))))
 
-(defn- parameters
-  "Mapa nome→valor; nil com nome repetido, conferido já decodificado e antes de reduzir. Parâmetro sem valor vale como
-  omitido (RFC 6749 §3.1)."
+(defn- by-name
+  "Mapa nome→valor, com os vazios; nil com nome repetido, conferido já decodificado e antes de reduzir."
   [pairs]
   (when (and pairs (or (empty? pairs) (apply distinct? (map first pairs))))
-    (into {} (remove (comp empty? second)) pairs)))
+    (into {} pairs)))
+
+(defn- parameters
+  "by-name sem os parâmetros sem valor, que valem como omitidos (RFC 6749 §3.1)."
+  [pairs]
+  (some->> (by-name pairs) (into {} (remove (comp empty? second)))))
 
 (defn read-request
   "Primeiro passo, sem cadastro: decodifica o :query-string cru do Ring uma única vez. Devolve
@@ -133,6 +141,16 @@
     (parameters (decoded-pairs body))
     (catch Exception _ nil)))
 
+(defn read-introspection-form
+  "Corpo cru de POST /introspect, com a leitura de read-token-form, mas até limit caracteres e com os valores vazios: um
+  campo de credencial é recusado pela presença. Par de nome vazio (\"=valor\" ou \"=\") é forma inválida. nil é recusa."
+  [body limit]
+  (try
+    (let [fields (by-name (decoded-pairs body limit))]
+      (when-not (contains? fields "")
+        fields))
+    (catch Exception _ nil)))
+
 ;; --- emissor ----------------------------------------------------------------
 
 (defn issuer
@@ -145,6 +163,18 @@
     (let [uri (URI. public-origin)]
       (when (and (contains? #{"" "/"} (.getRawPath uri)) (nil? (.getRawQuery uri)))
         (str (str/replace public-origin #"/$" "") "/realms/" realm-id)))))
+
+(defn userinfo-audience
+  "A audiência lógica reservada de UserInfo. Não é o endpoint de transporte e não vem do pedido."
+  [realm-id]
+  (when (uuid? realm-id)
+    (str "https://userinfo.invalid/realms/" realm-id)))
+
+(defn- userinfo-resource? [resource]
+  (= ["idp-userinfo" "internal"] [(:resource_key resource) (:environment resource)]))
+
+(defn- reserved-userinfo-audience? [audience]
+  (boolean (and (string? audience) (re-matches userinfo-audience-pattern audience))))
 
 ;; --- destino do retorno -----------------------------------------------------
 
@@ -284,18 +314,35 @@
               {:outcome :request :request (validated client-id params)}))))
 
 (defn verify-resource
-  "Confere a API (:realm_id :audience_uri) que o chamador buscou por realm e audience_uri para o pedido de evaluate.
-  Ausente, de outro realm, inválida ou diferente do texto pedido é invalid_target. Não decide os escopos."
+  "Confere o recurso que o chamador buscou por realm e audience_uri. A única exceção reservada é a instância exata
+  idp-userinfo/internal com a audiência lógica deste realm, que exige openid, userinfo:read exato e nonce válido."
   [request public-origin realm-id client resource]
-  (cond
-    (not (return-issuer request public-origin realm-id client)) local
+  (let [logical-audience (userinfo-audience realm-id)
+        valid-resource? (and (= realm-id (:realm_id resource))
+                             (= (:resource request) (:audience_uri resource))
+                             (valid? resources/validate-audience-uri (:audience_uri resource)))]
+    (cond
+      (not (return-issuer request public-origin realm-id client)) local
 
-    (and (= realm-id (:realm_id resource))
-         (= (:resource request) (:audience_uri resource))
-         (valid? resources/validate-audience-uri (:audience_uri resource)))
-    {:outcome :request :request request}
+      (userinfo-resource? resource)
+      (if (and valid-resource?
+               (= logical-audience (:audience_uri resource))
+               (= logical-audience (:resource request)))
+        (if (and (true? (:openid? request))
+                 (= #{"userinfo:read"} (:scopes request))
+                 (visible? nonce-pattern (:nonce request)))
+          {:outcome :request :request request}
+          {:outcome :redirect :location (error-location request public-origin realm-id client :invalid-scope)})
+        {:outcome :redirect :location (error-location request public-origin realm-id client :invalid-target)})
 
-    :else {:outcome :redirect :location (error-location request public-origin realm-id client :invalid-target)}))
+      (reserved-userinfo-audience? (:audience_uri resource))
+      {:outcome :redirect :location (error-location request public-origin realm-id client :invalid-target)}
+
+      valid-resource?
+      {:outcome :request :request request}
+
+      :else
+      {:outcome :redirect :location (error-location request public-origin realm-id client :invalid-target)})))
 
 ;; --- resgate ----------------------------------------------------------------
 

@@ -1,6 +1,6 @@
 # Renovação do acesso com refresh token (OAuth-09 e OAuth-10, parciais)
 
-O cliente confidencial troca um refresh token por um novo token de acesso em `POST /realms/<uuid>/token`. A V022, o adaptador `poc-idp.oauth.refresh` e o [endpoint de token](oauth-token.md) fazem a emissão e o giro. A [descoberta](oauth-descoberta.md) ainda não anuncia o giro.
+O cliente confidencial troca um refresh token por um novo token de acesso em `POST /realms/<uuid>/token`. A V022, o adaptador `poc-idp.oauth.refresh` e o [endpoint de token](oauth-token.md) fazem a emissão e o giro. A [descoberta](oauth-descoberta.md) anuncia o grant `refresh_token`, o que não dispensa a política ligada no vínculo nem o consentimento.
 
 Este guia descreve o que o código faz. Ele não é registro de validação. **Mantenha a política de renovação desligada fora dos ensaios.**
 
@@ -75,7 +75,7 @@ Cada giro confere de novo a concessão e a política, sob a trava do realm.
 | revogar o acesso da conta à aplicação | `invalid_grant` | não, mesmo concedendo de novo |
 | sair, encerrar todas as sessões, trocar ou recuperar a senha, suspender a conta, sessão vencida | `invalid_grant` | não |
 | desativar o realm | `invalid_client` | não, as sessões são apagadas |
-| [suspender o cliente](oauth-confidencial.md#recuo-do-servidor-mantendo-a-v020) por SQL | `invalid_grant` | sim, ao retirar a suspensão, se o resto ainda valer |
+| suspender o cliente por SQL (a [receita histórica](oauth-confidencial.md#recuo-do-servidor-mantendo-a-v020) é exclusiva da V020) | `invalid_grant` | sim, ao retirar a suspensão, se o resto ainda valer |
 | retirar a credencial que o cliente apresenta | `invalid_client` | sim, com uma credencial vigente do mesmo cliente, que pode ser substituta |
 
 `set-refresh` que responde `unchanged` não grava versão e não muda nada. Desligar não revoga. A concessão continua na lista enquanto a sessão e o cadastro a sustentarem. Ligar de novo não reaproveita famílias antigas. É preciso um consentimento novo.
@@ -111,7 +111,7 @@ O resgate e o giro exigem `READ COMMITTED` e tomam a trava do realm. A política
 
 - O serviço não apaga gerações, resgates nem consentimentos. A tabela cresce uma linha por giro. Não apague linhas à mão, porque o reuso depende das gerações usadas.
 - O refresh token não tem prazo próprio. Ele depende da sessão e das demais condições.
-- Não há endpoint de introspecção (há só a [verificação interna](oauth-introspeccao.md)), endpoint de revogação, limite de taxa nem vínculo do token a uma chave do cliente (DPoP ou mTLS).
+- Não há endpoint de revogação, limite de taxa nem vínculo do token a uma chave do cliente (DPoP ou mTLS). A [introspecção](oauth-introspeccao.md#rota-http) só dá por ativo um access token, nunca um refresh token.
 - O giro assina com a trava do realm retida. As conexões do runtime têm `lock_timeout` de 2 s e `statement_timeout` de 5 s, e a espera excedida vira `503`.
 
 ## Corte da V021 para a V022

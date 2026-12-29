@@ -4,7 +4,7 @@
 
 ## Contrato
 
-`(response ds signing-keys public-origin realm-id endpoint)` devolve uma resposta Ring. `realm-id` é o UUID da rota, `public-origin` o texto de `IDP_PUBLIC_ORIGIN` e `signing-keys` o que [`signing/load-keys`](oauth-assinatura.md#carga) devolveu, ou `nil`.
+`(response ds signing-keys public-origin realm-id endpoint & [end-session?])` devolve uma resposta Ring. `realm-id` é o UUID da rota, `public-origin` o texto de `IDP_PUBLIC_ORIGIN` e `signing-keys` o que [`signing/load-keys`](oauth-assinatura.md#carga) devolveu, ou `nil`. `end-session?` verdadeiro acrescenta `end_session_endpoint` aos metadados; não muda o JWKS, os cabeçalhos nem as recusas.
 
 | `endpoint` | Rota | Cabeçalhos do `200` |
 | --- | --- | --- |
@@ -25,17 +25,29 @@ Com `issuer` = `<IDP_PUBLIC_ORIGIN>/realms/<uuid>`:
 | --- | --- |
 | `issuer` | `issuer` |
 | `authorization_endpoint`, `token_endpoint`, `jwks_uri` | `issuer` + `/authorize`, `/token`, `/jwks` |
+| `userinfo_endpoint`, `introspection_endpoint` | `issuer` + `/userinfo`, `/introspect` |
+| `end_session_endpoint` | `issuer` + `/end-session`, só com a chave do logout; sem ela o campo não existe |
 | `response_types_supported`, `response_modes_supported` | `["code"]`, `["query"]` |
-| `grant_types_supported` | `["authorization_code"]` |
+| `grant_types_supported` | `["authorization_code", "refresh_token"]` |
 | `code_challenge_methods_supported` | `["S256"]` |
 | `token_endpoint_auth_methods_supported` | `["none", "client_secret_basic"]` |
+| `introspection_endpoint_auth_methods_supported` | `["client_secret_basic"]` |
 | `subject_types_supported` | `["public"]` |
 | `id_token_signing_alg_values_supported` | `["RS256"]` |
 | `scopes_supported` | `["openid"]` |
 | `authorization_response_iss_parameter_supported` | `true` |
 | `request_parameter_supported`, `request_uri_parameter_supported` | `false` |
 
-Os escopos das APIs são cadastrados por cliente e não são listados. A descoberta não anuncia o [giro de refresh](oauth-renovacao.md), que o endpoint de token aceita do cliente confidencial. Não há `userinfo_endpoint`, registro, endpoint de introspecção (a [verificação interna](oauth-introspeccao.md) não tem rota), endpoint de revogação nem logout. **o IdP não é um provedor OpenID Connect completo nem certificado.**
+Os escopos das APIs são cadastrados por cliente e não são listados. Só o `end_session_endpoint` depende da chave do logout; os demais campos saem em todo `200`. Não há registro dinâmico nem endpoint de revogação. **O IdP não é um provedor OpenID Connect completo nem certificado.**
+
+### O que o anúncio não dispensa
+
+Um campo anunciado diz que a rota ou o grant existe, não que todo cliente pode usá-lo.
+
+- **Introspecção.** A [rota](oauth-introspeccao.md#rota-http) autentica só a instância da API, por `client_secret_basic`: o UUID da instância e o segredo da [credencial de introspecção](oauth-introspeccao-credenciais.md) dela. O segredo de login de um cliente confidencial não serve, e não há fallback para ele.
+- **Giro de refresh.** `refresh_token` é condicional e só do cliente confidencial, autenticado por `client_secret_basic`: exige a [política de renovação](oauth-renovacao.md) ligada no vínculo e o consentimento dado na tela que a informou. O cliente público nunca recebe.
+- **UserInfo.** O pedido de autorização usa a instância reservada `idp-userinfo`/`internal` do realm, com `resource` igual à audiência lógica `https://userinfo.invalid/realms/<uuid>`, `scope` com `openid` e `userinfo:read`, sem outro, e `nonce`. Essa audiência `.invalid` não é um endereço: quem recebe o access token é o `userinfo_endpoint` HTTPS publicado. A resposta traz só `sub`, o token tem de vir da troca do código e a instância não admite renovação. O consumidor compara esse `sub`, texto a texto, com o do ID token da mesma troca e com o par `iss` e `sub` da sessão original que pediu a autorização, e descarta a resposta inteira se algo diferir ([guia](oauth-userinfo.md#o-que-o-consumidor-faz)). A instância UserInfo não tem credencial de introspecção: para introspecção a API usa a instância dela.
+- **Logout.** O `end_session_endpoint` só é anunciado quando o servidor subiu com `IDP_LOGOUT_PROOF_KEY`, a chave dedicada da confirmação. Uma chave inválida impede a subida. O logout encerra só o login único daquele navegador no realm, sem sair das aplicações nem voltar a elas ([guia](oauth-logout.md)).
 
 ## Cache e sobreposição de chaves
 
@@ -48,9 +60,9 @@ Um verificador que ignore `max-age` e guarde o JWKS por mais tempo precisa de es
 
 ## Ligação no servidor
 
-`server.clj` reconhece só `GET` nos dois caminhos, com o UUID do realm em minúsculas, e chama `response` com o `ds`, as `signing-keys` e a origem do `handler`. Outro método, caminho com barra final ou UUID em outra forma segue para o 404 de sempre. As chaves são as lidas na subida: sem `IDP_SIGNING_KEYS_DIR`, os dois respondem 404 sem consultar o banco.
+`discovery-route`, em `server/routes.clj`, reconhece só `GET` nos dois caminhos, com o UUID do realm em minúsculas, e `server.clj` chama `response` com o `ds`, as `signing-keys` e a origem do `handler`. Com a chave do logout, passa também `end-session?`, e as rotas do logout passam a responder. Outro método, caminho com barra final ou UUID em outra forma segue para o 404 de sempre. As chaves são as lidas na subida: sem `IDP_SIGNING_KEYS_DIR`, os dois respondem 404 sem consultar o banco.
 
-`discovery_route_test.clj` confere a ligação pelo handler, sem HTTP real e sem banco: com o handler de descoberta real, chave sintética e a leitura do realm substituída, segue o `jwks_uri` anunciado até o `200` do JWKS do mesmo realm. `oauth_emission_test.clj` repete o caminho com o banco e confere com essas chaves os tokens emitidos.
+`discovery_route_test.clj` confere a ligação pelo handler, sem HTTP real e sem banco: com o handler de descoberta real, chave sintética e a leitura do realm substituída, segue o `jwks_uri` anunciado até o `200` do JWKS do mesmo realm e confere que só o `end_session_endpoint` depende da chave do logout. `oauth_userinfo_route_test.clj` e `oauth_introspection_route_test.clj`, com o banco, conferem o mapa inteiro contra o emissor da configuração e usam os caminhos anunciados nos fluxos pelo handler. `oauth_logout_route_test.clj` confere o mapa com `end_session_endpoint` e segue o caminho anunciado. `oauth_emission_test.clj` repete o caminho com o banco e confere com essas chaves os tokens emitidos.
 
 ## Limites
 

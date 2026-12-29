@@ -22,6 +22,7 @@
 ;; scope-token da RFC 6749 §3.3.
 (def ^:private scope-pattern #"[!#-\[\]-~]+")
 (def ^:private jti-pattern #"(r\.)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+(def ^:private logout-nonce-pattern #"[ -~]{1,512}")
 
 (def ^:private invalid {:status :invalid})
 (def ^:private unavailable {:status :unavailable})
@@ -110,15 +111,15 @@
 
 (defn- readable
   "Lê o texto recebido e escolhe a chave, sem verificar a assinatura: {:rsa :jws :payload}, ou nil. Aqui tudo depende
-  do texto, e o que lançar é entrada ruim."
-  [trusted token]
+  do texto, e o que lançar é entrada ruim. expected-type é uma constante escolhida pelo chamador."
+  [trusted token expected-type]
   (when (string? token)
     (when-let [[_ & parts] (re-matches compact-pattern token)]
       (let [[header payload signature] (map canonical-bytes parts)]
         (when (and header payload signature (re-matches flat-object-pattern (utf8 header)))
           (let [{:strs [kid] :as fields} (strict-object header)]
             (when-let [rsa (get trusted kid)]
-              (when (= {"alg" "RS256" "typ" "at+jwt" "kid" kid} fields)
+              (when (= {"alg" "RS256" "typ" expected-type "kid" kid} fields)
                 {:rsa rsa :jws (JWSObject/parse ^String token) :payload payload}))))))))
 
 ;; --- assinatura -------------------------------------------------------------
@@ -156,7 +157,7 @@
     (if-not trusted
       unavailable
       ;; As exceções da leitura e do perfil podem citar o texto recebido: não saem e não são registradas.
-      (if-let [{:keys [rsa jws payload]} (try (readable trusted token)
+      (if-let [{:keys [rsa jws payload]} (try (readable trusted token "at+jwt")
                                               (catch Exception _ nil))]
         (case (signature-status rsa jws)
           :failed unavailable
@@ -165,6 +166,51 @@
                              (catch Exception _ nil))
                         invalid))
         invalid))))
+
+(defn- id-token-profile
+  "Só as claims locais do ID token de código com openid; claims planas adicionais não mudam o perfil."
+  [issuer client-id claims]
+  (let [{:strs [iss aud sub nonce iat exp]} claims
+        client (when (string? aud) (parse-uuid aud))
+        subject (when (string? sub) (parse-uuid sub))]
+    (when (and (= issuer iss)
+               client subject
+               (= aud (str client))
+               (= sub (str subject))
+               (or (nil? client-id) (and (string? client-id) (= client-id aud)))
+               (string? nonce)
+               (not (str/blank? nonce))
+               (re-matches logout-nonce-pattern nonce)
+               (every? #(not (coll? %)) (vals claims))
+               (nat-int? iat)
+               (nat-int? exp))
+      (let [expected (signing/id-claims issuer {:sub subject
+                                                :client-id client
+                                                :nonce nonce
+                                                :issued-at (Instant/ofEpochSecond iat)})]
+        (when (= expected (select-keys claims (keys expected)))
+          :verified)))))
+
+(defn verify-logout-hint
+  "Verifica localmente um id_token_hint. Retorna somente :verified, :invalid ou :unavailable; não lê relógio, banco,
+  sessão ou claims para fora. O token antigo continua sendo um indício, não uma autorização para escolher ou encerrar
+  sessão. client-id é o texto literal esperado da audiência, ou nil se ausente."
+  [signing-keys public-origin realm-id client-id token]
+  (let [issuer (try (request/issuer public-origin realm-id)
+                    (catch Exception _ nil)
+                    (catch LinkageError _ nil))
+        trusted (when issuer (trusted-keys signing-keys realm-id))]
+    (if-not (and issuer trusted)
+      :unavailable
+      (if-let [{:keys [rsa jws payload]} (try (readable trusted token "JWT")
+                                              (catch Exception _ nil))]
+        (case (signature-status rsa jws)
+          :failed :unavailable
+          :refused :invalid
+          :verified (or (try (id-token-profile issuer client-id (strict-object payload))
+                             (catch Exception _ nil))
+                        :invalid))
+        :invalid))))
 
 (defn matches-issuance?
   "Se verified, de verify-token, é a emissão persistida em facts: {:kind :code ou :refresh, :issuance-id, :sub e
