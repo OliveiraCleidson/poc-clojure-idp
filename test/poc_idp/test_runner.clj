@@ -43,6 +43,7 @@
             [poc-idp.recovery-delivery-test]
             [poc-idp.recovery-test]
             [poc-idp.resource-test]
+            [poc-idp.sdk-http-proof :as sdk-http-proof]
             [poc-idp.token-jetty-test]
             [poc-idp.oauth-introspection-route-test]
             [poc-idp.oauth-introspection-jetty-test]
@@ -193,6 +194,7 @@
                                                  ["--t4-isolation-tests"] (run-t4-isolation-tests)
                                                  ["--ses03-tests"] (run-ses03-tests)
                                                  ["--resource-tests"] (test/run-tests 'poc-idp.resource-test)
+                                                 ["--sdk-http-tests"] (sdk-http-proof/run-proof)
                                                  ["--oauth-introspection-credential-cli-tests"]
                                                  (test/run-tests 'poc-idp.introspection-credential-test)
                                                  ["--oauth-introspection-tests"]
