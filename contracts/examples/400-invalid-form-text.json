@@ -1,0 +1,21 @@
+{
+  "precondition": "Synthetic common-middleware condition: the request supplies a query string and an unsupported form charset. Checked once against the ListRealmUsers Ring handler in memory, outside the test suite and without HTTP.",
+  "request": {
+    "method": "GET",
+    "path": "/realms/11111111-2222-4333-8444-555555555555/admin/users",
+    "query": "q=sentinela-sintetica",
+    "headers": {
+      "content-type": "application/x-www-form-urlencoded; charset=x-unsupported-synthetic"
+    },
+    "body": "field=sentinela-sintetica"
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store",
+      "x-correlation-id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee8"
+    },
+    "body": "Requisição inválida."
+  }
+}

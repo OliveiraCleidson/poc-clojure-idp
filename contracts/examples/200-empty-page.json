@@ -1,0 +1,12 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/realms/11111111-2222-4333-8444-555555555555/admin/users",
+    "query": {"offset": "5"}
+  },
+  "response": {
+    "status": 200,
+    "headers": {"x-correlation-id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeed"},
+    "body": {"users": [], "total": 2, "limit": 20, "offset": 5}
+  }
+}

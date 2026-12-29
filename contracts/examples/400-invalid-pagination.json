@@ -1,0 +1,12 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/realms/11111111-2222-4333-8444-555555555555/admin/users",
+    "query": {"limit": "0"}
+  },
+  "response": {
+    "status": 400,
+    "headers": {"content-type": "application/json; charset=utf-8", "x-correlation-id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeec"},
+    "body": {"error": {"code": "invalid_request"}}
+  }
+}

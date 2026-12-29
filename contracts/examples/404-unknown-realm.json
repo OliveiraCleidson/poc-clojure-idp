@@ -1,0 +1,20 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/realms/99999999-2222-4333-8444-555555555555/admin/users",
+    "query": {}
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json; charset=utf-8",
+      "x-correlation-id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee9"
+    },
+    "body": {
+      "error": {
+        "code": "not_found"
+      }
+    }
+  },
+  "precondition": "The synthetic realm UUID does not resolve to a realm."
+}

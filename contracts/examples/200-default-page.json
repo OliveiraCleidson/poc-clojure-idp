@@ -1,0 +1,36 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/realms/11111111-2222-4333-8444-555555555555/admin/users",
+    "query": {}
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "x-correlation-id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    },
+    "body": {
+      "users": [
+        {
+          "id": "66666666-7777-4888-8999-000000000001",
+          "email": "ana@example.test",
+          "active": true,
+          "created_at": "2026-12-01T10:00:00Z"
+        },
+        {
+          "id": "66666666-7777-4888-8999-000000000002",
+          "email": "bruno@example.test",
+          "active": true,
+          "created_at": "2026-12-02T10:00:00.123600Z"
+        }
+      ],
+      "total": 2,
+      "limit": 20,
+      "offset": 0
+    }
+  },
+  "precondition": "Synthetic realm contains two common accounts. A synthetic human admin session with a mandate is supplied outside this contract; the cookie value is intentionally omitted."
+}

@@ -9,6 +9,7 @@
             [poc-idp.auth :as auth]
             [poc-idp.db :as db]
             [poc-idp.integration-test :as it]
+            [poc-idp.list-realm-users-examples :as list-examples]
             [poc-idp.migrations :as migrations]
             [poc-idp.realms :as realms]
             [poc-idp.server :as server])
@@ -145,6 +146,7 @@
           page (fn [query-string] (api-get app realm-a token "" query-string))
           others [ana bruno chief deputy chief-b ana-b]
           before (mapv state others)]
+      (list-examples/assert-examples! app runtime-ds realm-a token ana ana-token bruno)
       (testing "página, ordem estável, teto e total, inclusive página vazia"
         (let [all (page nil)]
           (is (= 200 (:status all)))

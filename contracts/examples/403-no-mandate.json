@@ -1,0 +1,20 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/realms/11111111-2222-4333-8444-555555555555/admin/users",
+    "query": {}
+  },
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json; charset=utf-8",
+      "x-correlation-id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeea"
+    },
+    "body": {
+      "error": {
+        "code": "forbidden"
+      }
+    }
+  },
+  "precondition": "Synthetic session is valid for the requested realm, but its user has no administrator mandate; the session cookie value is supplied outside this example and omitted."
+}
