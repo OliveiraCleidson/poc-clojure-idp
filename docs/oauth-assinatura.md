@@ -1,0 +1,86 @@
+# Chaves de assinatura e tokens
+
+`poc-idp.oauth.signing` lê as chaves de cada realm de um diretório local e assina os tokens a partir do `:ok` do [resgate do código](oauth-resgate.md). Quem o chama é o [endpoint de token](oauth-token.md), e as públicas saem pela [descoberta e pelo JWKS](oauth-descoberta.md). Ele não gera chave, não lê o ambiente, não acessa a rede e não traz verificador de tokens.
+
+## Diretório de chaves
+
+Um arquivo por realm, `<uuid-do-realm>.jwks.json`, com o UUID em minúsculas. Nomes iniciados por ponto são ignorados; qualquer outra entrada recusa a carga, para que um nome errado não deixe um realm sem chave em silêncio. Links simbólicos são seguidos.
+
+Cada arquivo é um JWK Set (RFC 7517) com:
+
+- **exatamente uma chave RSA privada**, a que assina;
+- zero ou mais chaves **públicas** sobrepostas, só publicadas.
+
+```json
+{"keys": [{"kty": "RSA", "n": "…", "e": "AQAB", "d": "…", "p": "…", "q": "…", "dp": "…", "dq": "…", "qi": "…"},
+          {"kty": "RSA", "n": "…", "e": "AQAB"}]}
+```
+
+Em toda chave: módulo de 2048 bits ou mais; expoente ímpar e de 65537 ou mais; `use`, se houver, `sig`; `alg`, se houver, `RS256`; sem `key_ops`. O `kid` é a impressão digital SHA-256 da parte pública (RFC 7638): pode ser omitido e, se vier, precisa ser ela. Outros campos não são publicados.
+
+A privada precisa corresponder à pública: na carga o Nimbus assina uma sonda e a confere. Nenhum módulo se repete, no mesmo arquivo ou entre realms.
+
+O diretório guarda segredo: acesso só ao usuário do servidor, fora do repositório, da imagem e de backups sem cifra. O carregador não confere permissões.
+
+## Carga
+
+`(load-keys directory)` lê tudo de uma vez e devolve o que `signer` e `public-jwks` recebem; a chave privada fica só dentro do assinador, sem forma de imprimi-la. Qualquer defeito recusa o diretório inteiro com `ex-info` `"Chaves de assinatura inválidas"`, `:code :signing-keys-invalid`, `:reason` e, quando o arquivo é de um realm, `:realm-id`. O erro não leva caminho, conteúdo, nome de arquivo nem causa.
+
+| `:reason` | Quando |
+| --- | --- |
+| `:unreadable-directory` | diretório não informado, ausente ou ilegível |
+| `:no-keys` | nenhum arquivo de realm |
+| `:unexpected-entry` | entrada fora do nome esperado, ou que não é arquivo |
+| `:invalid-format` | ilegível, não é JWK Set ou tem entrada que não é chave RSA |
+| `:invalid-key` | tamanho, expoente, `use`, `alg`, `key_ops` ou `kid` recusados |
+| `:private-key-count` | nenhuma ou mais de uma privada |
+| `:key-pair-mismatch` | a parte privada não corresponde à pública |
+| `:repeated-material` | módulo repetido |
+
+`(public-jwks keys realm-id)` devolve `{"keys" [...]}`, a que assina primeiro, só com `kty`, `use`, `alg`, `kid`, `n` e `e`; `nil` para realm sem chave.
+
+## Tokens
+
+`(signer keys public-origin realm-id)` liga o assinador ao emissor do realm (`request/issuer`: `IDP_PUBLIC_ORIGIN` HTTPS mais `/realms/<uuid>`). Sem emissor ou sem chave lança `:signer-unavailable`.\n\nA função devolvida aceita só o `:ok` completo de `redemption/redeem!` com `:realm-id` igual, como UUID, ao realm ligado. O adaptador não devolve esse campo: quem chama o resgate o anota com o UUID que enviou à V018. Sem ele, com outro realm ou com qualquer outra falta, lança `:grant-not-signable` antes de assinar, para que um resgate de um realm não saia assinado pelo emissor de outro. Devolve:
+
+| Campo | Valor |
+| --- | --- |
+| `access_token` | JWT `typ` `at+jwt`: `iss`, `sub`, `aud` (audiência da API, texto), `client_id`, `scope` (só da API), `jti`, `iat`, `exp` |
+| `token_type` | `Bearer` |
+| `expires_in` | `300` |
+| `scope` | os concedidos, em ordem, com `openid` entre eles quando concedido |
+| `id_token` | só com `openid`; JWT `typ` `JWT`: `iss`, `sub`, `aud` (cliente), `iat`, `exp`, `nonce` |
+
+`iat` é o instante do banco no resgate (segundos) e `exp` é `iat` + 300. O `nonce` sai como foi pedido, com espaços e `+`. Os dois tokens são RS256, com `kid`.
+
+Quem confere um token de acesso precisa exigir `typ` `at+jwt`, `iss`, `aud` e `exp` (RFC 9068): a assinatura sozinha não separa os dois tipos.
+
+## Ligação no servidor
+
+`server.clj` lê `IDP_SIGNING_KEYS_DIR` uma vez, na subida ([configuração](oauth-token.md#configuração)). `GET /realms/<uuid>/jwks` publica o que `public-jwks` devolve. Em `POST /realms/<uuid>/token`, `signer` é criado antes da transação, para uma falha não gastar o código, e passado a `poc-idp.oauth.exchange/exchange!`, que abre a transação, resgata, anota `:realm-id` no `:ok` e assina dentro dela. O mesmo `realm-id` vai aos dois.
+
+`{:status :ok :body json}` só volta depois do commit, com o JSON já montado; uma falha do assinador chega como `:issuance-failed` e desfaz o consumo. Repetir o `POST` de uma troca concluída responde `invalid_grant` e grava `revoked_at`. A assinatura é local e roda com a trava do realm.
+
+## Rotação
+
+As chaves são lidas uma vez e ficam na memória: mudar ou apagar o arquivo não altera um processo em execução, que só as relê ao reiniciar. Todas as réplicas precisam do mesmo diretório. Para nenhum verificador receber `kid` que ainda não conhece:
+
+1. Acrescentar a **pública** nova ao arquivo do realm e reiniciar todas as réplicas. Elas publicam a nova e assinam com a atual.
+2. Esperar o cache de JWKS dos verificadores (a rota anuncia 60 s). Trocar: a nova entra privada e a atual fica só pública. Reiniciar.
+3. Depois de 300 s da última réplica trocada, mais a folga de relógio dos verificadores, remover a antiga e reiniciar.
+
+**Chave exposta:** removê-la e reiniciar sem sobreposição. Tokens assinados com ela continuam aceitos por quem ainda tiver o JWKS antigo em cache, até expirarem.
+
+Para desfazer uma troca, restaurar o arquivo da fase 1 e reiniciar todas as réplicas. A pública que chegou a assinar só sai depois de 300 s da última assinatura com ela, mais a folga de relógio dos verificadores.
+
+**Não provado:** os testes carregam um diretório por fase num só processo. A sequência com réplicas em serviço, reinício gradual e verificadores com cache ainda precisa de prova própria.
+
+## Dependência
+
+`com.nimbusds/nimbus-jose-jwt` 10.11.1, fixado em `deps.edn` acima do 10.11 que o `oauth2-oidc-sdk` declara.
+
+## Limites
+
+- Sem HSM ou KMS: a privada fica em arquivo local e na memória do processo.
+- Sem recarga em execução, comando de geração ou alerta de idade da chave.
+- Sem introspecção nem revogação de token já assinado: vale até `exp`.

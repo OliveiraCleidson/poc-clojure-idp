@@ -150,12 +150,19 @@
                            "DELETE FROM application_client_registrations WHERE FALSE"]]
           (is (= "42501" (d/sql-state #(jdbc/execute! operator [statement]))) statement)))
       (testing "runtime e login sem membership não leem nem escrevem"
-        (doseq [role ["idp_runtime" "idp_admin_like" "idp_api_owner"]
+        (doseq [role ["idp_runtime" "idp_admin_like"]
                 table ["application_clients" "application_client_registrations"]]
           (is (= [{:allowed false}]
                  (it/independent-query "SELECT has_any_column_privilege(?, ?, 'SELECT, INSERT, UPDATE') OR has_table_privilege(?, ?, 'DELETE') AS allowed"
                                        role table role table))
-              (str role " " table))))
+              (str role " " table)))
+        ;; V016: o dono da API lê colunas do cliente para o /authorize, sem escrever nem ler o cadastro.
+        (doseq [[table privileges] [["application_clients" "INSERT, UPDATE"]
+                                    ["application_client_registrations" "SELECT, INSERT, UPDATE"]]]
+          (is (= [{:allowed false}]
+                 (it/independent-query "SELECT has_any_column_privilege('idp_api_owner', ?, ?) OR has_table_privilege('idp_api_owner', ?, 'DELETE') AS allowed"
+                                       table privileges table))
+              (str "idp_api_owner " table))))
       (is (= nothing (persisted realm-id))))))
 
 (deftest client-registration-waits-for-the-realm-lock-and-sees-the-committed-deactivation

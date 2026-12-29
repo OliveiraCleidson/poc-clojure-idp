@@ -318,13 +318,29 @@
                (it/independent-query "SELECT has_column_privilege('idp_operator', ?, ?, 'INSERT, UPDATE') AS allowed"
                                      table column))
             (str table "." column))))
-    (testing "runtime, emissores, dono da API e login sem membership não alcançam nada"
-      (doseq [role ["public" "idp_runtime" "idp_admin_like" "idp_api_owner" "idp_mailer_login" "idp_recovery_login"]]
+    (testing "runtime, emissores e login sem membership não alcançam nada"
+      (doseq [role ["public" "idp_runtime" "idp_admin_like" "idp_mailer_login" "idp_recovery_login"]]
         (doseq [table tables]
           (is (= [{:allowed false}]
                  (it/independent-query "SELECT has_any_column_privilege(?, ?, 'SELECT, INSERT, UPDATE, REFERENCES') OR has_table_privilege(?, ?, 'DELETE, TRUNCATE, TRIGGER') AS allowed"
                                        role table role table))
               (str role " " table)))))
+    (testing "o dono da API lê só as colunas que a função da V016 usa, sem outro privilégio nem repasse"
+      (doseq [[table readable] {"api_resources" ["id" "realm_id" "resource_key" "environment" "audience_uri"]
+                                "api_resource_registrations" []
+                                "api_resource_scopes" []
+                                "client_scope_sets" ["id" "realm_id" "application_id" "client_id" "resource_id"]
+                                "client_scope_set_items" ["set_id" "realm_id" "resource_id" "scope"]
+                                "application_clients" ["id" "realm_id" "application_id" "redirect_uri"]}]
+        (is (= (set (for [column readable] [column "SELECT"]))
+               (set (map (juxt :column_name :privilege)
+                         (it/independent-query "SELECT a.attname::text AS column_name, p AS privilege FROM pg_attribute a CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p WHERE a.attrelid = ?::regclass AND a.attnum > 0 AND NOT a.attisdropped AND has_column_privilege('idp_api_owner', a.attrelid, a.attnum, p)"
+                                               table))))
+            table)
+        (is (= [{:allowed false}]
+               (it/independent-query "SELECT has_table_privilege('idp_api_owner', ?, 'DELETE, TRUNCATE, TRIGGER') OR has_any_column_privilege('idp_api_owner', ?, 'SELECT WITH GRANT OPTION, INSERT WITH GRANT OPTION, UPDATE WITH GRANT OPTION, REFERENCES WITH GRANT OPTION') AS allowed"
+                                     table table))
+            table)))
     (testing "ninguém além do dono mexe na sequência que ordena as versões"
       (doseq [role ["public" "idp_operator" "idp_runtime" "idp_admin_like"]]
         (is (= [{:allowed false}]
@@ -535,73 +551,75 @@
           (doseq [migration (take 14 migrations/migrations)]
             (jdbc/execute! migrator [(slurp (io/resource migration))]))
           (jdbc/execute! root [(fixture "grants.sql")])
-          (let [realm (str (UUID/randomUUID))
-                user (str (UUID/randomUUID))]
-            (jdbc/execute! root ["INSERT INTO realms (id, display_name) VALUES (?, 'Upgrade V014')" (parse-uuid realm)])
-            (jdbc/execute! root ["INSERT INTO realm_users (id, realm_id, email, password_hash) VALUES (?, ?, 'responsavel@example.test', 'synthetic-hash')" (parse-uuid user) (parse-uuid realm)])
-            (let [app (str (:id (applications/create! operator realm "Populada" user)))
-                  client (str (:id (clients/create! operator realm app "https://app.example.test/cb")))
-                  _ (access/grant! operator realm app user)
-                  before (upgrade-state root)
-                  absent #(d/query root "SELECT count(*) AS total FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname ~ '^(api_resource|client_scope_)'")]
-              (testing "default indevido do migrador: falha específica e nada da V015 fica"
-                (doseq [[privilege objects grantee finding]
-                        [["INSERT" "TABLES" "idp_runtime" "api_resources INSERT para idp_runtime"]
-                         ["UPDATE" "TABLES" "idp_operator" "client_scope_sets UPDATE para idp_operator"]
-                         ["SELECT" "TABLES" "PUBLIC" "api_resource_scopes SELECT para PUBLIC"]
-                         ["UPDATE" "SEQUENCES" "idp_runtime" "client_scope_sets_id_seq UPDATE para idp_runtime"]]]
-                  (let [defaults #(jdbc/execute! root [(str "ALTER DEFAULT PRIVILEGES FOR ROLE idp_migrator IN SCHEMA public "
-                                                            %1 " " privilege " ON " objects " " %2 " " grantee)])]
-                    (defaults "GRANT" "TO")
-                    (try
-                      (let [[state message] (refusal #(migrations/migrate! migrator))]
-                        (is (= "42501" state) finding)
-                        (is (str/includes? (str message) "V015: ACL incompatível") (str message))
-                        (is (str/includes? (str message) finding) (str message)))
-                      (is (= [{:total 0}] (absent)) finding)
-                      (is (= before (upgrade-state root)) finding)
-                      (finally (defaults "REVOKE" "FROM"))))))
-              (is (:applied (migrations/migrate! migrator)) "removido só o default, a migração passa")
-              (is (= before (upgrade-state root)) "acesso V009, cliente e ACLs anteriores inalterados")
-              (let [resource (str (:id (resources/create! operator realm "lena" "prod" "https://api.example.test/lena")))]
-                (resources/add-scope! operator realm resource "cursos:ler")
-                (resources/set-client-scopes! operator realm app client resource ["cursos:ler"])
-                (let [recorded (resource-state root)]
-                  (testing "reaplicar preserva cadastro, conjunto, auditoria, restrições e ACLs"
-                    (is (:applied (migrations/migrate! migrator)))
-                    (is (:applied (migrations/migrate! migrator)))
-                    (jdbc/execute! root [(fixture "grants.sql")])
-                    (is (= recorded (resource-state root)))
-                    (is (= before (upgrade-state root))))
-                  (testing "desvio de tabela ou coluna depois de aplicada é recusado sem ser revogado"
-                    (doseq [[grant revoke finding]
-                            [["GRANT UPDATE (scope) ON client_scope_set_items TO idp_operator"
-                              "REVOKE UPDATE (scope) ON client_scope_set_items FROM idp_operator"
-                              "client_scope_set_items.scope UPDATE para idp_operator"]
-                             ["GRANT INSERT (actor_role) ON api_resource_scopes TO idp_operator"
-                              "REVOKE INSERT (actor_role) ON api_resource_scopes FROM idp_operator"
-                              "api_resource_scopes.actor_role INSERT para idp_operator"]
-                             ["GRANT SELECT (audience_uri) ON api_resources TO idp_runtime"
-                              "REVOKE SELECT (audience_uri) ON api_resources FROM idp_runtime"
-                              "api_resources.audience_uri SELECT para idp_runtime"]
-                             ["GRANT DELETE ON client_scope_sets TO idp_operator"
-                              "REVOKE DELETE ON client_scope_sets FROM idp_operator"
-                              "client_scope_sets DELETE para idp_operator"]
-                             ["GRANT SELECT ON api_resources TO idp_operator WITH GRANT OPTION"
-                              "REVOKE GRANT OPTION FOR SELECT ON api_resources FROM idp_operator"
-                              "api_resources SELECT para idp_operator"]]]
-                      (jdbc/execute! migrator [grant])
+          ;; Para na V015: a V016 acrescenta leitura ao dono da API e tem a sua conferência em oauth-client-test.
+          (with-redefs [migrations/migrations (vec (take 15 migrations/migrations))]
+            (let [realm (str (UUID/randomUUID))
+                  user (str (UUID/randomUUID))]
+              (jdbc/execute! root ["INSERT INTO realms (id, display_name) VALUES (?, 'Upgrade V014')" (parse-uuid realm)])
+              (jdbc/execute! root ["INSERT INTO realm_users (id, realm_id, email, password_hash) VALUES (?, ?, 'responsavel@example.test', 'synthetic-hash')" (parse-uuid user) (parse-uuid realm)])
+              (let [app (str (:id (applications/create! operator realm "Populada" user)))
+                    client (str (:id (clients/create! operator realm app "https://app.example.test/cb")))
+                    _ (access/grant! operator realm app user)
+                    before (upgrade-state root)
+                    absent #(d/query root "SELECT count(*) AS total FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname ~ '^(api_resource|client_scope_)'")]
+                (testing "default indevido do migrador: falha específica e nada da V015 fica"
+                  (doseq [[privilege objects grantee finding]
+                          [["INSERT" "TABLES" "idp_runtime" "api_resources INSERT para idp_runtime"]
+                           ["UPDATE" "TABLES" "idp_operator" "client_scope_sets UPDATE para idp_operator"]
+                           ["SELECT" "TABLES" "PUBLIC" "api_resource_scopes SELECT para PUBLIC"]
+                           ["UPDATE" "SEQUENCES" "idp_runtime" "client_scope_sets_id_seq UPDATE para idp_runtime"]]]
+                    (let [defaults #(jdbc/execute! root [(str "ALTER DEFAULT PRIVILEGES FOR ROLE idp_migrator IN SCHEMA public "
+                                                              %1 " " privilege " ON " objects " " %2 " " grantee)])]
+                      (defaults "GRANT" "TO")
                       (try
-                        (let [drifted (resource-state root)
-                              [state message] (refusal #(migrations/migrate! migrator))]
+                        (let [[state message] (refusal #(migrations/migrate! migrator))]
                           (is (= "42501" state) finding)
-                          (is (str/includes? (str message) finding) (str message))
-                          (is (= drifted (resource-state root)) "o privilégio alheio continua lá"))
-                        (finally (jdbc/execute! migrator [revoke])))
-                      (is (:applied (migrations/migrate! migrator)) finding))
-                    (is (= recorded (resource-state root))))
-                  (is (= ["cursos:ler"]
-                         (:scopes (resources/get-client-scopes operator realm app client resource))))))))))
+                          (is (str/includes? (str message) "V015: ACL incompatível") (str message))
+                          (is (str/includes? (str message) finding) (str message)))
+                        (is (= [{:total 0}] (absent)) finding)
+                        (is (= before (upgrade-state root)) finding)
+                        (finally (defaults "REVOKE" "FROM"))))))
+                (is (:applied (migrations/migrate! migrator)) "removido só o default, a migração passa")
+                (is (= before (upgrade-state root)) "acesso V009, cliente e ACLs anteriores inalterados")
+                (let [resource (str (:id (resources/create! operator realm "lena" "prod" "https://api.example.test/lena")))]
+                  (resources/add-scope! operator realm resource "cursos:ler")
+                  (resources/set-client-scopes! operator realm app client resource ["cursos:ler"])
+                  (let [recorded (resource-state root)]
+                    (testing "reaplicar preserva cadastro, conjunto, auditoria, restrições e ACLs"
+                      (is (:applied (migrations/migrate! migrator)))
+                      (is (:applied (migrations/migrate! migrator)))
+                      (jdbc/execute! root [(fixture "grants.sql")])
+                      (is (= recorded (resource-state root)))
+                      (is (= before (upgrade-state root))))
+                    (testing "desvio de tabela ou coluna depois de aplicada é recusado sem ser revogado"
+                      (doseq [[grant revoke finding]
+                              [["GRANT UPDATE (scope) ON client_scope_set_items TO idp_operator"
+                                "REVOKE UPDATE (scope) ON client_scope_set_items FROM idp_operator"
+                                "client_scope_set_items.scope UPDATE para idp_operator"]
+                               ["GRANT INSERT (actor_role) ON api_resource_scopes TO idp_operator"
+                                "REVOKE INSERT (actor_role) ON api_resource_scopes FROM idp_operator"
+                                "api_resource_scopes.actor_role INSERT para idp_operator"]
+                               ["GRANT SELECT (audience_uri) ON api_resources TO idp_runtime"
+                                "REVOKE SELECT (audience_uri) ON api_resources FROM idp_runtime"
+                                "api_resources.audience_uri SELECT para idp_runtime"]
+                               ["GRANT DELETE ON client_scope_sets TO idp_operator"
+                                "REVOKE DELETE ON client_scope_sets FROM idp_operator"
+                                "client_scope_sets DELETE para idp_operator"]
+                               ["GRANT SELECT ON api_resources TO idp_operator WITH GRANT OPTION"
+                                "REVOKE GRANT OPTION FOR SELECT ON api_resources FROM idp_operator"
+                                "api_resources SELECT para idp_operator"]]]
+                        (jdbc/execute! migrator [grant])
+                        (try
+                          (let [drifted (resource-state root)
+                                [state message] (refusal #(migrations/migrate! migrator))]
+                            (is (= "42501" state) finding)
+                            (is (str/includes? (str message) finding) (str message))
+                            (is (= drifted (resource-state root)) "o privilégio alheio continua lá"))
+                          (finally (jdbc/execute! migrator [revoke])))
+                        (is (:applied (migrations/migrate! migrator)) finding))
+                      (is (= recorded (resource-state root))))
+                    (is (= ["cursos:ler"]
+                           (:scopes (resources/get-client-scopes operator realm app client resource)))))))))))
       (finally
         (with-open [superuser (d/superuser)]
           (jdbc/execute! superuser [(str "DROP DATABASE " database " WITH (FORCE)")]))))))

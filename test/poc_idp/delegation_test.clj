@@ -553,8 +553,26 @@
     (let [granted (fn [role] (query root acl-of role role))]
       (testing "o dono da função tem só o necessário, sem posse de tabela nem repasse"
         (is (= (reduce into #{"realm_sessions:DELETE" "realm_administrators:INSERT" "realm_administrators:DELETE"
-                              "user_admin_events:INSERT"}
-                       [(columns "realms" "SELECT" ["id" "active" "display_name" "session_epoch"])
+                              "user_admin_events:INSERT" "oauth_intents:DELETE"}
+                       [(columns "oauth_intents" "SELECT"
+                                 ["id" "realm_id" "application_id" "client_id" "resource_id" "redirect_uri" "state"
+                                  "openid" "scopes" "cookie_hash" "expires_at" "step" "proof_hash" "session_hash"
+                                  "user_id" "decision" "nonce" "code_challenge"])
+                        (columns "oauth_consents" "SELECT"
+                                 ["intent_id" "realm_id" "user_id" "session_hash" "access_mark" "scope_mark"
+                                  "code_hash" "code_expires_at"])
+                        (columns "oauth_redemptions" "SELECT" ["intent_id" "issuance_id" "revoked_at"])
+                        (columns "oauth_redemptions" "INSERT" ["intent_id" "realm_id" "redeemed_at"])
+                        (columns "oauth_redemptions" "UPDATE" ["revoked_at"])
+                        (columns "oauth_intents" "INSERT"
+                                 ["realm_id" "application_id" "client_id" "resource_id" "redirect_uri" "state"
+                                  "openid" "nonce" "code_challenge" "scopes" "cookie_hash" "created_at" "expires_at"])
+                        (columns "oauth_intents" "UPDATE"
+                                 ["step" "proof_hash" "session_hash" "user_id" "decision" "decided_at"])
+                        (columns "oauth_consents" "INSERT"
+                                 ["intent_id" "realm_id" "user_id" "session_hash" "access_mark" "scope_mark"
+                                  "code_hash" "code_expires_at" "approved_at"])
+                        (columns "realms" "SELECT" ["id" "active" "display_name" "session_epoch"])
                         (columns "password_recoveries" "SELECT"
                                  ["recovery_id" "realm_id" "address_key" "user_id" "auth_epoch" "session_epoch"
                                   "created_at" "expires_at" "digest" "verifications" "verified_at" "consumed_at" "status"
@@ -584,7 +602,11 @@
                                  ["id" "realm_id" "application_id" "user_id" "action" "invitation_id"])
                         (columns "application_access_events" "INSERT"
                                  ["realm_id" "application_id" "user_id" "action" "changed" "actor_role"
-                                  "connection_role" "correlation" "invitation_id"])])
+                                  "connection_role" "correlation" "invitation_id"])
+                        (columns "application_clients" "SELECT" ["id" "realm_id" "application_id" "redirect_uri"])
+                        (columns "api_resources" "SELECT" ["id" "realm_id" "resource_key" "environment" "audience_uri"])
+                        (columns "client_scope_sets" "SELECT" ["id" "realm_id" "application_id" "client_id" "resource_id"])
+                        (columns "client_scope_set_items" "SELECT" ["set_id" "realm_id" "resource_id" "scope"])])
                (set (map :grant_name (granted "idp_api_owner")))))
         (is (= [{:rolsuper false :rolcreaterole false :rolcreatedb false :rolbypassrls false :rolcanlogin false :rolreplication false}]
                (query root "SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls, rolcanlogin, rolreplication FROM pg_roles WHERE rolname = 'idp_api_owner'")))
@@ -625,13 +647,15 @@
         (doseq [role ["idp_runtime" "idp_admin" "idp_cli_operator"]]
           (is (= [{:owner false}] (query root "SELECT pg_has_role(?, 'idp_api_owner', 'MEMBER') AS owner" role)) role))
         (is (= [{:operator false}] (query root "SELECT pg_has_role('idp_runtime', 'idp_operator', 'MEMBER') AS operator"))))
-      (testing "só as treze funções privilegiadas, sem PUBLIC e com search_path fixo"
+      (testing "só as vinte funções privilegiadas, sem PUBLIC e com search_path fixo"
         (is (= (mapv (fn [name] {:proname name :owner "idp_api_owner" :prosecdef true :provolatile "v"
                                  :config "search_path=pg_catalog, pg_temp"})
                      ["accept_invite" "account_write" "change_password" "check_password_recovery"
-                      "claim_invitation_delivery" "claim_password_recovery" "consume_password_recovery"
-                      "finish_invitation_delivery" "finish_password_recovery" "logout_all"
-                      "prepare_password_recovery" "request_password_recovery" "retry_invitation_delivery"])
+                      "claim_invitation_delivery" "claim_password_recovery" "consume_oauth_login_proof"
+                      "consume_password_recovery" "decide_oauth_intent" "finish_invitation_delivery"
+                      "finish_password_recovery" "logout_all" "oauth_scope_mark" "open_oauth_intent"
+                      "prepare_oauth_intent" "prepare_password_recovery" "read_oauth_client"
+                      "redeem_oauth_code" "request_password_recovery" "retry_invitation_delivery"])
                (query root "SELECT proname::text, proowner::regrole::text AS owner, prosecdef, provolatile::text, array_to_string(proconfig, ';') AS config FROM pg_proc WHERE pronamespace = 'idp_api'::regnamespace ORDER BY 1")))
         (is (= {"account_write" #{"idp_api_owner" "idp_operator" "idp_runtime"}
                 "accept_invite" #{"idp_api_owner" "idp_runtime"}
@@ -645,7 +669,14 @@
                 "consume_password_recovery" #{"idp_api_owner" "idp_runtime"}
                 "claim_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}
                 "prepare_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}
-                "finish_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}}
+                "finish_password_recovery" #{"idp_api_owner" "idp_recovery_issuer"}
+                "read_oauth_client" #{"idp_api_owner" "idp_runtime"}
+                "oauth_scope_mark" #{"idp_api_owner"}
+                "open_oauth_intent" #{"idp_api_owner" "idp_runtime"}
+                "prepare_oauth_intent" #{"idp_api_owner" "idp_runtime"}
+                "consume_oauth_login_proof" #{"idp_api_owner" "idp_runtime"}
+                "decide_oauth_intent" #{"idp_api_owner" "idp_runtime"}
+                "redeem_oauth_code" #{"idp_api_owner" "idp_runtime"}}
                (update-vals (group-by :proname (query root "SELECT p.proname::text, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.pronamespace = 'idp_api'::regnamespace"))
                             #(set (map :grantee %))))))
       (testing "escrita direta e SET ROLE negados"

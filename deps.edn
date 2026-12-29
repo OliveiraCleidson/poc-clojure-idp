@@ -8,7 +8,9 @@
         ring/ring-jetty-adapter {:mvn/version "1.12.2"}
         com.zaxxer/HikariCP {:mvn/version "5.1.0"}
         org.slf4j/slf4j-nop {:mvn/version "2.0.9"}
-        org.eclipse.angus/angus-mail {:mvn/version "2.0.5"}}
+        org.eclipse.angus/angus-mail {:mvn/version "2.0.5"}
+        com.nimbusds/oauth2-oidc-sdk {:mvn/version "11.39.1"}
+        com.nimbusds/nimbus-jose-jwt {:mvn/version "10.11.1"}}
  :aliases {:test {:extra-paths ["test"]
                   :main-opts ["-m" "poc-idp.unit-runner"]}
            :test-integration {:extra-paths ["test"]

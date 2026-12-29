@@ -87,6 +87,71 @@
                     "http://idp.example.test:70000"]]
       (is (false? (valid-origin origin)) (pr-str origin)))))
 
+(deftest authorization-presentation-pages-are-contained-and-escaped
+  (let [login-page (ns-resolve 'poc-idp.server 'authorization-login-page)
+        decision-page (ns-resolve 'poc-idp.server 'authorization-decision-page)
+        ordinary-login (ns-resolve 'poc-idp.server 'login-form)
+        realm-id #uuid "00000000-0000-4000-8000-000000000001"
+        intent-id #uuid "00000000-0000-4000-8000-000000000002"
+        proof "proof<&\"'"
+        login (login-page realm-id intent-id {:realm-name "Realm <A&>"} proof)
+        decision (decision-page realm-id intent-id
+                                {:realm-name "Realm <A&>" :subject-name "user<&@example.test"
+                                 :application-name "App <One>" :client-id "client&1" :api-name "resource<api>"
+                                 :environment "HML & QA" :audience "https://api.example.test/a?x=1&y=2"
+                                 :scopes ["read<&" "write>"] :openid? true
+                                 :registered-redirect-uri "https://client.example.test:8443/callback?registered=1"}
+                                proof)
+        login-body (:body login)
+        decision-body (:body decision)]
+    (testing "login is script-free, uses only the UUID path, and has one proof field"
+      (is (= "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+             (get-in login [:headers "content-security-policy"])))
+      (is (= "same-origin" (get-in login [:headers "referrer-policy"])))
+      (is (= "no-store" (get-in login [:headers "cache-control"])))
+      (is (not (str/includes? login-body "<script")))
+      (is (str/includes? login-body "/realms/00000000-0000-4000-8000-000000000001/authorize/00000000-0000-4000-8000-000000000002/login"))
+      (is (= ["proof"] (mapv second (re-seq #"<input type=\"hidden\" name=\"([^\"]+)\"" login-body))))
+      (is (str/includes? login-body "name=\"email\""))
+      (is (str/includes? login-body "name=\"password\""))
+      (is (str/includes? login-body "Realm &lt;A&amp;&gt;"))
+      (is (str/includes? login-body "proof&lt;&amp;&quot;&#39;"))
+      (is (str/includes? login-body "<label for=\"authorization-email\">E-mail</label>"))
+      (is (str/includes? login-body "<label for=\"authorization-password\">Senha</label>")))
+    (testing "decision displays escaped request data and permits only the registered HTTPS origin"
+      (is (= "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self' https://client.example.test:8443; base-uri 'none'; frame-ancestors 'none'"
+             (get-in decision [:headers "content-security-policy"])))
+      (is (= "same-origin" (get-in decision [:headers "referrer-policy"])))
+      (is (not (str/includes? decision-body "<script")))
+      (is (= ["proof"] (mapv second (re-seq #"<input type=\"hidden\" name=\"([^\"]+)\"" decision-body))))
+      (is (= ["allow" "deny"] (mapv second (re-seq #"name=\"decision\" value=\"([^\"]+)\"" decision-body))))
+      (is (str/includes? decision-body "user&lt;&amp;@example.test"))
+      (is (str/includes? decision-body "App &lt;One&gt;"))
+      (is (str/includes? decision-body "resource&lt;api&gt;"))
+      (is (str/includes? decision-body "HML &amp; QA"))
+      (is (str/includes? decision-body "https://api.example.test/a?x=1&amp;y=2"))
+      (is (str/includes? decision-body "read&lt;&amp;"))
+      (is (str/includes? decision-body "write&gt;"))
+      (is (str/includes? decision-body "identificação da conta (openid)"))
+      (is (not (str/includes? decision-body "?registered=1")))
+      (is (not (re-find #"(?i)state|nonce|challenge" decision-body)))
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (decision-page realm-id intent-id
+                                  {:realm-name "Realm" :subject-name "user@example.test" :application-name "App"
+                                   :client-id "client" :api-name "api" :environment "test" :audience "audience"
+                                   :scopes [] :openid? false :registered-redirect-uri "http://outside.example.test/"}
+                                  proof))))
+    (testing "the ordinary login retains its existing script, policy, and form fields"
+      (let [ordinary (ordinary-login "Realm" "00000000-0000-4000-8000-000000000001" "csrf")]
+        (is (= "no-referrer" (get-in ordinary [:headers "referrer-policy"])))
+        (is (= "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+               (get-in ordinary [:headers "content-security-policy"])))
+        (is (str/includes? (:body ordinary) "<script src=\"/assets/login.js\" defer></script>"))
+        (is (str/includes? (:body ordinary) "action=\"/realms/00000000-0000-4000-8000-000000000001/login\""))
+        (is (str/includes? (:body ordinary) "name=\"csrf\""))
+        (is (str/includes? (:body ordinary) "name=\"email\""))
+        (is (str/includes? (:body ordinary) "name=\"password\""))))))
+
 (deftest normalized-https-configuration-secures-session-and-csrf-cookies
   (let [previous-locale (java.util.Locale/getDefault)]
     (try
@@ -135,6 +200,57 @@
         (is (= 403 (get-in @responses [:mismatched :status])))
         (is (string? captured)))
       (finally (java.util.Locale/setDefault previous-locale)))))
+
+(deftest unknown-form-charset-is-a-client-error-only-while-reading-parameters
+  (let [app (server/handler nil "https://idp.example.test" true)
+        sentinel "sentinela-sintetica"
+        login "/realms/00000000-0000-4000-8000-000000000001/login"
+        form "application/x-www-form-urlencoded"
+        unknown (str form "; charset=x-" sentinel)
+        seen (atom [])
+        call (fn [method uri content-type body]
+               (reset! seen [])
+               (let [response (atom nil)
+                     log (with-out-str
+                           (reset! response
+                                   (try (app {:request-method method
+                                              :uri uri
+                                              :query-string (str "q=" sentinel)
+                                              :headers {"content-type" content-type}
+                                              :body (java.io.ByteArrayInputStream. (.getBytes ^String body "US-ASCII"))})
+                                        (catch java.io.UnsupportedEncodingException _ {:status :raised}))))]
+                 [@response log]))]
+    (with-redefs-fn {(ns-resolve 'poc-idp.server 'realm-handler)
+                     (fn [_ _ _ request & _]
+                       (swap! seen conj (:form-params request))
+                       {:status 200 :headers {} :body "ok"})}
+      (fn []
+        (testing "400 genérico em qualquer rota comum, sem parâmetro, charset ou pilha"
+          (doseq [[method uri] [[:post login] [:get "/api/health/live"] [:post "/nao-existe"]]]
+            (let [[{:keys [status headers body]} log] (call method uri unknown (str "password=" sentinel))]
+              (is (= 400 status) uri)
+              (is (= "no-store" (get headers "cache-control")) uri)
+              (is (= "Requisição inválida." body) uri)
+              (is (= ["http_request" 400 (get headers "x-correlation-id")]
+                     (mapv #(get (json/read-str (if (str/blank? log) "{}" log)) %) ["event" "status" "correlation"]))
+                  uri)
+              (is (not (str/includes? (str body log) sentinel)) uri)
+              (is (= [] @seen) uri))))
+        (testing "tipos e charsets válidos continuam decodificando como antes"
+          (doseq [[content-type body] [[form "email=%C3%A9"]
+                                       [(str form "; charset=UTF-8") "email=%C3%A9"]
+                                       [(str form "; charset=\"utf-8\"") "email=%C3%A9"]
+                                       [(str form "; charset=ISO-8859-1") "email=%E9"]]]
+            (is (= 200 (:status (first (call :post login content-type body)))) content-type)
+            (is (= [{"email" "é"}] @seen) content-type))
+          (is (= 200 (:status (first (call :post login (str "application/json; charset=x-" sentinel) "{}"))))))
+        (testing "o limite de corpo continua antes da leitura"
+          (is (= 413 (:status (first (call :post login unknown (apply str (repeat 8193 "a"))))))))))
+    (testing "a mesma exceção vinda do tratamento da rota não vira erro do cliente"
+      (with-redefs-fn {(ns-resolve 'poc-idp.server 'realm-handler)
+                       (fn [& _] (throw (java.io.UnsupportedEncodingException. "no destino")))}
+        (fn []
+          (is (contains? #{500 503} (:status (first (call :post login form "email=a"))))))))))
 
 (deftest blank-csrf-is-refused-and-an-empty-cookie-gets-a-new-token
   (let [realm-id (java.util.UUID/randomUUID)

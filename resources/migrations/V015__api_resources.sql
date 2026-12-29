@@ -120,24 +120,31 @@ GRANT INSERT (realm_id, application_id, client_id, resource_id, changed, correla
     ON public.client_scope_sets TO idp_operator;
 GRANT INSERT (set_id, realm_id, resource_id, scope) ON public.client_scope_set_items TO idp_operator;
 
--- A guarda da V006 não conhece estas tabelas. Confere dono e ACLs delas e da sequência da versão, por tabela e
--- coluna: além do dono, só o operador, só o que está acima e sem repasse. Pega privilégio por default do migrador,
--- que alteraria o limite sem passar pela CLI. Não revoga o que não concedeu: recusa, e a transação inteira volta.
+-- A guarda da V006 só confere nestas tabelas o dono da API. Esta confere dono e ACLs delas e da sequência da
+-- versão, por tabela e coluna: além do dono, só o operador, só o que está acima, e o dono da API, só a leitura de
+-- colunas da V016; nada com repasse. Pega privilégio por default do migrador, que alteraria o limite sem passar
+-- pela CLI. Não revoga o que não concedeu: recusa, e a transação inteira volta.
 DO $$
 DECLARE
     v_owner oid := (SELECT relowner FROM pg_class WHERE oid = 'public.application_clients'::regclass);
     v_found text;
 BEGIN
-    WITH objects(relation, selectable, insertable) AS (
+    WITH objects(relation, selectable, insertable, readable) AS (
         VALUES
             ('public.api_resources'::regclass, true,
+             ARRAY['id', 'realm_id', 'resource_key', 'environment', 'audience_uri'],
              ARRAY['id', 'realm_id', 'resource_key', 'environment', 'audience_uri']),
-            ('public.api_resource_registrations'::regclass, false, ARRAY['realm_id', 'resource_id', 'correlation']),
-            ('public.api_resource_scopes'::regclass, true, ARRAY['realm_id', 'resource_id', 'scope', 'correlation']),
+            ('public.api_resource_registrations'::regclass, false, ARRAY['realm_id', 'resource_id', 'correlation'],
+             ARRAY[]::text[]),
+            ('public.api_resource_scopes'::regclass, true, ARRAY['realm_id', 'resource_id', 'scope', 'correlation'],
+             ARRAY[]::text[]),
             ('public.client_scope_sets'::regclass, true,
-             ARRAY['realm_id', 'application_id', 'client_id', 'resource_id', 'changed', 'correlation']),
-            ('public.client_scope_set_items'::regclass, true, ARRAY['set_id', 'realm_id', 'resource_id', 'scope']),
-            (pg_get_serial_sequence('public.client_scope_sets', 'id')::regclass, false, ARRAY[]::text[])
+             ARRAY['realm_id', 'application_id', 'client_id', 'resource_id', 'changed', 'correlation'],
+             ARRAY['id', 'realm_id', 'application_id', 'client_id', 'resource_id']),
+            ('public.client_scope_set_items'::regclass, true, ARRAY['set_id', 'realm_id', 'resource_id', 'scope'],
+             ARRAY['set_id', 'realm_id', 'resource_id', 'scope']),
+            (pg_get_serial_sequence('public.client_scope_sets', 'id')::regclass, false, ARRAY[]::text[],
+             ARRAY[]::text[])
     ),
     granted(relation, column_name, grantee, privilege, grantable) AS (
         SELECT o.relation, NULL::name, a.grantee, a.privilege_type, a.is_grantable
@@ -153,10 +160,12 @@ BEGIN
         SELECT format('%s%s %s para %s', g.relation, '.' || g.column_name, g.privilege, COALESCE(r.rolname, 'PUBLIC'))
           FROM granted g JOIN objects o ON o.relation = g.relation LEFT JOIN pg_roles r ON r.oid = g.grantee
          WHERE g.grantee <> v_owner
-           AND NOT COALESCE(r.rolname = 'idp_operator' AND NOT g.grantable
-                            AND CASE WHEN g.column_name IS NULL THEN g.privilege = 'SELECT' AND o.selectable
-                                     ELSE g.privilege = 'INSERT' AND g.column_name::text = ANY (o.insertable) END,
-                            false)
+           AND NOT COALESCE(NOT g.grantable AND CASE r.rolname
+                   WHEN 'idp_operator' THEN
+                       CASE WHEN g.column_name IS NULL THEN g.privilege = 'SELECT' AND o.selectable
+                            ELSE g.privilege = 'INSERT' AND g.column_name::text = ANY (o.insertable) END
+                   WHEN 'idp_api_owner' THEN g.privilege = 'SELECT' AND g.column_name::text = ANY (o.readable)
+               END, false)
     )
     SELECT string_agg(item, '; ' ORDER BY item) INTO v_found FROM problems;
 

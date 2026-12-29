@@ -17,6 +17,23 @@
     poc-idp.resources/validate-environment
     poc-idp.resources/validate-audience-uri
     poc-idp.resources/validate-scope
+    poc-idp.oauth.request/read-request
+    poc-idp.oauth.request/read-form
+    poc-idp.oauth.request/issuer
+    poc-idp.oauth.request/success-location
+    poc-idp.oauth.request/evaluate
+    poc-idp.oauth.request/verify-resource
+    poc-idp.oauth.request/error-location
+    poc-idp.oauth.request/s256-challenge
+    poc-idp.oauth.request/valid-code-verifier?
+    poc-idp.oauth.signing/public-jwk
+    poc-idp.oauth.signing/public-jwks
+    poc-idp.oauth.signing/token-scope
+    poc-idp.oauth.signing/access-claims
+    poc-idp.oauth.signing/id-claims
+    poc-idp.oauth.signing/issuable?
+    poc-idp.oauth.discovery/metadata
+    poc-idp.oauth.discovery/published
     poc-idp.db/failure-kind
     poc-idp.server/same-origin?
     poc-idp.server/valid-origin?

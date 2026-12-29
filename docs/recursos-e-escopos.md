@@ -63,7 +63,7 @@ Com o realm desativado, só `client set-scopes` sem escopos é aceito, como o `r
 
 ## Banco
 
-A V015 cria cinco tabelas. O `idp_operator` só lê e insere; não há `UPDATE`, `DELETE` nem `TRUNCATE`. Runtime, emissores e `PUBLIC` não recebem nada.
+A V015 cria cinco tabelas. O `idp_operator` só lê e insere; não há `UPDATE`, `DELETE` nem `TRUNCATE`. Runtime, emissores e `PUBLIC` não recebem nada nas tabelas; o runtime lê somente pela [função da V016](#leitura-para-o-pedido-de-autorização-v016).
 
 | Tabela | Papel | Ligações |
 | --- | --- | --- |
@@ -79,7 +79,7 @@ A auditoria guarda ator SQL, papel de conexão, correlação e horário. Não te
 
 ### Conferência de privilégios
 
-Ao fim da V015, o `migrate` confere o dono e as ACLs das cinco tabelas e da sequência de `client_scope_sets`, por tabela e coluna. Qualquer concessão além da acima, inclusive a `PUBLIC`, com repasse ou vinda de `ALTER DEFAULT PRIVILEGES`, falha com SQLSTATE `42501` (`database_permission_error` na CLI) e desfaz a transação inteira. A mensagem completa, `V015: ACL incompatível: ...`, sai no log do PostgreSQL. A migração não revoga o que não concedeu:
+Ao fim da V015, o `migrate` confere o dono e as ACLs das cinco tabelas e da sequência de `client_scope_sets`, por tabela e coluna. Qualquer concessão além da acima e da leitura de colunas do `idp_api_owner` (V016), inclusive a `PUBLIC`, com repasse ou vinda de `ALTER DEFAULT PRIVILEGES`, falha com SQLSTATE `42501` (`database_permission_error` na CLI) e desfaz a transação inteira. A mensagem completa, `V015: ACL incompatível: ...`, sai no log do PostgreSQL. A migração não revoga o que não concedeu:
 
 ```sql
 -- conforme o que a mensagem apontar
@@ -99,6 +99,75 @@ Fica a cargo do DBA, fora desta conferência: quem é membro de `idp_operator` e
 - O piso da audiência no banco não repete a validação de sintaxe completa da URI, feita pela CLI.
 - Não há listagem de instâncias nem consulta da auditoria.
 
-## Implantação e reversão
+## Leitura para o pedido de autorização (V016)
+
+A V016 cria `idp_api.read_oauth_client(p_realm uuid, p_client uuid, p_audience text)`, a leitura que um `/authorize` futuro fará para saber qual cliente pediu, para onde pode devolvê-lo e o que ele pode pedir na API indicada (OAuth-02, RES-05). Ela só lê: não há rota, código, token nem acesso concedido.
+
+| Situação | Linhas | `resource_id`, `resource_key`, `environment`, `audience_uri` | `scopes` |
+| --- | --- | --- | --- |
+| cliente ausente, de outro realm, ou realm desativado | 0 | | |
+| `p_audience` nula ou que não é a de uma instância do realm | 1 | nulos | `{}` |
+| instância sem conjunto para o cliente, ou com o último vazio | 1 | preenchidos | `{}` |
+| instância com escopos na última versão | 1 | preenchidos | em ordem |
+
+A linha traz sempre `application_id` e `redirect_uri` do cadastro, também quando a API é desconhecida, para o chamador validar o retorno antes de devolver o erro. A audiência é comparada como texto, sem normalizar. Vale a última linha de `client_scope_sets`; versões anteriores nunca voltam a valer. `scopes` vazio nega.
+
+Em Clojure, `poc-idp.oauth.client/read-client` recebe a conexão ou transação do chamador, o realm e o `client_id` como `UUID` e a audiência ou `nil`:
+
+```clojure
+(jdbc/with-transaction [tx runtime-ds]
+  (oauth-client/read-client tx realm-id client-id audience))
+;; nil, ou
+;; {:client   {:id :realm_id :application_id :redirect_uri}
+;;  :resource nil ou {:id :realm_id :audience_uri :resource_key :environment}
+;;  :scopes   #{}}
+```
+
+`:client` e `:resource` têm as chaves que a [borda do pedido](oauth-pedido.md) (`poc-idp.oauth.request`) espera para o cliente e a API. Um texto que não poderia ser uma audiência cadastrada, como um com NUL ou espaço, não é enviado ao banco e vale como desconhecido.
+
+A função exige `READ COMMITTED` (SQLSTATE `25000`) e lê tudo em um único comando. Ela não toma a trava do realm: quem precisar ver o resultado de uma escrita em andamento, ou gravar com base na leitura, chama `auth/lock-realm!` antes, em comando separado e na mesma transação.
+
+### Privilégios
+
+A função é `SECURITY DEFINER`, do `idp_api_owner`, com `search_path` fixo. O dono recebe `SELECT`, sem repasse, só nas colunas que ela usa de `application_clients`, `api_resources`, `client_scope_sets` e `client_scope_set_items`; auditoria, horários e xid ficam fora. `PUBLIC` não executa. O `EXECUTE` é somente do login do runtime configurado, e a migração não o concede: `test/fixtures/grants.sql` o dá ao `idp_runtime`. Com outro login, o DBA concede `GRANT EXECUTE ON FUNCTION idp_api.read_oauth_client(uuid, uuid, text) TO <login>`, e `migrate` e bootstrap recebem `idp.runtime_login` ([convite](convite.md)).
+
+`migrate`, o bootstrap e `grants.sql` recusam (`42501`):
+
+- qualquer login que não seja o runtime configurado e que alcance o `EXECUTE`, por concessão, herança ou `SET ROLE` sem herança, mesmo com log de parâmetros zerado;
+- alcance da função somado à autoridade de operador, provisionador ou emissor;
+- qualquer acesso do runtime a `application_clients`: direto, por coluna, por `PUBLIC`, por herança ou por papel que ele possa assumir. O `idp_operator` conserva o da V008;
+- no PostgreSQL 17 ou mais novo, `MAINTAIN` em `application_clients` para o runtime ou o `idp_api_owner`, inclusive por `pg_maintain`. No 16 o privilégio não existe e o nome não é consultado.
+
+`migrate` e o bootstrap recusam ainda concessão nominal da função a outro papel e coluna a mais, ou com repasse, para o dono. Superusuários e o `idp_migrator` são a manutenção confiável e ficam fora; qualquer outro login membro do runtime ou do migrador, inclusive só com `ADMIN`, é recusado. `grants.sql` lê o login configurado de `idp.runtime_login`, como o bootstrap; com outro login, adapte também os destinatários das concessões.
+
+### Implantação
+
+Em banco já instalado, o bootstrap do DBA não precisa ser repetido: aplique `migrate` como `idp_migrator`, depois `grants.sql` (ou o `GRANT` acima) e só então o código que chamar a função. Sem a V016 a chamada falha com função inexistente; sem o `EXECUTE`, com `42501`. Se o bootstrap for reaplicado, use o da mesma versão: o anterior não conhece a função e recusa.
+
+### Reversão
+
+Voltar o código basta para a aplicação, que na versão anterior não chama a função. O `migrate` da versão anterior, porém, recusa um banco com a função e as concessões da V016. Antes dele, como `idp_migrator`, em uma transação:
+
+```sql
+BEGIN;
+SET LOCAL ROLE idp_api_owner;
+DROP FUNCTION idp_api.read_oauth_client(uuid, uuid, text);
+RESET ROLE;
+REVOKE SELECT (id, realm_id, application_id, redirect_uri) ON public.application_clients FROM idp_api_owner;
+REVOKE SELECT (id, realm_id, resource_key, environment, audience_uri) ON public.api_resources FROM idp_api_owner;
+REVOKE SELECT (id, realm_id, application_id, client_id, resource_id) ON public.client_scope_sets FROM idp_api_owner;
+REVOKE SELECT (set_id, realm_id, resource_id, scope) ON public.client_scope_set_items FROM idp_api_owner;
+COMMIT;
+```
+
+Nenhum dado é criado, alterado ou apagado pela V016 nem pela reversão.
+
+### Limites da leitura
+
+- É um retrato do momento. Não confere sessão, conta, [acesso à aplicação](acesso-direto.md), PKCE ou `state`; nada disso é autorização.
+- Cliente ausente e realm desativado dão o mesmo resultado.
+- Quem tiver a credencial do runtime lê URI e escopos de um cliente cujos identificadores de realm e cliente conheça. Não há listagem.
+
+## Implantação e reversão da V015
 
 Aplique a V015 antes de usar os comandos; sem ela eles respondem `database_schema_error`. Ela é aditiva. Para reverter, volte o código: as cinco tabelas ficam sem uso e não afetam a versão anterior.

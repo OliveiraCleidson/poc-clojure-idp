@@ -3,6 +3,10 @@
 DO $grants$
 DECLARE
     v_wrong text;
+    -- O login configurado, como no bootstrap e na V006.
+    v_runtime text := COALESCE(NULLIF(current_setting('idp.runtime_login', true), ''), 'idp_runtime');
+    -- MAINTAIN existe desde o PostgreSQL 17. No 16 fica nulo, has_table_privilege devolve nulo e o nome não é enviado.
+    v_maintain text := CASE WHEN current_setting('server_version_num')::int >= 170000 THEN 'MAINTAIN' END;
 BEGIN
     GRANT CONNECT ON DATABASE poc_idp_local_test TO idp_admin, idp_runtime;
     ALTER SCHEMA public OWNER TO idp_migrator;
@@ -68,6 +72,27 @@ BEGIN
             TO idp_recovery_issuer;
     END IF;
 
+    -- V016: a web lê o cliente e a API pedida somente pela função; não recebe nada nas tabelas.
+    IF to_regprocedure('idp_api.read_oauth_client(uuid, uuid, text)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.read_oauth_client(uuid, uuid, text) TO idp_runtime;
+    END IF;
+
+    -- V017: a web abre, prepara, consome a prova de login e decide somente pelas funções; a interna fica com o dono.
+    IF to_regprocedure('idp_api.decide_oauth_intent(uuid, uuid, bytea, bytea, bytea, boolean, bytea)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION
+            idp_api.open_oauth_intent(uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea)
+            TO idp_runtime;
+        GRANT EXECUTE ON FUNCTION idp_api.prepare_oauth_intent(uuid, uuid, bytea, bytea, bytea) TO idp_runtime;
+        GRANT EXECUTE ON FUNCTION idp_api.consume_oauth_login_proof(uuid, uuid, bytea, bytea) TO idp_runtime;
+        GRANT EXECUTE ON FUNCTION
+            idp_api.decide_oauth_intent(uuid, uuid, bytea, bytea, bytea, boolean, bytea) TO idp_runtime;
+    END IF;
+
+    -- V018: a web troca o código somente pela função.
+    IF to_regprocedure('idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text) TO idp_runtime;
+    END IF;
+
     -- O provisionador insere exatamente nas quatro colunas. Excesso conta o que herda, o que vem de PUBLIC e o
     -- que pode assumir por vínculo. A matriz não revoga concessão feita a terceiros: recusa.
     SELECT string_agg(a.attname, ', ' ORDER BY a.attnum) INTO v_wrong
@@ -120,6 +145,83 @@ BEGIN
        AND EXISTS (SELECT 1 FROM pg_roles g WHERE g.rolname = ANY (x.others) AND pg_has_role(r.oid, g.oid, 'MEMBER'));
     IF v_wrong IS NOT NULL THEN
         RAISE EXCEPTION 'grants: recuperação de senha: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V016 a V018: a leitura do cliente, a intenção e o resgate são só do runtime: nenhum outro login os alcança, por
+    -- herança ou SET ROLE, e eles não se somam à autoridade de outro serviço.
+    SELECT string_agg(DISTINCT CASE p.proname WHEN 'read_oauth_client' THEN 'leitura OAuth'
+                                              WHEN 'redeem_oauth_code' THEN 'resgate OAuth'
+                                              ELSE 'intenção OAuth' END
+                               || ' ao alcance de ' || r.rolname, '; ') INTO v_wrong
+      FROM pg_proc p
+      JOIN pg_roles held ON has_function_privilege(held.oid, p.oid, 'EXECUTE')
+      JOIN pg_roles r ON pg_has_role(r.oid, held.oid, 'MEMBER')
+     WHERE p.pronamespace = to_regnamespace('idp_api')
+       AND p.proname IN ('read_oauth_client', 'open_oauth_intent', 'prepare_oauth_intent', 'consume_oauth_login_proof',
+                         'decide_oauth_intent', 'redeem_oauth_code')
+       AND NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+       AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
+            OR EXISTS (SELECT 1 FROM pg_roles g
+                        WHERE g.rolname IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
+                          AND pg_has_role(r.oid, g.oid, 'MEMBER')));
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V017 e V018: nenhum serviço nem PUBLIC acessa a intenção, o consentimento ou o resgate, por coluna, tabela,
+    -- herança ou SET ROLE.
+    SELECT string_agg(DISTINCT t.label || ': acesso direto de ' || s.label, '; ') INTO v_wrong
+      FROM (SELECT 'PUBLIC'::text AS label, 'public'::name AS held
+            UNION ALL
+            SELECT r.rolname::text, h.rolname
+              FROM pg_roles r JOIN pg_roles h ON pg_has_role(r.oid, h.oid, 'MEMBER')
+             WHERE NOT r.rolsuper AND r.rolname <> 'idp_migrator'
+               AND EXISTS (SELECT 1 FROM pg_roles g
+                            WHERE (g.rolname IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
+                                   OR g.rolname::text = v_runtime)
+                              AND pg_has_role(r.oid, g.oid, 'MEMBER'))) s
+     CROSS JOIN (VALUES ('intenção OAuth', to_regclass('public.oauth_intents')),
+                        ('intenção OAuth', to_regclass('public.oauth_consents')),
+                        ('resgate OAuth', to_regclass('public.oauth_redemptions'))) AS t(label, relation)
+     WHERE has_any_column_privilege(s.held, t.relation, 'SELECT, INSERT, UPDATE, REFERENCES')
+        OR has_table_privilege(s.held, t.relation, 'DELETE, TRUNCATE, TRIGGER')
+        OR has_table_privilege(s.held, t.relation, v_maintain);
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V017 e V018: o dono da API não faz manutenção da intenção, do consentimento nem do resgate.
+    SELECT string_agg(DISTINCT t.name, ', ') INTO v_wrong
+      FROM pg_roles r JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+     CROSS JOIN (VALUES ('oauth_intents', to_regclass('public.oauth_intents')),
+                        ('oauth_consents', to_regclass('public.oauth_consents')),
+                        ('oauth_redemptions', to_regclass('public.oauth_redemptions'))) AS t(name, relation)
+     WHERE r.rolname = 'idp_api_owner' AND has_table_privilege(held.oid, t.relation, v_maintain);
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: privilégio excessivo de MAINTAIN em %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
+    -- V008: o runtime lê o cliente só pela função; nem direto, nem por coluna, PUBLIC, herança ou SET ROLE.
+    SELECT string_agg(DISTINCT held.rolname, ', ') INTO v_wrong
+      FROM pg_roles r JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+     WHERE r.rolname::text = v_runtime
+       AND (has_any_column_privilege(held.oid, to_regclass('public.application_clients'),
+                                     'SELECT, INSERT, UPDATE, REFERENCES')
+            OR has_table_privilege(held.oid, to_regclass('public.application_clients'), 'DELETE, TRUNCATE, TRIGGER')
+            OR has_table_privilege(held.oid, to_regclass('public.application_clients'), v_maintain));
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: cliente: acesso direto do runtime a application_clients por %', v_wrong
+            USING ERRCODE = '42501';
+    END IF;
+
+    -- V016: o dono da API não faz manutenção do cliente.
+    SELECT string_agg(DISTINCT held.rolname, ', ') INTO v_wrong
+      FROM pg_roles r JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
+     WHERE r.rolname = 'idp_api_owner'
+       AND has_table_privilege(held.oid, to_regclass('public.application_clients'), v_maintain);
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: cliente: privilégio excessivo: application_clients:MAINTAIN por %', v_wrong
+            USING ERRCODE = '42501';
     END IF;
 
     -- V013: a fila de entrega não é acessada pela web, pelo provisionador, pelo emissor ou por PUBLIC; o operador lê

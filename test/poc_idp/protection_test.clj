@@ -673,7 +673,13 @@
                 (str "REVOKE EXECUTE ON FUNCTION " logout " FROM idp_runtime")
                 "REVOKE EXECUTE ON FUNCTION idp_api.request_password_recovery(uuid, text) FROM idp_runtime"
                 "REVOKE EXECUTE ON FUNCTION idp_api.check_password_recovery(uuid, text) FROM idp_runtime"
-                "REVOKE EXECUTE ON FUNCTION idp_api.consume_password_recovery(uuid, text, text, uuid) FROM idp_runtime")
+                "REVOKE EXECUTE ON FUNCTION idp_api.consume_password_recovery(uuid, text, text, uuid) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.read_oauth_client(uuid, uuid, text) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.open_oauth_intent(uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.prepare_oauth_intent(uuid, uuid, bytea, bytea, bytea) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.consume_oauth_login_proof(uuid, uuid, bytea, bytea) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.decide_oauth_intent(uuid, uuid, bytea, bytea, bytea, boolean, bytea) FROM idp_runtime"
+                "REVOKE EXECUTE ON FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text) FROM idp_runtime")
           (doseq [[label login bootstrap-state migrate-state]
                   [["operador configurado" "idp_operator" "42501" "42501"]
                    ["papel sem login" no-login "42501" "42501"]]]

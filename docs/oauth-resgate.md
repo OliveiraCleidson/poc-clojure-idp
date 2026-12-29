@@ -1,0 +1,84 @@
+# Resgate do código de autorização (OAuth-06 e OAuth-07 parciais, RES-11 parcial)
+
+A V018 e o adaptador `poc-idp.oauth.redemption` trocam, uma única vez, o código da [decisão](oauth-intencao.md) pelos dados que um assinador precisará. O cliente é o público da V008, sem segredo: a prova é o PKCE S256.
+
+As [rotas do pedido](oauth-intencao.md#rotas) entregam o código e o [endpoint de token](oauth-token.md) chama o resgate; o CORS e a assinatura ficam fora dele. Não há refresh. O runtime não ganha acesso a tabela: só `EXECUTE` em `idp_api.redeem_oauth_code`.
+
+## Contrato
+
+`(redeem! tx realm-id grant)`, com `grant` = `{:client-id uuid :redirect-uri :code :code-verifier :resource}` e `:resource` `nil` quando o pedido não o traz.
+
+`tx` é a transação `READ COMMITTED` do caso de uso. Conexão em autocommit é recusada (`:transaction-required`), outro isolamento é recusado pelo banco (`25000`) e conexão que possa registrar parâmetros é recusada antes do envio (`:unsafe-database-logging`).
+
+| Retorno | Quando | Efeito |
+| --- | --- | --- |
+| `{:status :ok …}` | primeiro uso, tudo válido | grava o resgate |
+| `{:status :invalid-grant}` | realm, código, cliente, `redirect_uri` ou PKCE divergentes | nenhum |
+| `{:status :invalid-grant}` | prova correta e código já trocado, mesmo vencido, com qualquer `resource` | grava a revogação daquele resgate |
+| `{:status :invalid-grant}` | primeiro uso com código vencido, ou sessão, conta, realm, cliente, acesso ou escopos que não sustentam mais a decisão | nenhum |
+| `{:status :invalid-target}` | primeiro uso elegível e `resource` diferente, texto a texto, da audiência autorizada | nenhum: o código não é consumido |
+
+A ordem é a da tabela. A prova de uso do código é realm, cliente, código, URI e PKCE. `resource` não faz parte dela: só restringe o destino, e é a última conferência antes de gravar o resgate. Por isso um alvo errado nunca esconde a revogação de uma repetição nem transforma um código morto em `invalid-target`.
+
+Com `:ok` vêm, além de `:status`: `:sub` (conta), `:client-id`, `:audience`, `:scopes` (só os consentidos), `:openid?`, `:nonce` (literal, ou `nil`), `:jti` (identificador aleatório da emissão), `:issued-at` (relógio do banco depois da trava) e `:intent-id` (liga a emissão ao resgate).
+
+Ao banco vão `realm`, `client_id`, `redirect_uri`, o SHA-256 do código, o `code_challenge` derivado no processo por `request/s256-challenge` e o `resource`. Código e verifier não saem do processo. Verifier fora de 43 a 128 caracteres não reservados é recusado como recebido, sem aparar.
+
+## O que o caso de uso precisa fazer
+
+1. Abrir a transação e chamar `redeem!`.
+2. Em `:ok`, assinar **dentro** dela e confirmar. Se a assinatura falhar, lançar: o `rollback` desfaz o consumo e o código continua valendo até o prazo. Só responder depois do commit.
+3. Em `:invalid-grant`, **confirmar**, sem lançar: é nessa transação que a repetição válida grava a revogação.
+
+A trava do realm fica com a transação até o fim. A assinatura precisa ser local e rápida, sem E/S de rede.
+
+**Resposta perdida depois do commit:** o código foi gasto. A nova tentativa do cliente é uma repetição válida e revoga a emissão; o usuário recomeça o pedido.
+
+## Regras do primeiro uso
+
+Tudo é lido depois da trava do realm, com o relógio do banco medido depois da espera.
+
+- Código dentro dos 60 s.
+- A sessão da decisão ainda existe e está nos dois prazos; o titular está ativo.
+- O cadastro ainda sustenta o pedido, pela mesma conferência da decisão (`idp_api.oauth_scope_mark`): realm ativo, cliente da aplicação com a mesma `redirect_uri`, API e escopos consentidos na última versão.
+- O acesso (V009) está concedido e não há revogação posterior à marca do consentimento. Conceder de novo não a apaga; conceder repetido, sem revogação, não atrapalha.
+- Nenhuma versão de escopos (V015) posterior à marca, deste cliente nesta API, sem algum escopo consentido, inclusive vazia. Repor o escopo não a apaga. Ampliar o conjunto não amplia o que se emite.
+
+### Premissa: ordem das escritas do operador
+
+“Posterior à marca” compara identificadores de sequência (`id > access_mark`, `id > scope_mark`). Isso só segue a ordem dos commits porque toda escrita de acesso e de escopos pela CLI toma a trava do realm **antes** de inserir, e a decisão e o resgate tomam a mesma trava. SQL direto do operador que insira um evento ou uma versão sem `pg_advisory_xact_lock` do realm pode confirmar um `id` menor que a marca depois dela: o histórico após a marca não o vê. O estado vigente (acesso concedido e última versão) continua conferido.
+
+## Revogação
+
+A tabela `oauth_redemptions` tem um registro por `intent_id`: identificador da emissão, instante e, depois de uma repetição válida, `revoked_at`. Só a primeira repetição escreve; as seguintes são recusadas sem tocar na linha. Nenhum token é guardado.
+
+Só revoga quem repete a prova de uso: mesmo realm, cliente, código, `redirect_uri` e prova PKCE (o verifier). `resource` não entra nela: a repetição revoga sem ele ou com qualquer valor. Um código interceptado, sem o verifier, não derruba a emissão legítima.
+
+## Privilégios
+
+A tabela é do migrador. Nenhum serviço nem `PUBLIC` a acessa; o dono da API lê `intent_id`, `issuance_id` e `revoked_at`, insere `intent_id`, `realm_id` e `redeemed_at` e altera só `revoked_at`. Para o resgate ele passa a ler também `nonce` e `code_challenge` da intenção e, do consentimento, `intent_id`, `realm_id`, `user_id`, `session_hash`, `access_mark`, `scope_mark`, `code_hash` e `code_expires_at`. A fronteira da V006 (repetida no `api-bootstrap.sql`), a matriz `grants.sql` e as conferências de ACL da V017 e da V018 recusam alcance indevido; no PostgreSQL 17 ou superior, também `MAINTAIN`.
+
+## Implantação e reversão
+
+Aplicar `migrate` e depois reaplicar a matriz. Reaplicar é seguro e preserva os dados.
+
+Para reverter, parar o uso pelo runtime, **esperar 60 s** e, como `idp_migrator`, numa transação (o teste `reapplies-populated-refuses-undue-reach-and-reverts-to-v017` a executa):
+
+```sql
+SET LOCAL ROLE idp_api_owner;
+DROP FUNCTION idp_api.redeem_oauth_code(uuid, uuid, text, bytea, text, text);
+RESET ROLE;
+DROP TABLE public.oauth_redemptions;
+REVOKE SELECT (nonce, code_challenge) ON public.oauth_intents FROM idp_api_owner;
+REVOKE SELECT (intent_id, realm_id, user_id, session_hash, access_mark, scope_mark, code_hash, code_expires_at) ON public.oauth_consents FROM idp_api_owner;
+```
+
+**A tabela é a memória dos códigos gastos.** Apagá-la e reaplicar a V018 antes de os códigos vencerem permitiria trocar de novo um código já trocado; por isso a espera. Ela também apaga os resgates e as revogações: exportar antes, se precisar deles. Só então voltar o código (migração, fronteira, matriz, guarda da V017 e adaptador): a fronteira anterior recusa a função que não conhece.
+
+## Limites
+
+- **Recuperação e invalidação.** Sair, trocar ou recuperar a senha, suspender a conta ou desativar o realm apagam a sessão da decisão, e o código não trocado deixa de valer; o usuário recomeça o pedido.
+- **Nada consulta `revoked_at` ainda.** Sem introspecção nem refresh, um token já assinado continua aceito por quem só confere a assinatura, até expirar.
+- O adaptador não distingue parâmetro ausente de inválido: o endpoint precisará responder `invalid_request` ao que faltar antes de chamá-lo.
+- Não há limite de taxa nas tentativas de troca.
+- Resgates não são apagados.
