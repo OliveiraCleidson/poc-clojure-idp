@@ -24,9 +24,13 @@ BOOTSTRAP="$ROOT/test/fixtures/api-bootstrap.sql"
 [ -f "$BOOTSTRAP" ] || { echo "Bootstrap da API ausente: test/fixtures/api-bootstrap.sql" >&2; exit 2; }
 
 DL="$ROOT/test/e2e/deadline.pl" # prazo com encerramento do grupo de processos
-S="ops$(openssl rand -hex 4)"
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/idp-$S.XXXXXX")
-LOGS="$WORK/logs"; mkdir -p "$LOGS"
+if ! S_SUFFIX=$(openssl rand -hex 4); then echo "Não foi possível gerar o sufixo temporário." >&2; exit 2; fi
+if [[ ! "$S_SUFFIX" =~ ^[[:xdigit:]]{8}$ ]]; then echo "Sufixo temporário inválido." >&2; exit 2; fi
+S="ops$S_SUFFIX"
+if ! WORK=$(mktemp -d "${TMPDIR:-/tmp}/idp-$S.XXXXXX"); then echo "Não foi possível criar WORK." >&2; exit 2; fi
+if [ -z "$WORK" ] || [ ! -d "$WORK" ]; then echo "WORK ausente ou inválido." >&2; exit 2; fi
+LOGS="$WORK/logs"
+if ! mkdir -p "$LOGS"; then echo "Não foi possível criar LOGS." >&2; exit 2; fi
 NET="idp-net-$S"
 PG="idp-pg-$S"
 PGWRONG="idp-pgwrong-$S"
@@ -73,14 +77,16 @@ else info "fontes do diretório DIVERGEM da imagem; o resultado vale só para a 
 
 # ---------------------------------------------------------------- PKI e PostgreSQL TLS
 log "== PostgreSQL com TLS =="
-C="$WORK/certs"; P="$WORK/pgtls"; mkdir -p "$C" "$P"
+C="$WORK/certs"; P="$WORK/pgtls"
+if ! mkdir -p "$C" "$P"; then echo "Não foi possível criar C e P." >&2; exit 2; fi
 mkca() { openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$2" -keyout "$1.key" -out "$1.crt" 2>/dev/null; }
-mkca "$P/ca" "ops-ca-$S"; mkca "$P/wrong" "ops-wrong-ca-$S"
-openssl req -newkey rsa:2048 -nodes -subj "/CN=$PG" -keyout "$P/server.key" -out "$P/server.csr" 2>/dev/null
-printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$PG" > "$P/ext"
-openssl x509 -req -in "$P/server.csr" -CA "$P/ca.crt" -CAkey "$P/ca.key" -CAcreateserial -days 2 -extfile "$P/ext" -out "$P/server.crt" 2>/dev/null
-cp "$P/ca.crt" "$C/ca.crt"; cp "$P/wrong.crt" "$C/wrong-ca.crt"
-chmod 755 "$WORK" "$C" "$P"; chmod 644 "$C"/* "$P"/server.*
+if ! mkca "$P/ca" "ops-ca-$S"; then echo "Não foi possível emitir a CA temporária." >&2; exit 2; fi
+if ! mkca "$P/wrong" "ops-wrong-ca-$S"; then echo "Não foi possível emitir a CA de controle." >&2; exit 2; fi
+if ! openssl req -newkey rsa:2048 -nodes -subj "/CN=$PG" -keyout "$P/server.key" -out "$P/server.csr" 2>/dev/null; then echo "Não foi possível emitir o pedido TLS." >&2; exit 2; fi
+if ! printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$PG" > "$P/ext"; then echo "Não foi possível gravar a extensão TLS." >&2; exit 2; fi
+if ! openssl x509 -req -in "$P/server.csr" -CA "$P/ca.crt" -CAkey "$P/ca.key" -CAserial "$P/ca.srl" -CAcreateserial -days 2 -extfile "$P/ext" -out "$P/server.crt" 2>/dev/null; then echo "Não foi possível emitir o certificado TLS." >&2; exit 2; fi
+if ! cp "$P/ca.crt" "$C/ca.crt" || ! cp "$P/wrong.crt" "$C/wrong-ca.crt"; then echo "Não foi possível copiar as CAs temporárias." >&2; exit 2; fi
+if ! chmod 755 "$C" "$P" || ! chmod 644 "$C"/* "$P"/server.*; then echo "Não foi possível ajustar as permissões TLS." >&2; exit 2; fi
 cat > "$P/pg_hba.conf" <<'EOF'
 local   all all                trust
 hostssl all idp_blocked 0.0.0.0/0 reject
@@ -581,8 +587,38 @@ log "== SIGTERM com requisição em curso =="
 # Caso longo: barreira fora do SQL (corpo retido após "100 Continue"), com controle equivalente sem SIGTERM.
 # abre duas conexões persistentes antes do SIGTERM e tenta usá-las durante a drenagem
 cat > "$WORK/keepalive.py" <<'EOF'
-import http.client, os, re, sys, time, urllib.parse
+import http.client, os, re, socket, sys, time, urllib.parse
 host, port, realm, origin, work = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+# O código só vale na primeira linha, antes do primeiro CRLF: HTTP/1.0 ou 1.1 e exatamente três dígitos.
+def status_of(got):
+    line = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?", got.split(b"\r\n", 1)[0])
+    return line[1].decode() if line else "erro:linha"
+# Decide pela linha de status, antes de cabeçalhos e corpo. "fechada" é só fim ou reset sem um byte de resposta;
+# timeout, resposta parcial e qualquer outro erro saem como erro. Usa o socket cru, que nunca reconecta.
+def attempt(s, method, path, headers={}, body=""):
+    got = b""
+    try:
+        head = "".join("%s: %s\r\n" % h for h in headers.items())
+        if body: head += "Content-Length: %d\r\n" % len(body)
+        try: s.sendall(("%s %s HTTP/1.1\r\nHost: %s:%d\r\n%s\r\n%s" % (method, path, host, port, head, body)).encode())
+        except (BrokenPipeError, ConnectionResetError): pass  # um status já enviado ainda vale
+        while b"\r\n" not in got:
+            chunk = s.recv(4096)
+            if not chunk: return "erro:parcial" if got else "fechada"
+            got += chunk
+        return status_of(got)
+    except ConnectionResetError: return "erro:parcial" if got else "fechada"
+    except Exception as e: return "erro:" + type(e).__name__
+def fresh(path):
+    try: s = socket.create_connection((host, port), timeout=1)
+    except ConnectionRefusedError: return "recusada"
+    except ConnectionResetError: return "fechada"
+    except Exception as e: return "erro:" + type(e).__name__
+    with s: return attempt(s, "GET", path)
+if sys.argv[6:] == ["novas"]:
+    print("ready=" + fresh("/api/health/ready"))
+    print("login=" + fresh("/realms/%s/login" % realm))
+    sys.exit(0)
 def conn():
     c = http.client.HTTPConnection(host, port, timeout=12); c.connect(); c.auto_open = 0; return c
 def get(c, path, headers={}):
@@ -597,20 +633,18 @@ end = time.time() + 60
 while not os.path.exists(os.path.join(work, "ka-go")):
     if time.time() > end: sys.exit("prazo sem ka-go")
     time.sleep(0.05)
-def attempt(f):
-    try: return str(f())
-    except Exception: return "fechada"
-print("ready=" + attempt(lambda: get(ready, "/api/health/ready")[0].status))
-def login():
-    data = urllib.parse.urlencode({"csrf": csrf, "email": os.environ["OPS_EMAIL"], "password": os.environ["OPS_PW"]})
-    post.request("POST", "/realms/%s/login" % realm, data, {"Origin": origin, "Cookie": cookie, "Content-Type": "application/x-www-form-urlencoded"})
-    return post.getresponse().status
-print("login=" + attempt(login))
+print("ready=" + attempt(ready.sock, "GET", "/api/health/ready"))
+data = urllib.parse.urlencode({"csrf": csrf, "email": os.environ["OPS_EMAIL"], "password": os.environ["OPS_PW"]})
+print("login=" + attempt(post.sock, "POST", "/realms/%s/login" % realm,
+                         {"Origin": origin, "Cookie": cookie, "Content-Type": "application/x-www-form-urlencoded"}, data))
 EOF
 cat > "$WORK/held.py" <<'EOF'
 import os, re, select, socket, sys, time, urllib.parse, http.client
 host, port, realm, origin, work = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 def done(status): print(status, int(time.time() * 1000)); sys.exit(0)
+def status_of(got): # só a primeira linha, antes do primeiro CRLF: HTTP/1.0 ou 1.1 e exatamente três dígitos
+    line = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?", got.split(b"\r\n", 1)[0])
+    return line[1].decode() if line else "erro:linha"
 c = http.client.HTTPConnection(host, port, timeout=12)
 c.request("GET", "/realms/%s/login" % realm); r = c.getresponse()
 cookie = r.getheader("set-cookie", "").split(";")[0]
@@ -625,27 +659,30 @@ s.sendall(("POST /realms/%s/login HTTP/1.1\r\nHost: %s:%d\r\nOrigin: %s\r\nCooki
 got = b""
 while b"\r\n\r\n" not in got:
     chunk = s.recv(4096)
-    if not chunk: done("closed")
+    if not chunk: done("parcial" if got else "closed")
     got += chunk
-if b" 100 " not in got.split(b"\r\n")[0]: done("sem-100-continue")
+if status_of(got) != "100": done("sem-100-continue")
 got = got.split(b"\r\n\r\n", 1)[1]
 sent = len(body) - 200
+# Só fim ou reset sem resposta é "closed"; timeout e outros erros encerram o auxiliar com falha.
 try:
-    s.sendall(body[:sent])
-    open(os.path.join(work, "held-ready"), "w").close()
-    end = time.time() + 60
-    while not os.path.exists(os.path.join(work, "held-go")):
-        if time.time() > end: done("prazo")
-        if select.select([s], [], [], 0.2)[0]: break
-        if sent < len(body) - 1: s.sendall(body[sent:sent + 1]); sent += 1
-    if os.path.exists(os.path.join(work, "held-go")): s.sendall(body[sent:])
+    try:
+        s.sendall(body[:sent])
+        open(os.path.join(work, "held-ready"), "w").close()
+        end = time.time() + 60
+        while not os.path.exists(os.path.join(work, "held-go")):
+            if time.time() > end: done("prazo")
+            if select.select([s], [], [], 0.2)[0]: break
+            if sent < len(body) - 1: s.sendall(body[sent:sent + 1]); sent += 1
+        if os.path.exists(os.path.join(work, "held-go")): s.sendall(body[sent:])
+    except (BrokenPipeError, ConnectionResetError): pass  # um status já enviado ainda vale
     while b"\r\n" not in got:
         chunk = s.recv(4096)
-        if not chunk: done("closed")
+        if not chunk: break
         got += chunk
-    done(got.split()[1].decode())
-except OSError:
-    done("closed")
+except ConnectionResetError: pass
+if b"\r\n" in got: done(status_of(got))
+done("parcial" if got else "closed")
 EOF
 runtime_conns() { psqlb -c "SELECT count(*) FROM pg_stat_activity WHERE usename='idp_runtime'"; }
 start_held() { # jar não é usado: o script obtém o próprio CSRF
@@ -665,7 +702,8 @@ control_round() { # mesma barreira do caso longo, sem SIGTERM
   rm_app
 }
 sigterm_round() { # sql | prazo
-  local mode=$1 jar="$WORK/jar-term-$1" csrf new_ready="" new_page="" elapsed rc n before added samples waited="" status ended ka_email="ka-$1@example.test"
+  local mode=$1 jar="$WORK/jar-term-$1" csrf new_ready="" new_page="" elapsed rc n before added waited="" status ended ka_email="ka-$1@example.test"
+  local ka_rc ka_alive req_rc held_rc stop_rc state="" gate="" own="" blocked="" w=0 signalled="" gate_locks=""
   must_web; wait_ready 20 || fail "drenagem $mode: web não ficou pronto"
   csrf=$(curl -s -m 15 -c "$jar" -b "$jar" "$BASE/realms/$E/login" | csrf_of)
   rm -f "$WORK/ka-open" "$WORK/ka-go"
@@ -675,50 +713,84 @@ sigterm_round() { # sql | prazo
   [ -e "$WORK/ka-open" ] || fail "drenagem $mode: conexões persistentes não abriram"
   n=$(pglines)
   if [ $mode = sql ]; then
-    printf 'BEGIN; LOCK TABLE login_attempts IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(30); COMMIT;\n' | psqlb >/dev/null 2>&1 & lock=$!
-    for _ in $(seq 100); do [ "$(psqlb -c "SELECT count(*) FROM pg_locks WHERE relation='login_attempts'::regclass AND mode='AccessExclusiveLock' AND granted")" = 1 ] && break; sleep 0.05; done
+    # barreira própria: nome da rodada, nesta base, com a trava concedida; só ela é sinalizada
+    own="FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid WHERE a.datname=current_database() AND a.application_name='drain-$S' AND l.relation='public.login_attempts'::regclass AND l.mode='AccessExclusiveLock' AND l.granted"
+    printf "BEGIN; SET LOCAL application_name='drain-%s'; LOCK TABLE public.login_attempts IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(30); COMMIT;\n" "$S" | psqlb >/dev/null 2>&1 & lock=$!
+    for _ in $(seq 100); do gate=$(psqlb -c "SELECT a.pid $own"); [[ $gate =~ ^[0-9]+$ ]] && break; sleep 0.05; done
+    [[ $gate =~ ^[0-9]+$ ]] || { gate=0; fail "drenagem $mode: barreira própria não identificada"; }
+    blocked="(SELECT count(*) FROM pg_stat_activity r WHERE r.datname=current_database() AND r.usename='idp_runtime' AND r.wait_event_type='Lock' AND $gate = ANY(pg_blocking_pids(r.pid)))"
+    waited=$(now_ms) # antes do envio: a medida não fica menor que a espera da requisição
     curl -s -o /dev/null -w '%{http_code}' -m 30 -c "$jar" -b "$jar" -H "Origin: $ORIGIN" --data-urlencode "csrf=$csrf" \
       --data-urlencode "email=$EMAIL" --data-urlencode "password=$PW_B" "$BASE/realms/$E/login" > "$WORK/inflight" & req=$!
-    local w=0
     for _ in $(seq 100); do
-      w=$(psqlb -c "SELECT count(*) FROM pg_stat_activity WHERE usename='idp_runtime' AND wait_event_type='Lock'")
+      w=$(psqlb -c "SELECT $blocked")
       [ "$w" = 1 ] && break; sleep 0.02
     done
-    waited=$(now_ms)
-    check "drenagem $mode: requisição em curso no banco" 1 "$w"
+    check "drenagem $mode: requisição em curso no banco, presa na barreira própria" 1 "$w"
   else
     start_held || fail "drenagem $mode: requisição não foi admitida"
   fi
   t0=$(now_ms)
   docker stop -t 20 "$APP" >/dev/null & stopper=$!
   sleep 0.3; touch "$WORK/ka-go"
-  # só vale como recusa na drenagem a amostra obtida com o contêiner ainda no ar; recusa após a saída não prova nada
+  # recusa só vale com o contêiner ainda no ar; status, erro ou amostra ausente nunca é descartado
+  note() { case "$1" in 503|recusada|fechada) [ "$2" = true ] && printf ' %s' "$1";; *) printf ' %s' "${1:-ausente}";; esac; }
   probe() {
-    local r p
-    r=$(code -m 1 "$BASE/api/health/ready"); p=$(code -m 1 "$BASE/realms/$E/login")
-    [ "$(running)" = true ] && { new_ready="$new_ready $r"; new_page="$new_page $p"; }
+    local out alive
+    out=$(python3 -I "$WORK/keepalive.py" 127.0.0.1 "${BASE##*:}" "$E" "$ORIGIN" "$WORK" novas) || out=""
+    alive=$(running) || alive="" # true impresso por inspect com falha não vale
+    new_ready+=$(note "$(sed -n 's/^ready=//p' <<<"$out")" "$alive")
+    new_page+=$(note "$(sed -n 's/^login=//p' <<<"$out")" "$alive")
   }
+  probe
+  # par persistente completo e processo vivo, ainda com a barreira mantida
+  wait $ka; ka_rc=$?; ka_alive=$(running) || ka_alive=""
   if [ $mode = sql ]; then
-    probe
-    sleep 0.2
-    waited=$(( $(now_ms) - waited )); endsleep "$DB"; wait $lock
-    [ $waited -lt 1700 ] && pass "drenagem $mode: lock liberado antes do limite de 2 s (${waited} ms)" || fail "drenagem $mode: liberação tardia (${waited} ms)"
+    signalled=$(psqlb -c "SELECT pg_terminate_backend(a.pid) $own AND a.pid=$gate AND $blocked = 1")
+    for _ in $(seq 40); do
+      gate_locks=$(psqlb -c "SELECT count(*) FROM pg_locks WHERE pid=$gate AND relation='public.login_attempts'::regclass")
+      [ "$gate_locks" = 0 ] && break; sleep 0.02
+    done
+    waited=$(( $(now_ms) - waited ))
+    check "drenagem $mode: barreira própria sinalizada" t "$signalled"
+    [ "$gate_locks" = 0 ] && [ $waited -lt 1700 ] && pass "drenagem $mode: lock liberado antes do limite de 2 s (${waited} ms)" || fail "drenagem $mode: liberação tardia ou trava mantida (${waited} ms, travas ${gate_locks:-?})"
+  else
+    kill -0 $held 2>/dev/null && pass "drenagem $mode: barreira mantida após a coleta persistente" || fail "drenagem $mode: barreira desfeita antes da coleta persistente"
   fi
-  while [ "$(running)" = true ] && [ $(( $(now_ms) - t0 )) -lt 20000 ]; do
+  while [ $(( $(now_ms) - t0 )) -lt 20000 ]; do
+    state=$(running) || state="" # inspect com falha não é saída
+    [ "$state" = false ] && break
     probe; sleep 0.2
   done
-  elapsed=$(( $(now_ms) - t0 )); wait $stopper
+  elapsed=$(( $(now_ms) - t0 )); wait $stopper; stop_rc=$?
+  [ $mode = sql ] && wait $lock
   rc=$(exit_code)
-  [ $elapsed -le $(( EXIT_LIMIT_S * 1000 )) ] && pass "drenagem $mode: processo saiu em ${elapsed} ms (limite ${EXIT_LIMIT_S}s)" || fail "drenagem $mode: saída em ${elapsed} ms excede ${EXIT_LIMIT_S}s"
+  check "drenagem $mode: docker stop concluído" 0 $stop_rc
+  [ "$state" = false ] && [ $elapsed -le $(( EXIT_LIMIT_S * 1000 )) ] && pass "drenagem $mode: processo saiu em ${elapsed} ms (limite ${EXIT_LIMIT_S}s)" || fail "drenagem $mode: saída em ${elapsed} ms excede ${EXIT_LIMIT_S}s ou sem inspect válido (Running=${state:-?})"
   check "drenagem $mode: saída por SIGTERM, não SIGKILL" 143 "$rc"
-  samples=$(echo $new_ready $new_page | wc -w | tr -d ' ')
-  [ "$samples" -gt 0 ] && pass "drenagem $mode: conexões novas observadas antes da saída ($samples)" || fail "drenagem $mode: nenhuma conexão nova observada"
-  check "drenagem $mode: conexões novas sem recusa (só 000 ou 503 valem)" 0 "$(echo $new_ready $new_page | tr ' ' '\n' | grep -vcE '^(000|503)?$')"
-  wait $ka
+  verdict() { # rótulo amostras: ao menos uma, todas 503, recusada ou fechada
+    local x total=0 bad=0
+    for x in $2; do total=$((total+1)); case "$x" in 503|recusada|fechada) ;; *) bad=1;; esac; done
+    [ $total -gt 0 ] && [ $bad = 0 ] && pass "$1 ($total amostras)" || fail "$1 (amostras:${2:- nenhuma})"
+  }
+  verdict "drenagem $mode: conexões novas sem ready" "$new_ready"
+  verdict "drenagem $mode: conexões novas sem login" "$new_page"
   info "drenagem $mode: conexões persistentes: $(tr '\n' ' ' < "$WORK/ka.out")"
-  grep -qE '^ready=(503|fechada)$' "$WORK/ka.out" && pass "drenagem $mode: conexão persistente não vê ready" || fail "drenagem $mode: conexão persistente ainda pronta"
-  grep -qE '^login=(503|fechada)$' "$WORK/ka.out" && pass "drenagem $mode: trabalho novo não admitido" || fail "drenagem $mode: trabalho novo admitido na drenagem"
-  if [ $mode = sql ]; then wait $req; status=$(cat "$WORK/inflight"); else wait $held; read -r status ended < "$WORK/held.out"; fi
+  check "drenagem $mode: auxiliar persistente concluído" 0 $ka_rc
+  check "drenagem $mode: processo vivo após a coleta persistente" true "$ka_alive"
+  # só o par que o auxiliar imprime: ready e login, cada uma terminada em LF, sem linha nem resíduo a mais
+  local ka_ready="" ka_login="" ka_rest="" ka_pair=""
+  { IFS= read -r ka_ready && IFS= read -r ka_login && ! IFS= read -r ka_rest && [ -z "$ka_rest" ]; } < "$WORK/ka.out" &&
+    [[ $ka_ready == ready=* && $ka_login == login=* ]] && ka_pair=1
+  [ "$ka_pair" = 1 ] && [[ $ka_ready =~ ^ready=(503|fechada)$ ]] && pass "drenagem $mode: conexão persistente não vê ready" || fail "drenagem $mode: recusa de ready na conexão persistente não comprovada"
+  [ "$ka_pair" = 1 ] && [[ $ka_login =~ ^login=(503|fechada)$ ]] && pass "drenagem $mode: trabalho novo não admitido" || fail "drenagem $mode: recusa de login na conexão persistente não comprovada"
+  if [ $mode = sql ]; then
+    wait $req; req_rc=$?; status=$(cat "$WORK/inflight")
+    check "drenagem $mode: auxiliar da requisição em curso concluído" 0 $req_rc
+  else
+    wait $held; held_rc=$?; read -r status ended < "$WORK/held.out"
+    check "drenagem $mode: auxiliar da requisição retida concluído" 0 $held_rc
+  fi
   sleep 1
   check "drenagem $mode: recusa sem SQL de login" 0 "$(psqlb -c "SELECT count(*) FROM login_attempts WHERE email='$ka_email'")"
   added=$(( $(sessions_of "$E") - before ))
@@ -728,7 +800,10 @@ sigterm_round() { # sql | prazo
     check "drenagem $mode: sem estouro de prazo registrado" 0 "$(docker logs "$APP" 2>&1 | grep -c '"server_drain_deadline"')"
   else
     case "$status" in closed|500|503) pass "drenagem $mode: requisição além do prazo falhou explicitamente ($status)";; *) fail "drenagem $mode: desfecho inesperado ($status)";; esac
-    [ $(( ${ended:-0} - t0 )) -ge 4500 ] && pass "drenagem $mode: sem encerramento prematuro ($(( ended - t0 )) ms)" || fail "drenagem $mode: requisição caiu cedo ($(( ${ended:-0} - t0 )) ms)"
+    if [[ ! $ended =~ ^[0-9]+$ ]]; then fail "drenagem $mode: tempo do desfecho ausente ou inválido" # sem duração fictícia
+    else
+      [ $(( ended - t0 )) -ge 4500 ] && [ $(( ended - t0 )) -le $(( EXIT_LIMIT_S * 1000 )) ] && pass "drenagem $mode: sem encerramento prematuro nem tardio ($(( ended - t0 )) ms)" || fail "drenagem $mode: requisição caiu cedo ou tarde ($(( ended - t0 )) ms)"
+    fi
     check "drenagem $mode: estouro registrado como server_drain_deadline" 1 "$(docker logs "$APP" 2>&1 | grep -c '"server_drain_deadline"')"
     check "drenagem $mode: nenhuma sessão emitida" 0 "$added"
   fi
