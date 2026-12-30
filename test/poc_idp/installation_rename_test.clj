@@ -4,19 +4,24 @@
   só os pedidos autorizados. A disputa com a CLI chama a função SQL direto: o comando Clojure é provado à parte.
   Usa o banco sintético exclusivo de installation-policy-test/with-installation. Sem a V034 na base a rota não chega
   a esperar trava e a prova para no primeiro passo. Senha, tokens, cookies, digests e linhas só entram em asserção
-  como booleano."
+  como booleano. A segunda var prova a recência da V036 (mfa policy rename_realm) sobre a mesma rota."
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [next.jdbc :as jdbc]
             [poc-idp.access :as access]
+            [poc-idp.applications :as applications]
             [poc-idp.auth :as auth]
+            [poc-idp.cli :as cli]
+            [poc-idp.clients :as clients]
+            [poc-idp.db :as db]
             [poc-idp.delegation-test :as delegation]
             [poc-idp.installation :as installation]
             [poc-idp.installation-policy-test :as installation-policy]
             [poc-idp.integration-test :as it]
             [poc-idp.mfa-factor-test :as mfa]
             [poc-idp.mfa-login-integration-test :as mfa-login]
+            [poc-idp.mfa-pool :as pool]
             [poc-idp.realms :as realms]
             [poc-idp.server :as server])
   (:import [java.io ByteArrayInputStream]
@@ -31,6 +36,9 @@
 (def ^:private proven @#'mfa-login/proven)
 (def ^:private issue! @#'mfa-login/issue!)
 (def ^:private only-session? @#'mfa-login/only-session?)
+(def ^:private mfa-env @#'mfa-login/mfa-env)
+(def ^:private set-policy! @#'mfa-login/set-policy!)
+(def ^:private answer @#'mfa-login/answer)
 
 (def ^:private origin "https://idp.example.test")
 
@@ -324,3 +332,287 @@
 
 (deftest rename-authority-comes-from-the-mandate-and-not-from-the-console-grant
   (safely #(installation-policy/with-installation prove!)))
+
+;; Recência na renomeação web (V036).
+
+(def ^:private console "https://console.example.test/callback")
+(def ^:private reauthentication [403 {"error" {"code" "reauthentication_required"}}])
+(def ^:private alien-rejected {:code :mfa-policy-rejected :state "not_applied"})
+(def ^:private window-ms 300000)
+
+(defn- seed-strong-session!
+  "Sessão forte sintética do titular e do fator real, com a abertura e o prazo ocioso a tantos minutos do relógio do
+  banco (negativo é passado). Escrita de manutenção pelo superusuário da fixture, como a de senha. Devolve o token."
+  [{:keys [realm-id user-id credential]} opened idle]
+  (let [token (mfa/new-token)]
+    (with-open [root (delegation/superuser)]
+      (jdbc/execute-one! root [(str "INSERT INTO public.realm_sessions (token_hash, realm_id, user_id, "
+                                    "mfa_credential_id, created_at, idle_expires_at, absolute_expires_at) "
+                                    "VALUES (?, ?, ?, ?, now() + make_interval(mins => ?), "
+                                    "now() + make_interval(mins => ?), now() + interval '8 hours')")
+                               (it/token-hash token) realm-id user-id credential (int opened) (int idle)]))
+    token))
+
+(defn- age!
+  "Recoloca a abertura da sessão a age-ms do relógio do banco. Só a fixture muda created_at."
+  [token age-ms]
+  (with-open [root (delegation/superuser)]
+    (require! (= 1 (:next.jdbc/update-count
+                    (jdbc/execute-one! root [(str "UPDATE public.realm_sessions SET created_at = clock_timestamp() - "
+                                                  "make_interval(secs => ?) WHERE token_hash = ?")
+                                             (/ age-ms 1000.0) (it/token-hash token)])))
+              "a fixture ajustou a abertura de uma sessão")))
+
+(defn- window-state
+  "Pelo relógio do banco: abertura dentro dos cinco minutos e os dois prazos da sessão vivos."
+  [connectable token]
+  (first (delegation/query
+          connectable
+          (str "SELECT created_at <= clock_timestamp() AND clock_timestamp() < created_at + interval '5 minutes' "
+               "AS recente, idle_expires_at > clock_timestamp() AND absolute_expires_at > clock_timestamp() AS vigente "
+               "FROM public.realm_sessions WHERE token_hash = ?")
+          (it/token-hash token))))
+
+(defn- deadlines [token]
+  (first (it/independent-query "SELECT created_at, idle_expires_at FROM public.realm_sessions WHERE token_hash = ?"
+                               (it/token-hash token))))
+
+(defn- lock-target-row! [tx target]
+  (require! (= 1 (count (delegation/query tx "SELECT id FROM public.realms WHERE id = ? FOR NO KEY UPDATE" target)))
+            "a linha do alvo está presa"))
+
+(defn- row-waiters
+  "Os logins parados atrás de holder-pid dentro de idp_api.rename_realm, à espera da linha: transactionid ou tuple, não
+  trava consultiva. Desiste se o pedido responder ou no prazo, menor que o que falta para o limite."
+  [observer holder-pid attempt]
+  (let [deadline (+ (System/nanoTime) 1000000000)]
+    (loop []
+      (let [found (mapv :login (delegation/query
+                                observer
+                                (str "SELECT usename::text AS login FROM pg_stat_activity "
+                                     "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                                     "AND wait_event IN ('transactionid', 'tuple') "
+                                     "AND query LIKE '%idp_api.rename_realm%' AND ? = ANY(pg_blocking_pids(pid))")
+                                holder-pid))]
+        (if (or (seq found) (realized? attempt) (< deadline (System/nanoTime)))
+          found
+          (do (Thread/sleep 10) (recur)))))))
+
+(defn- lapsed?
+  "Espera, com prazo, o relógio do banco passar dos cinco minutos da sessão."
+  [observer token]
+  (let [deadline (+ (System/nanoTime) 3000000000)]
+    (loop []
+      (cond
+        (false? (:recente (window-state observer token))) true
+        (< deadline (System/nanoTime)) false
+        :else (do (Thread/sleep 10) (recur))))))
+
+(defn- post-across-limit!
+  "Outra transação segura a linha do alvo. O POST entra com a sessão ainda recente, espera essa linha e só é liberado
+  depois que o relógio do banco passa dos cinco minutos. Devolve a resposta."
+  [{:keys [holder] :as context} target new-name]
+  (let [token (:token holder)
+        attempt (atom nil)]
+    (try
+      (with-open [^Connection observer (delegation/superuser)
+                  ^Connection holding (delegation/superuser)]
+        (.setNetworkTimeout observer direct-executor 15000)
+        (.setNetworkTimeout holding direct-executor 15000)
+        (jdbc/with-transaction [tx holding {:isolation :read-committed}]
+          (let [pid (:pid (first (delegation/query tx "SELECT pg_backend_pid() AS pid")))]
+            (lock-target-row! tx target)
+            (reset! attempt (future
+                              (try (post-rename! context token target new-name)
+                                   (catch Throwable failure {:failure (.getSimpleName (class failure))}))))
+            (require! (= [(System/getProperty "IDP_RUNTIME_DATABASE_USER")] (row-waiters observer pid @attempt))
+                      "o pedido espera a linha do alvo")
+            (require! (= {:recente true :vigente true} (window-state observer token))
+                      "a espera começou dentro dos cinco minutos")
+            (require! (lapsed? observer token) "o limite passou com o pedido ainda na espera")
+            (require! (not (realized? @attempt)) "sem resposta enquanto a linha está presa")
+            (require! (= {:recente false :vigente true} (window-state observer token))
+                      "venceu só a recência: os dois prazos da sessão seguem vivos"))))
+      (settled @attempt)
+      (finally
+        (when-let [task @attempt]
+          (when-not (finished? task)
+            (future-cancel task)))))))
+
+(defn- post-behind-activation!
+  "post-behind! com a linha do alvo presa por uma terceira conexão durante toda a espera. A resposta tem de sair com a
+  linha ainda presa: quem recusa é a leitura que segue as travas da instalação e dos realms, não a que segue a espera
+  pela linha. A transação que prende a linha termina em qualquer saída."
+  [context target new-name hold!]
+  (with-open [^Connection occupying (delegation/superuser)]
+    (.setNetworkTimeout occupying direct-executor 15000)
+    (jdbc/with-transaction [tx occupying {:isolation :read-committed}]
+      (lock-target-row! tx target)
+      (let [response (post-behind! context target new-name "da ativação" hold!)]
+        (require! (empty? (it/independent-query
+                           "SELECT id FROM public.realms WHERE id = ? FOR NO KEY UPDATE SKIP LOCKED" target))
+                  "a resposta saiu com a linha do alvo ainda presa")
+        response))))
+
+(defn- rename-policy!
+  "mfa policy rename_realm pelo comando real. Devolve os dados do comando ou, na recusa, código e estado."
+  [target requirement]
+  (try (cli/execute ["mfa" "policy" "rename_realm" (str target) requirement])
+       (catch clojure.lang.ExceptionInfo exception
+         (select-keys (ex-data exception) [:code :state]))))
+
+(defn- rule-events []
+  (it/independent-query
+   (str "SELECT target_id, result, required, changed, sessions_removed, correlation "
+        "FROM idp_installation.login_policy_events WHERE scope = 'rename_realm' ORDER BY event_id")))
+
+(defn- rule-event [target result required changed]
+  {:target_id target :result result :required required :changed changed :sessions_removed 0})
+
+(defn- applied!
+  "A troca de regra aplicada pelo comando, sem sessão retirada, com o evento da mesma correlação."
+  [target requirement label]
+  (let [required (= "require" requirement)
+        result (rename-policy! target requirement)]
+    (require! (= {:state "applied" :scope "rename_realm" :target target :policy_required required
+                  :policy_changed true :sessions_removed 0}
+                 (dissoc result :correlation))
+              label)
+    (check (= (assoc (rule-event target "applied" required true) :correlation (:correlation result))
+              (last (rule-events)))
+           (str label ": evento correlacionado"))))
+
+(defn- renames!
+  "Troca aceita para um nome novo, gravado e com a linha da trilha anotada."
+  [context target label]
+  (let [new-name (str "Renomeado " (UUID/randomUUID))]
+    (authorized! context target new-name (renamed true) ["ok" true] label)
+    (require! (= new-name (realm-name target)) (str label ": nome gravado"))))
+
+(defn- with-unused-code
+  "A master de with-installation sem o login forte do titular: o código de enroll! fica por consumir para o login novo.
+  Chama run com :admin, :runtime, :verifier, :master-id, :application, :holder (conta e :credential) e :factor."
+  [run]
+  (installation-policy/with-exclusive-database
+    (fn []
+      (with-open [admin (db/datasource :admin)
+                  runtime (db/datasource :runtime)]
+        (let [verifier (pool/open! runtime nil (mfa-env))]
+          (try
+            (let [realm-id (:id (realms/create! admin (str "Master " (UUID/randomUUID))))
+                  realm (str realm-id)
+                  holder (member! admin realm-id "titular")
+                  user (str (:user-id holder))
+                  application (str (:id (applications/create! admin realm "Console dedicado" user)))
+                  client (str (:id (clients/create! admin realm application console)))
+                  _ (access/grant! admin realm application user)
+                  master-id (:master_id (installation/initialize! admin realm application client console
+                                                                  (:user-id holder)))
+                  world {:admin admin :runtime runtime :verifier verifier}
+                  factor (installation-policy/enroll! world holder)]
+              (run (assoc world :master-id master-id :application application :factor factor
+                          :holder (assoc holder :credential (:credential factor)))))
+            (finally (pool/close! verifier))))))))
+
+(defn- prove-recency!
+  [{:keys [admin runtime master-id application holder factor] :as world}]
+  (let [master (:realm-id holder)
+        old (seed-strong-session! holder -60 10)
+        password (seed-password-session! holder)
+        expired (seed-strong-session! holder -60 -1)
+        target (:id (realms/create! admin (str "Alvo " (UUID/randomUUID))))
+        targets {:target target :absent (UUID/randomUUID)}
+        context {:app (server/handler runtime origin true) :master master :application application
+                 :holder (assoc holder :token old) :seen (atom []) :events (atom [])}
+        events (:events context)
+        strong [{:realm_id master :user_id (:user-id holder) :mfa_credential_id (:credential holder) :vigente true}]
+        master-name (realm-name master)]
+    (testing "sem a regra, sessão forte aberta há uma hora troca"
+      (renames! context target "controle sem regra"))
+    (testing "id da master e realm que não é a origem não ligam a regra"
+      (require! (not= master master-id) "controle: o id da master não é o realm de origem")
+      (require! (= alien-rejected (rename-policy! master-id "require")) "id da master: recusa confirmada")
+      (require! (= alien-rejected (rename-policy! target "require")) "realm alheio: recusa confirmada")
+      (renames! context target "depois das recusas, a mesma sessão ainda troca"))
+    ;; Daqui ao login novo nada espera passo: o código guardado só vale no passo dele e no seguinte.
+    (testing "aperto no realm de origem, contra sessão anterior à regra"
+      (applied! master "require" "regra ligada")
+      (check (and (= strong (token-session old)) (= 1 (count (token-session password))))
+             "o aperto não retirou sessão")
+      (require! (= [{:rename_status "reauthentication_required" :name_changed false}]
+                   (delegation/query runtime
+                                     (str "SELECT rename_status, name_changed "
+                                          "FROM idp_api.rename_realm(?::uuid, ?::uuid, ?::text, ?::text, ?::uuid)")
+                                     master target (str "Direto " (UUID/randomUUID)) old (UUID/randomUUID)))
+                "SQL: reauthentication_required, sem mudança")
+      (refused-both! context old targets reauthentication "fora dos cinco minutos")
+      (check (= @events (trail)) "as recusas não deixaram linha na trilha de nomes"))
+    (testing "recência que vence durante a espera pela linha do alvo"
+      (age! old (- window-ms 1500))
+      (let [before (untouched master target)
+            current (realm-name target)
+            response (post-across-limit! context target (str "Na espera " (UUID/randomUUID)))]
+        (require! (answered? reauthentication response) "403 reauthentication_required depois da espera")
+        (check (= current (realm-name target)) "o nome não mudou")
+        (check (= before (untouched master target)) "mandato, sessões e gerações intactos")
+        (check (= @events (trail)) "nenhuma linha de rename"))
+      (refused-both! context old targets reauthentication "recém-vencida"))
+    (testing "login novo por senha e TOTP, com código ainda não usado"
+      (require! (<= (:step (first (it/independent-query
+                                   "SELECT floor(extract(epoch FROM clock_timestamp()) / 30)::bigint AS step")))
+                    (inc (:step factor)))
+                "controle: o código guardado ainda está na janela do banco")
+      (let [fresh (installation-policy/strong-login! world holder factor)]
+        (require! (and (string? fresh) (not= old fresh)) "sessão nova distinta")
+        (require! (= strong (token-session fresh)) "a sessão nova é forte e vigente")
+        (renames! (assoc-in context [:holder :token] fresh) target "sessão nova: uma troca")
+        (check (= @events (trail)) "um só evento para a ação refeita, sem reenvio das recusadas"))
+      (require! (= strong (token-session old)) "a sessão antiga segue vigente")
+      (refused-both! context old targets reauthentication "antiga depois do login novo"))
+    (testing "o toque renova o prazo ocioso e não a abertura"
+      (let [before (deadlines old)]
+        (require! (= (:user-id holder) (:id (auth/session-user runtime master old))) "session-user reconhece a antiga")
+        (let [after (deadlines old)]
+          (check (pos? (compare (:idle_expires_at after) (:idle_expires_at before))) "prazo ocioso renovado")
+          (check (= (:created_at before) (:created_at after)) "abertura intacta")))
+      (refused-both! context old targets reauthentication "tocada"))
+    (testing "sessão anterior à regra, aberta há quatro minutos: várias ações na janela"
+      (age! old 240000)
+      (renames! context target "primeira na janela")
+      (renames! context target "segunda na janela")
+      (age! old 3600000))
+    (testing "sessão e autoridade são conferidas antes da recência"
+      (refused-both! context password targets forbidden "sem fator, com a regra")
+      (refused-both! context expired targets unauthenticated "vencida, com a regra")
+      (require! (:changed (access/revoke! admin (str master) application (str (:user-id holder)))) "acesso retirado")
+      (refused-both! context old targets forbidden "sem acesso ao console, com a regra")
+      (require! (:changed (access/grant! admin (str master) application (str (:user-id holder)))) "acesso reposto")
+      (refused-both! context old targets reauthentication "acesso reposto"))
+    (testing "relax volta à V034, que continua exigindo o fator"
+      (applied! master "relax" "regra desligada")
+      (renames! context target "a sessão antiga volta a trocar")
+      (refused-both! context password targets forbidden "sem fator, depois do relax"))
+    (testing "ativação confirmada enquanto o pedido espera, com a linha do alvo presa"
+      (let [before (untouched master target)
+            current (realm-name target)
+            response (post-behind-activation!
+                      context target (str "Na ativação " (UUID/randomUUID))
+                      (fn [tx]
+                        (require! (= (answer "applied" true 0) (set-policy! tx "rename_realm" master true))
+                                  "regra ligada sem commit")))]
+        (require! (answered? reauthentication response) "o pedido relê a regra recém-ligada antes da linha do alvo")
+        (check (= current (realm-name target)) "o nome não mudou")
+        (check (= before (untouched master target)) "mandato, sessões e gerações intactos")))
+    (check (= @events (trail)) "trilha final: uma linha por troca aceita e nenhuma das recusas")
+    (check (= [(rule-event master-id "rejected" true false)
+               (rule-event target "rejected" true false)
+               (rule-event master "applied" true true)
+               (rule-event master "applied" false true)
+               (rule-event master "applied" true true)]
+              (mapv #(dissoc % :correlation) (rule-events)))
+           "eventos da regra, na ordem e sem sessão retirada")
+    (check (= master-name (realm-name master)) "o realm master não mudou de nome")
+    (check (= (count @(:seen context)) (count (set @(:seen context)))) "cada pedido teve correlação própria")))
+
+(deftest rename-recency-refuses-only-the-web-rename-and-keeps-the-session
+  (safely #(with-unused-code prove-recency!)))

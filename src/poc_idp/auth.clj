@@ -391,12 +391,13 @@
 ;; --- instalação ---------------------------------------------------------------
 
 (def ^:private rename-refusals
-  {"session_invalid" :session-invalid "forbidden" :forbidden "not_found" :not-found "invalid_request" :invalid-request})
+  {"session_invalid" :session-invalid "forbidden" :forbidden "not_found" :not-found "invalid_request" :invalid-request
+   "reauthentication_required" :reauthentication-required})
 
 (defn rename-realm!
   "Troca o nome de target em nome do titular da instalação, com a sessão dele no realm master. A função revalida sessão,
   mandato, acesso e alvo e grava a auditoria: a recusa volta como estado e é confirmada, e a sessão não é tocada.
-  Devolve {:status :ok :changed boolean} ou {:status :session-invalid, :forbidden, :not-found ou :invalid-request}.
+  Devolve {:status :ok :changed boolean} ou {:status :session-invalid, :forbidden, :not-found, :invalid-request ou :reauthentication-required}.
   Resposta ausente ou desconhecida lança e desfaz."
   [ds master-realm-id target-realm-id new-name token correlation]
   ;; A função recebe o token bruto, obrigatório: sem a forma de sessão não há chamada.

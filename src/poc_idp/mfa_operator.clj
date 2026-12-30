@@ -10,7 +10,7 @@
            [java.util UUID]))
 
 (def purposes {"enrollment" :enrollment "replacement" :replacement})
-(def policy-scopes #{"realm" "master" "installation" "application" "client"})
+(def policy-scopes #{"realm" "master" "installation" "application" "client" "rename_realm"})
 (def policy-requirements {"require" true "relax" false})
 
 ;; Respostas da função do banco que não gravam nada.

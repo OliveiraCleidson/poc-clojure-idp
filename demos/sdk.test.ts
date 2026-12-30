@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
-import { ListRealmUsersCommand, RealmAdminServiceClient, RenameRealmCommand } from "@poc-idp/admin-client";
+import { Forbidden, ListRealmUsersCommand, RealmAdminServiceClient, RenameRealmCommand } from "@poc-idp/admin-client";
 import { client } from "./sdk.ts";
 import { report } from "./sdk.ts";
 
@@ -81,6 +81,35 @@ test("rename vincula origem, master, alvo e credenciais confiáveis sem Authoriz
   assert.equal(headers.origin === "https://idp.example", true);
   assert.equal(headers.cookie === "idp_session_" + masterRealm + "=" + session + "; idp_csrf_" + masterRealm + "=" + csrf, true);
   assert.equal(Object.keys(headers).some(k => k.toLowerCase() === "authorization"), false);
+});
+
+test("rename modela 403 reauthentication_required com correlação e uma chamada", async t => {
+  const correlationId = "00000000-0000-0000-0000-000000000009";
+  let calls = 0;
+  t.mock.method(NodeHttpHandler.prototype, "handle", async function() {
+    calls++;
+    return {
+      response: {
+        statusCode: 403,
+        headers: {
+          "x-amzn-errortype": "Forbidden",
+          "x-correlation-id": correlationId,
+          "content-type": "application/json",
+        },
+        body: Readable.from(["{\"error\":{\"code\":\"reauthentication_required\"}}"]),
+      },
+      output: {},
+    } as any;
+  });
+  const api = client("https://idp.example", masterRealm, authority);
+  await assert.rejects(api.send(renameCommand()), error => {
+    assert.equal(error instanceof Forbidden, true);
+    assert.deepEqual(report(error), {
+      name: "Forbidden", status: 403, correlationId, code: "reauthentication_required",
+    });
+    return true;
+  });
+  assert.equal(calls, 1);
 });
 
 test("rename recusa alvo trocado e CSRF divergente antes do transporte", async t => {

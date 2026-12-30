@@ -41,9 +41,9 @@
         carrier "idp_legacy_carrier_synthetic"
         attempt-v2 "idp_api.consume_oauth_login_attempt_v2(uuid, uuid, bytea, bytea)"
         configured (url-of database (str "options=-c%20idp.runtime_login%3D" login))
-        ;; A árvore sem a V030 e sem a V035, que depende dela: a matriz sobre ela concede V1, V2 e V3, como a
-        ;; instalação anterior ao corte.
-        before-cut (vec (remove #(re-find #"/V0(30|35)__" %) migrations/migrations))]
+        ;; A árvore sem a V030, sem a V035, que depende dela, e sem a V036, que depende da V035: a matriz sobre ela
+        ;; concede V1, V2 e V3, como a instalação anterior ao corte.
+        before-cut (vec (remove #(re-find #"/V0(30|35|36)__" %) migrations/migrations))]
     (with-open [root (d/superuser)]
       (sql! root (str "CREATE ROLE " login " LOGIN PASSWORD '" password "'")
             (str "CREATE ROLE " carrier " NOLOGIN")))

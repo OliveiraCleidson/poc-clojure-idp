@@ -220,6 +220,7 @@
    "prepare_oauth_intent" "prepare_password_recovery" "publish_bound_mfa_session"
    "publish_mfa_session"
    "read_active_assertion_key" "read_oauth_client" "read_oauth_userinfo"
+   "realm_rename_reauthentication_required"
    "redeem_mfa_recovery_code" "redeem_oauth_code" "redeem_oauth_code_core" "redeem_oauth_code_v2" "redeem_oauth_code_v3"
    "redeem_oauth_code_v4" "rehash_password_for_login"
    "rename_realm" "request_password_recovery"
@@ -262,6 +263,7 @@
    "redeem_oauth_code_v4" #{"idp_api_owner" "idp_runtime"}
    "rehash_password_for_login" #{"idp_api_owner" "idp_runtime"}
    "rename_realm" #{"idp_api_owner" "idp_runtime"}
+   "realm_rename_reauthentication_required" #{"idp_api_owner"}
    "open_oauth_intent_v2" #{"idp_api_owner" "idp_runtime"}
    "consume_oauth_login_attempt" #{"idp_api_owner" "idp_runtime"}
    "consume_oauth_login_attempt_v2" #{"idp_api_owner" "idp_runtime"}

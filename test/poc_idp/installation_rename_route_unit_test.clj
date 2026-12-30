@@ -240,11 +240,16 @@
 (deftest refusals-and-failures-are-never-success-and-never-retried
   (doseq [[status expected] [[:session-invalid [401 "unauthenticated"]]
                              [:forbidden [403 "forbidden"]]
+                             [:reauthentication-required [403 "reauthentication_required"]]
                              [:not-found [404 "not_found"]]
                              [:invalid-request [400 "invalid_request"]]]]
     (let [{:keys [response calls] :as result} (send! (request) :answer (fn [] {:status status}))]
       (is (= expected (outcome response)) status)
       (is (= 1 (count calls)) status)
+      (when (= :reauthentication-required status)
+        (holds "correlação HTTP igual à do único envio"
+               (and (= 1 (count calls))
+                    (= (str (last (first calls))) (get-in response [:headers "x-correlation-id"])))))
       (holds "sem cookie e sem valor no log" (silent? result))))
   (let [marker "causa-sintetica-que-nao-sai"
         failures [["sessão sem forma" (ex-info marker {:code :session-invalid}) [401 "unauthenticated"]]
@@ -293,7 +298,7 @@
                 ::master ::target new-name token ::correlation]]
               statements)))
   (doseq [[sql status] [["session_invalid" :session-invalid] ["forbidden" :forbidden] ["not_found" :not-found]
-                        ["invalid_request" :invalid-request]]]
+                        ["invalid_request" :invalid-request] ["reauthentication_required" :reauthentication-required]]]
     (let [{:keys [result committed?]} (adapter {:rename_status sql :name_changed nil} token)]
       (is (= {:status status} result) sql)
       (is (true? committed?) sql)))

@@ -84,7 +84,8 @@ BEGIN
                                        'prepare_oauth_consent_core', 'decide_oauth_consent_core',
                                        'oauth_refresh_policy', 'oauth_authentication_current',
                                        'mfa_enrollment_authorization_required', 'mfa_enrollment_pending', 'mfa_step_valid',
-                                       'lock_realm_creation', 'oauth_target_mfa_required')
+                                       'lock_realm_creation', 'oauth_target_mfa_required',
+                                       'realm_rename_reauthentication_required')
                         THEN ARRAY[]::name[]
                     WHEN v_cut AND p.proname IN ('redeem_oauth_code', 'redeem_oauth_code_v2', 'redeem_oauth_code_v3')
                         THEN ARRAY[]::name[]
@@ -158,6 +159,7 @@ BEGIN
                 ('publish_bound_mfa_session',
                  'uuid, uuid, uuid, bigint, bigint, bigint, bytea, uuid, bytea, uuid'),
                 ('rename_realm', 'uuid, uuid, text, text, uuid'),
+                ('realm_rename_reauthentication_required', 'uuid'),
                 ('lock_realm_creation', ''))
     ),
     allowed(item) AS (

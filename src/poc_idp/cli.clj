@@ -27,7 +27,7 @@
   clojure -M -m poc-idp.cli master revoke <master-uuid>
   clojure -M -m poc-idp.cli master recover <master-uuid> <user-uuid>
   clojure -M -m poc-idp.cli mfa authorize <realm-uuid> <user-uuid> <enrollment|replacement> <arquivo-novo>
-  clojure -M -m poc-idp.cli mfa policy <realm|master|installation|application|client> <uuid> <require|relax>
+  clojure -M -m poc-idp.cli mfa policy <realm|master|installation|application|client|rename_realm> <uuid> <require|relax>
   clojure -M -m poc-idp.cli service create <realm> <app> <escopos>
   clojure -M -m poc-idp.cli service rotate <realm> <service> <arquivo-novo>
   clojure -M -m poc-idp.cli service add-key <realm> <service> <arquivo-jwk-publico>
@@ -79,7 +79,10 @@
   clojure -M -m poc-idp.cli serve
 
 mfa policy recebe o UUID do alvo indicado: realm recebe um realm; master e installation, uma instalação;
-application e client, a própria aplicação ou cliente. As políticas são independentes: master vale para o realm master;
+application e client, a própria aplicação ou cliente; rename_realm, o UUID do realm de origem da master vigente, diferente de master.id.
+rename_realm afeta somente RenameRealm web: com require, além de toda a V034, exige sessão forte criada há menos de cinco minutos;
+o toque não renova essa idade. O comando CLI realm rename é independente desta política. relax só remove o limite de recência e
+nunca enfraquece V034. As políticas são independentes: master vale para o realm master;
 installation vale para todos os realms, inclusive os futuros; application alcança o uso humano OAuth de seus clientes atuais e futuros;
 client afeta só o cliente indicado, não os irmãos. relax desliga só a política indicada: mesmo bem-sucedido, não garante
 login só com senha, não desliga outras causas nem reativa sessões ou concessões invalidadas.
@@ -458,7 +461,7 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
       :mfa-policy-rejected {:code "mfa_policy_rejected" :message "Política recusada; a regra não mudou. Há mais de uma causa possível: confira se o UUID corresponde ao escopo e, para exigir, as condições dele, como realm ativo e conta ou titular ativo com fator confirmado." :exit 4}
       :mfa-policy-not-executed {:code "mfa_policy_error" :message "O banco não executou a política por argumento ou isolamento recusado. Nada foi alterado." :exit 5}
       :mfa-policy-lock-unavailable {:code "mfa_policy_lock_unavailable" :message "O banco não obteve a trava a tempo e a política não foi aplicada. O comando não repete; executar de novo é uma decisão sua." :exit 5}
-      :mfa-policy-unknown {:code "commit_unknown" :message "Sem confirmação da política: a mudança pode ter sido gravada. O comando não repete. Realm, master e installation podem remover sessões; application e client podem invalidar concessões, sem remover sessões. Procure a correlação deste envelope na coluna correlation de idp_installation.login_policy_events e confira escopo, alvo e decisão; sem registro ou com mais de uma leitura possível, o resultado segue desconhecido." :exit 5}
+      :mfa-policy-unknown {:code "commit_unknown" :message "Sem confirmação da política: a mudança pode ter sido gravada. O comando não repete. Realm, master e installation podem remover sessões; rename_realm só altera recência de RenameRealm web e não remove sessões. A CLI realm rename é independente desta regra; application e client podem invalidar concessões, sem remover sessões. Procure a correlação deste envelope na coluna correlation de idp_installation.login_policy_events e confira escopo, alvo e decisão; sem registro ou com mais de uma leitura possível, o resultado segue desconhecido." :exit 5}
       :delivery-not-found {:code "delivery_not_found" :message "Entrega não encontrada no realm." :exit 4}
       :delivery-not-failed {:code "delivery_not_failed" :message "Só uma entrega com falha pode ser reprocessada." :exit 4}
       :delivery-exhausted {:code "delivery_exhausted" :message "Sem tentativas restantes; emita um novo convite." :exit 4}

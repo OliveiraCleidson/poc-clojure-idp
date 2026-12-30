@@ -1,6 +1,6 @@
 # Política de login forte
 
-A V029 permite inscrever o segundo fator de uma conta. A política de login é independente e opcional. Somente um operador SQL pode definir a exigência, por um de cinco escopos.
+A V029 permite inscrever o segundo fator de uma conta. A política de login é independente e opcional, e só um operador SQL a define. São cinco escopos de exigência de fator:
 
 | Escopo | UUID informado | Alcance |
 | --- | --- | --- |
@@ -10,13 +10,15 @@ A V029 permite inscrever o segundo fator de uma conta. A política de login é i
 | `application` | da aplicação | uso humano OAuth dos clientes dela, atuais e futuros |
 | `client` | do cliente | uso humano OAuth só daquele cliente |
 
+Há um sexto escopo, `rename_realm`, que não é de exigência de fator: ele trata da recência do login forte que a renomeação pela web já exige. Veja [login recente para renomear realm](#login-recente-para-renomear-realm).
+
 ```sh
-clojure -M -m poc-idp.cli mfa policy <realm|master|installation|application|client> <uuid> <require|relax>
+clojure -M -m poc-idp.cli mfa policy <realm|master|installation|application|client|rename_realm> <uuid> <require|relax>
 ```
 
 O UUID vai completo. Os de [aplicação](app01-aplicacoes.md) e de [cliente](app03-clientes.md) saem dos comandos deles.
 
-A master precisa existir antes de selecionar `master` ou `installation`. Vínculo ao console ou delegação local não concede essa autoridade. A política de instalação e a política da master usam o mesmo UUID, mas são regras distintas. Ligar ou desligar uma não altera a outra.
+A master precisa existir antes de selecionar `master` ou `installation`. Vínculo ao console ou delegação local não concede essa autoridade. A política de instalação e a política da master usam o mesmo UUID, mas são regras distintas. Ligar ou desligar uma não altera a outra. `rename_realm` também depende da master, mas recebe o UUID do realm de origem dela, não o da instalação.
 
 ## Regra pedida e exigência efetiva
 
@@ -38,6 +40,10 @@ A política de instalação é consultada em cada decisão. Um realm criado depo
 
 O alcance é dinâmico e aditivo. A regra é lida a cada decisão: `application` alcança também o cliente cadastrado depois, e `client` não alcança os irmãos. Se a regra da aplicação ou a do cliente exigir, o destino exige. Relaxar uma não desliga a outra nem as demais causas. Tokens de serviço (M2M) ficam fora.
 
+## Login recente para renomear realm
+
+`rename_realm` (V036) limita só a [renomeação pela web](mandato-instalacao.md#renomear-outro-realm-pela-web-v034). Não entra na soma acima e não muda quem precisa de segundo fator, a validade das sessões, o OAuth, o M2M, a conta local, a inscrição, a recuperação nem a CLI de renomeação. Vem desligada. Ligada, exige sessão forte aberta há menos de 5 minutos, em quantas trocas couberem na janela. O [mandato da instalação](mandato-instalacao.md#login-recente-v036) descreve a recusa, o novo login, as cotas e a ativação.
+
 ## Antes de ativar
 
 ### V033 e migração
@@ -58,6 +64,10 @@ Os escopos `application` e `client` dependem da migração `V035__oauth_target_m
 
 Siga a [ordem de implantação](oauth-intencao.md#implantação-e-reversão). Antes de ativar qualquer regra de aplicação ou cliente, conclua a transição: todos os servidores no binário que usa a V2 da reserva de login e nenhum leitor incompatível em operação. Não execute bootstrap, `migrate` ou matriz anteriores.
 
+### V036 e transição
+
+`rename_realm` depende da migração `V036__realm_rename_reauthentication`. Com o esquema entre a V032 e a V035, o banco recusa o escopo com `22023`; uma CLI anterior o trata como erro de uso. A V036 amplia os escopos aceitos nos eventos sem apagar o histórico, não cria regra nem evento e pode ser reaplicada. Na primeira aplicação, a alteração da tabela de eventos segura uma trava exclusiva até o fim do `migrate`. Siga a [ativação](mandato-instalacao.md#ativação): leitores, SDK e servidores atualizados antes de o operador ligar a regra.
+
 ### Aptidão
 
 A função confere a aptidão no momento do pedido. Só o pedido que passa a exigir depende dela.
@@ -68,12 +78,14 @@ No escopo `installation`, o titular vigente precisa estar ativo, com fator, no r
 
 Nos escopos `application` e `client`, o alvo precisa existir. Alvo inexistente é recusado, também no `relax`. Para passar a exigir, o realm dele precisa estar ativo, com ao menos uma conta ativa com fator confirmado; no realm master, o titular vigente também. É aptidão do realm, não promessa de uso: nada confere se essa conta tem [acesso à aplicação](acesso-direto.md). Confira os acessos antes, ou o destino pode ficar sem quem o use.
 
+No escopo `rename_realm`, o UUID precisa ser o do realm da master vigente, que o operador lê na coluna `realm_id` de `idp_installation.master` (`realm_master_id` na primeira consulta abaixo). Qualquer outro, inclusive o `master.id` (`instalacao`), é recusado com evento, também no `relax`. Para passar a exigir, o realm precisa estar ativo, e o titular vigente, ativo e com fator confirmado.
+
 O operador pode ler o estado de realms e contas, mas não os fatores. A V005 concede `SELECT` em `realms` e `realm_users` ao papel `idp_operator`, e a V028 concede somente as colunas `id`, `realm_id` e `administrator_user_id` da master. A consulta não revela se uma pessoa tem fator, e evento ausente não demonstra estado atual. As consultas abaixo levantam o titular e os realms que entram na conferência.
 
 A fixture usa `idp_admin` como exemplo de operador. Em cada instalação, execute `has_table_privilege(current_user, 'public.realms', 'SELECT')`, `has_table_privilege(current_user, 'public.realm_users', 'SELECT')` e `has_column_privilege(current_user, 'idp_installation.master', 'administrator_user_id', 'SELECT')` sob o login efetivo configurado e confirme que ele alcança `idp_operator`; associação nominal não prova os privilégios efetivos. Não conceda leitura dos fatores.
 
 ```sql
-SELECT m.id AS instalacao, m.administrator_user_id AS titular,
+SELECT m.id AS instalacao, m.realm_id AS realm_master_id, m.administrator_user_id AS titular,
        r.active AS realm_master_ativo, u.active AS titular_ativo
   FROM idp_installation.master m
   JOIN public.realms r ON r.id = m.realm_id
@@ -93,7 +105,7 @@ A segunda consulta mostra onde é preciso haver uma conta apta, não se ela exis
 
 ### Verificador
 
-Confirme que o verificador está em operação e que todas as réplicas recebem a mesma `IDP_MFA_ENCRYPTION_KEY`, conforme o [pool do verificador](segundo-fator.md#pool-do-verificador-implantação-e-recuo). A função de política não confere essas duas condições. Sem o verificador, a interface MFA fica indisponível, contas que exigem fator podem não conseguir entrar e destinos que o exigem só aceitam sessão forte já aberta.
+Confirme que o verificador está em operação e que todas as réplicas recebem a mesma `IDP_MFA_ENCRYPTION_KEY`, conforme o [pool do verificador](segundo-fator.md#pool-do-verificador-implantação-e-recuo). A função de política não confere essas duas condições. Sem o verificador, a interface MFA fica indisponível, contas que exigem fator podem não conseguir entrar e destinos que o exigem só aceitam sessão forte já aberta. Com `rename_realm` ligada, o titular sem verificador também não consegue o login novo e deixa de renomear pela web quando a janela vence.
 
 ## Inscrição e recuperação sem sessão
 
@@ -121,9 +133,11 @@ Em `application` e `client` não há remoção de sessão (`sessions_removed` é
 
 Aprovações de sessão forte continuam. Aprovação cuja sessão já não existe não recebe marca: sem a sessão do digest gravado nela, já não é aceita. Isso não garante unicidade histórica, e reinserir de propósito o mesmo digest não está coberto. JWTs conferidos só pela assinatura, tokens M2M e, na regra de `client`, os clientes irmãos não são afetados.
 
+Em `rename_realm` não há remoção de sessão (`sessions_removed` é 0), marca nem mudança de época ou prazo. Só a renomeação web passa a olhar a idade da sessão.
+
 A operação usa `READ COMMITTED`. Execute cada pedido em uma transação própria e confirme logo, porque as travas duram até o commit. A função devolve à conexão o `lock_timeout` anterior.
 
-Em pedido válido nos escopos `realm`, `master`, `application` e `client`, o banco trava a instalação e depois um realm, também no `relax` e no pedido sem mudança. Cada espera tem teto de 5 segundos, sem ampliar um limite menor da conexão.
+Em pedido válido nos escopos `realm`, `master`, `application`, `client` e `rename_realm`, o banco trava a instalação e depois um realm, também no `relax` e no pedido sem mudança. Cada espera tem teto de 5 segundos, sem ampliar um limite menor da conexão.
 
 No escopo `installation`, todo pedido trava a instalação e só então lê a regra vigente. Apenas o pedido que passa a exigir trava também todos os realms. Nesse caso, logins, provisionamento e outras operações que dependem dessas travas esperam em toda a instalação.
 
@@ -139,7 +153,7 @@ As sessões removidas não revogam JWTs que consumidores verificam apenas pela a
 
 ## Auditoria
 
-A tabela `idp_installation.login_policy_events` registra cada mudança, pedido sem mudança e recusa de negócio (`rejected`) cuja transação seja confirmada. Um erro SQL, como `42501`, `22023`, `25000`, `55P03` ou `53200`, reverte a transação e não deixa evento. A recusa no escopo `installation` não registra qual realm faltou. Em `application` e `client`, `target_id` é o UUID do alvo.
+A tabela `idp_installation.login_policy_events` registra cada mudança, pedido sem mudança e recusa de negócio (`rejected`) cuja transação seja confirmada. Um erro SQL, como `42501`, `22023`, `25000`, `55P03` ou `53200`, reverte a transação e não deixa evento. A recusa no escopo `installation` não registra qual realm faltou. Em `application` e `client`, `target_id` é o UUID do alvo; em `rename_realm`, o do realm de origem. Uma renomeação recusada por login recente não grava evento aqui nem na trilha de nomes.
 
 O operador SQL pode consultar somente as colunas de auditoria concedidas, filtrando pela correlação informada no comando. Não use escrita direta na tabela.
 
@@ -155,7 +169,7 @@ Nenhuma linha não prova que a solicitação não chegou ao banco, pois uma tran
 
 ## Recuo
 
-O recuo é por ajuste de política. O operador desativa a exigência pelo mesmo escopo e UUID, sem trocar o servidor nem o esquema. Relaxar não depende de aptidão nem de titular apto. Ele remove só a causa daquela política. Fator confirmado, titular vigente e as demais políticas continuam valendo. Em `application` e `client`, relaxar libera a exigência, mas não retira as marcas.
+O recuo é por ajuste de política. O operador desativa a exigência pelo mesmo escopo e UUID, sem trocar o servidor nem o esquema. Relaxar não depende de aptidão nem de titular apto. Ele remove só a causa daquela política. Fator confirmado, titular vigente e as demais políticas continuam valendo. Em `application` e `client`, relaxar libera a exigência, mas não retira as marcas. Em `rename_realm`, retira só o limite de idade da sessão: tudo o que a renomeação exigia na V034 continua.
 
 O relaxamento não reativa sessões encerradas, nem as concessões e os refresh tokens que dependiam delas. A remoção do `EXECUTE` do operador para `set_mfa_login_policy` impede a administração normal. A V028 recusa um grant inesperado da função. Não edite o estado configurado diretamente.
 

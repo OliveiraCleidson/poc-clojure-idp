@@ -394,8 +394,8 @@ BEGIN
         RAISE EXCEPTION 'grants: núcleo do resgate: EXECUTE além do dono: %', v_wrong USING ERRCODE = '42501';
     END IF;
 
-    -- V021: os núcleos da preparação e da decisão são só do dono, na mesma regra do núcleo do resgate. O predicado
-    -- do MFA do alvo (V035) também.
+    -- V021: os núcleos da preparação e da decisão são só do dono, na mesma regra do núcleo do resgate. Os predicados
+    -- do MFA do alvo (V035) e do login recente para renomear realm (V036) também.
     SELECT string_agg(DISTINCT s.name, ', ') INTO v_wrong
       FROM (SELECT p.proname || ' para ' || COALESCE(r.rolname::text, 'PUBLIC') AS name
               FROM pg_proc p
@@ -403,7 +403,8 @@ BEGIN
               LEFT JOIN pg_roles r ON r.oid = a.grantee
              WHERE p.pronamespace = to_regnamespace('idp_api')
                AND p.proname IN ('prepare_oauth_consent_core', 'decide_oauth_consent_core',
-                                 'oauth_authentication_current', 'oauth_target_mfa_required')
+                                 'oauth_authentication_current', 'oauth_target_mfa_required',
+                                 'realm_rename_reauthentication_required')
                AND a.grantee <> p.proowner
              UNION ALL
             SELECT p.proname || ' para ' || r.rolname::text
@@ -411,7 +412,8 @@ BEGIN
               JOIN pg_roles r ON pg_has_role(r.oid, p.proowner, 'MEMBER')
              WHERE p.pronamespace = to_regnamespace('idp_api')
                AND p.proname IN ('prepare_oauth_consent_core', 'decide_oauth_consent_core',
-                                 'oauth_authentication_current', 'oauth_target_mfa_required')
+                                 'oauth_authentication_current', 'oauth_target_mfa_required',
+                                 'realm_rename_reauthentication_required')
                AND r.oid <> p.proowner AND NOT r.rolsuper AND r.rolname <> 'idp_migrator') AS s;
     IF v_wrong IS NOT NULL THEN
         RAISE EXCEPTION 'grants: núcleo do consentimento: EXECUTE além do dono: %', v_wrong USING ERRCODE = '42501';

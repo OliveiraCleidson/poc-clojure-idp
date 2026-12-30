@@ -248,7 +248,9 @@
                                                         ["application" "require" true true 0]
                                                         ["application" "relax" false false 0]
                                                         ["client" "require" true true 0]
-                                                        ["client" "relax" false false 0]]]
+                                                        ["client" "relax" false false 0]
+                                                        ["rename_realm" "require" true true 0]
+                                                        ["rename_realm" "relax" false false 0]]]
     (testing (str scope " " requirement)
       (let [journal (atom [])
             output (with-out-str
@@ -272,7 +274,7 @@
                 "policy_required" required "policy_changed" changed "sessions_removed" removed}
                (get published "data"))))))
   (testing "UUID completo em caixa alta vai como o mesmo alvo, em cada escopo"
-    (doseq [scope ["realm" "master" "installation" "application" "client"]]
+    (doseq [scope ["realm" "master" "installation" "application" "client" "rename_realm"]]
       (let [journal (atom [])]
         (run-policy journal (row "applied" true 0)
                     #(cli/execute ["mfa" "policy" scope (str/upper-case (str realm)) "require"]))

@@ -32,6 +32,7 @@
    :session-invalid [401 "unauthenticated"]
    :rejected [403 "request_rejected"]
    :forbidden [403 "forbidden"]
+   :reauthentication-required [403 "reauthentication_required"]
    :not-found [404 "not_found"]
    :unavailable [503 "unavailable"]})
 
