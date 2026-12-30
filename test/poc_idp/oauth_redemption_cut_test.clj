@@ -39,9 +39,11 @@
         login "idp_web_cut"
         password "synthetic-web-cut-only"
         carrier "idp_legacy_carrier_synthetic"
+        attempt-v2 "idp_api.consume_oauth_login_attempt_v2(uuid, uuid, bytea, bytea)"
         configured (url-of database (str "options=-c%20idp.runtime_login%3D" login))
-        ;; A árvore sem a V030: a matriz sobre ela concede V1, V2 e V3, como a instalação anterior ao corte.
-        before-cut (vec (remove #(str/includes? % "/V030__") migrations/migrations))]
+        ;; A árvore sem a V030 e sem a V035, que depende dela: a matriz sobre ela concede V1, V2 e V3, como a
+        ;; instalação anterior ao corte.
+        before-cut (vec (remove #(re-find #"/V0(30|35)__" %) migrations/migrations))]
     (with-open [root (d/superuser)]
       (sql! root (str "CREATE ROLE " login " LOGIN PASSWORD '" password "'")
             (str "CREATE ROLE " carrier " NOLOGIN")))
@@ -56,7 +58,7 @@
             (with-redefs [migrations/migrations before-cut]
               (install! root database login))
             (testing "transição: o migrate que instala a V4 retira as três do login antes de qualquer matriz"
-              (is (not= before-cut migrations/migrations) "exige a V030")
+              (is (some #(str/includes? % "/V030__") migrations/migrations) "exige a V030")
               (is (every? #(executes? root login %) legacy-redemption) "base com as concessões antigas")
               ;; V028, quando a árvore a tiver: desde o primeiro migrate o predicado é só do login configurado.
               (when (:present (first (d/query root "SELECT to_regprocedure(?::text) IS NOT NULL AS present"
@@ -66,8 +68,10 @@
               (is (migrate! database configured))
               (closed)
               (is (false? (executes? root login redemption-entry)) "a V4 é concedida só pela matriz")
+              (is (false? (executes? root login attempt-v2)) "a V2 da tentativa é concedida só pela matriz")
               (matrix)
-              (is (executes? root login redemption-entry)))
+              (is (executes? root login redemption-entry))
+              (is (executes? root login attempt-v2)))
             (testing "reaplicar bootstrap, migrate e matriz não reabre"
               (bootstrap! database login)
               (is (migrate! database configured))

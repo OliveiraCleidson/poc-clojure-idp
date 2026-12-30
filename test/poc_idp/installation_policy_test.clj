@@ -22,7 +22,8 @@
             [poc-idp.migrations :as migrations]
             [poc-idp.oauth-redemption-test :as redemption]
             [poc-idp.realms :as realms]
-            [poc-idp.server :as server])
+            [poc-idp.server :as server]
+            [poc-idp.target-policy-oauth :as target])
   (:import [java.util UUID]
            [org.postgresql.util PSQLException]))
 
@@ -303,3 +304,6 @@
 
 (deftest installation-tightening-serializes-refresh-and-code-redemption
   (safely #(with-exclusive-database oauth/check-grants!)))
+
+(deftest application-and-client-requirements-reach-silent-consent-code-and-refresh
+  (safely #(with-exclusive-database target/check-target!)))

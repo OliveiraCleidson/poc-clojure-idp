@@ -36,7 +36,8 @@
                  "migrations/V031__assertion_service_access.sql"
                  "migrations/V032__mfa_login_policy.sql"
                  "migrations/V033__installation_mfa_policy.sql"
-                 "migrations/V034__realm_rename.sql"])
+                 "migrations/V034__realm_rename.sql"
+                 "migrations/V035__oauth_target_mfa.sql"])
 
 ;; A fronteira da V006, sem cópia: repetida depois de todas as migrações, confere os objetos recém-criados
 ;; antes do commit.

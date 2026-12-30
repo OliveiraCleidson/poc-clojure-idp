@@ -101,23 +101,23 @@
       (stage :consent consent-fields proof consent))))
 
 (defn- login-hooks
-  "O que vincula a sessão à tentativa reservada: {} quando o pedido não exige autenticação própria, e nil quando a
-  reserva não permite decidir, o que impede o login. Sem código o vínculo entra na transação que cria a sessão; com
-  código, no comando que a publica."
-  [realm-id intent-id {:keys [attempt cookie-hash] :as reservation} code]
-  (cond
-    (not (contains? reservation :attempt)) nil
-    (nil? attempt) {}
-    (not (and (uuid? attempt) (bytes? cookie-hash) (= 32 (alength ^bytes cookie-hash)))) nil
-    (auth/code-sent? code) {:mfa-binding {:intent-id intent-id :cookie-hash cookie-hash :attempt attempt}}
-    :else {:bind! (fn [tx session-hash]
-                    (intent/bind-login-session! tx realm-id intent-id cookie-hash attempt session-hash))}))
+  "O que vincula a sessão à tentativa reservada. nil impede o login antes de a senha ser conferida: tentativa, digest ou
+  exigência de segundo fator ilegíveis na reserva, ou fator exigido e código ausente ou vazio. Sem código o vínculo entra
+  na transação que cria a sessão; com código, no comando que a publica."
+  [realm-id intent-id {:keys [attempt cookie-hash target-mfa-required?]} code]
+  (when (and (uuid? attempt) (bytes? cookie-hash) (= 32 (alength ^bytes cookie-hash)) (boolean? target-mfa-required?))
+    (cond
+      (auth/code-sent? code) {:mfa-binding {:intent-id intent-id :cookie-hash cookie-hash :attempt attempt}}
+      (not target-mfa-required?) {:bind! (fn [tx session-hash]
+                                           (intent/bind-login-session! tx realm-id intent-id cookie-hash attempt
+                                                                       session-hash))})))
 
 (defn login!
   "Gasta a prova de login, confirma e só então confere a senha, fora da trava do realm. Devolve {:outcome :session
   :session token} para a rota gravar e voltar a show!, ou :local. A prova não vale de novo, também com senha errada.
-  factor traz :code, :verifier e :clock de auth/login-session!. Quando o pedido exige autenticação própria, a sessão só
-  existe se for vinculada a ele ao ser criada: uma tentativa posterior supera esta. Zera a senha em qualquer resultado."
+  factor traz :code, :verifier e :clock de auth/login-session!. A sessão só existe se for vinculada ao pedido ao ser
+  criada: uma tentativa posterior supera esta. Destino que exige segundo fator, sem código, recebe :local antes de a
+  senha ser conferida. Zera a senha em qualquer resultado."
   ([ds realm-id browser email password]
    (login! ds realm-id browser email password (UUID/randomUUID)))
   ([ds realm-id browser email password correlation]

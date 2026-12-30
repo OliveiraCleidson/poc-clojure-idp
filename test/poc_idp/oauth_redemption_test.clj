@@ -57,24 +57,31 @@
     (access/grant! admin-ds realm (str app) (str user-id))
     fx))
 
+(defn- opened!
+  "Intenção aberta sem controles: o navegador, o código que a aprovação gravará e o que o cliente enviará."
+  [runtime-ds {:keys [realm-id app client api session]} overrides]
+  (let [request (merge {:client-id client :redirect-uri redirect :state "estado-sintetico" :openid? false :nonce nil
+                        :code-challenge challenge :scopes #{"cursos:ler"}}
+                       overrides)
+        browser {:cookie (secret) :proof (secret) :session session}
+        {:keys [intent-id]} (intent/open! runtime-ds realm-id (:cookie browser) request
+                                          {:client {:application_id app} :resource {:id api}})
+        code (secret)]
+    {:browser (assoc browser :intent-id intent-id)
+     :code code
+     :issued {:intent-id intent-id
+              :grant {:client-id client :redirect-uri redirect :code code :code-verifier verifier :resource nil}}}))
+
 (defn- issue!
   "Código aprovado pelo caminho da V017 e o que o cliente enviará para trocá-lo."
   ([runtime-ds fx] (issue! runtime-ds fx {}))
-  ([runtime-ds {:keys [realm-id app client api session]} overrides]
-   (let [request (merge {:client-id client :redirect-uri redirect :state "estado-sintetico" :openid? false :nonce nil
-                         :code-challenge challenge :scopes #{"cursos:ler"}}
-                        overrides)
-         browser {:cookie (secret) :proof (secret) :session session}
-         {:keys [intent-id]} (intent/open! runtime-ds realm-id (:cookie browser) request
-                                           {:client {:application_id app} :resource {:id api}})
-         browser (assoc browser :intent-id intent-id)
-         code (secret)]
+  ([runtime-ds {:keys [realm-id] :as fx} overrides]
+   (let [{:keys [browser code issued]} (opened! runtime-ds fx overrides)]
      (check "consentimento preparado" (= :ok (:status (intent/prepare-consent! runtime-ds realm-id browser))))
      (check "código aprovado"
             (= :approved (:status (jdbc/with-transaction [tx runtime-ds {:isolation :read-committed}]
                                     (intent/approve! tx realm-id browser code)))))
-     {:intent-id intent-id
-      :grant {:client-id client :redirect-uri redirect :code code :code-verifier verifier :resource nil}})))
+     issued)))
 
 (defn- redeem
   "Troca confirmada numa transação própria do caso de uso, por datasource ou conexão."
@@ -89,6 +96,29 @@
   (try (f)
        (catch SQLException exception
          (throw (ex-info (str "preparo recusado pelo banco: " label " (SQLSTATE " (.getSQLState exception) ")") {})))))
+
+(defn- issue-v017!
+  "Como issue!, com preparo e decisão pelas assinaturas SQL da V017: na base revertida, o consentimento _v2 ainda
+  confere a autenticação lendo o fator, que o dono da API já não lê."
+  [runtime-ds {:keys [realm-id] :as fx}]
+  (let [{:keys [browser code issued]} (opened! runtime-ds fx {})
+        {:keys [intent-id cookie proof session]} browser
+        [cookie-hash proof-hash session-hash] (map it/token-hash [cookie proof session])]
+    (check "consentimento preparado pela V017"
+           (= ["ok"]
+              (mapv :intent_status
+                    (guarded "preparo da V017"
+                             #(d/query runtime-ds (str "SELECT intent_status FROM idp_api.prepare_oauth_intent("
+                                                       "?::uuid, ?::uuid, ?::bytea, ?::bytea, ?::bytea)")
+                                       realm-id intent-id cookie-hash proof-hash session-hash)))))
+    (check "código aprovado pela V017"
+           (= ["approved"]
+              (mapv :decision_status
+                    (guarded "decisão da V017"
+                             #(d/query runtime-ds (str "SELECT decision_status FROM idp_api.decide_oauth_intent("
+                                                       "?::uuid, ?::uuid, ?::bytea, ?::bytea, ?::bytea, TRUE, ?::bytea)")
+                                       realm-id intent-id cookie-hash proof-hash session-hash (it/token-hash code))))))
+    issued))
 
 (defn- redemptions
   "Resgates do realm: intenção e se foi revogado, com o instante da revogação."
@@ -658,7 +688,7 @@
              (matrix)
              (is (= [{:gone true}]
                     (d/query root "SELECT to_regclass('public.oauth_redemptions') IS NULL AND to_regclass('public.oauth_grant_revocations') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname IN ('redeem_oauth_code', 'oauth_grant_eligible', 'list_oauth_grants', 'revoke_oauth_grant')) AND NOT has_column_privilege('idp_api_owner', 'public.oauth_consents', 'code_hash', 'SELECT') AND NOT has_column_privilege('idp_api_owner', 'public.oauth_intents', 'nonce', 'SELECT') AND to_regclass('public.oauth_refresh_generations') IS NULL AND to_regclass('public.oauth_refresh_generations_live_unique') IS NULL AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname IN ('oauth_refresh_policy', 'redeem_oauth_code_v3', 'rotate_oauth_refresh')) AS gone")))
-             (let [{:keys [grant]} (issue! runtime-ds fx)]
+             (let [{:keys [grant]} (issue-v017! runtime-ds fx)]
                (is (:applied (migrate)))
                (matrix)
                (check "catálogo" (= installed (catalog)))

@@ -244,7 +244,11 @@
                                                         ["realm" "relax" false true 0]
                                                         ["master" "relax" false false 0]
                                                         ["installation" "require" true true 3]
-                                                        ["installation" "relax" false true 0]]]
+                                                        ["installation" "relax" false true 0]
+                                                        ["application" "require" true true 0]
+                                                        ["application" "relax" false false 0]
+                                                        ["client" "require" true true 0]
+                                                        ["client" "relax" false false 0]]]
     (testing (str scope " " requirement)
       (let [journal (atom [])
             output (with-out-str
@@ -268,7 +272,7 @@
                 "policy_required" required "policy_changed" changed "sessions_removed" removed}
                (get published "data"))))))
   (testing "UUID completo em caixa alta vai como o mesmo alvo, em cada escopo"
-    (doseq [scope ["realm" "master" "installation"]]
+    (doseq [scope ["realm" "master" "installation" "application" "client"]]
       (let [journal (atom [])]
         (run-policy journal (row "applied" true 0)
                     #(cli/execute ["mfa" "policy" scope (str/upper-case (str realm)) "require"]))
@@ -291,7 +295,13 @@
                             [["mfa" "policy" "master" "1-1-1-1-1" "relax"] :invalid-uuid]
                             [["mfa" "policy" "installation" "1-1-1-1-1" "require"] :invalid-uuid]
                             [["mfa" "policy" "installation" "1-1-1-1-1" "relax"] :invalid-uuid]
-                            [["mfa" "policy" "realm" (subs (str realm) 0 35) "require"] :invalid-uuid]]]
+                            [["mfa" "policy" "application" "1-1-1-1-1" "require"] :invalid-uuid]
+                            [["mfa" "policy" "application" "1-1-1-1-1" "relax"] :invalid-uuid]
+                            [["mfa" "policy" "client" "1-1-1-1-1" "require"] :invalid-uuid]
+                            [["mfa" "policy" "client" "1-1-1-1-1" "relax"] :invalid-uuid]
+                            [["mfa" "policy" "realm" (subs (str realm) 0 35) "require"] :invalid-uuid]
+                            [["mfa" "policy" "application" (subs (str realm) 0 35) "require"] :invalid-uuid]
+                            [["mfa" "policy" "client" (subs (str realm) 0 35) "relax"] :invalid-uuid]]]
     (let [journal (atom [])]
       (is (= code (:code (ex-data (run-policy journal (row "applied" true 0) #(failure arguments)))))
           (str/join " " arguments))
@@ -336,6 +346,15 @@
           message (get-in (failure-report refused) [:values "error" "message"])]
       (is (str/includes? message "a regra não mudou"))
       (is (not (re-find #"(?i)nada foi" message)))))
+  (testing "incerteza descreve efeitos possíveis sem afirmar efetivação"
+    (let [journal (atom [])
+          refused (run-policy journal (constantly nil) #(failure (policy "application" "require")))
+          message (get-in (failure-report refused) [:values "error" "message"])]
+      (is (= 1 (count (statements journal))))
+      (is (str/includes? message "Realm, master e installation podem remover sessões"))
+      (is (str/includes? message "application e client podem invalidar concessões, sem remover sessões"))
+      (is (str/includes? message "O comando não repete"))
+      (is (str/includes? message "idp_installation.login_policy_events"))))
   (testing "operador recusado na conexão não chega à chamada"
     (let [journal (atom [])
           refused (run-policy journal (row "applied" true 0)

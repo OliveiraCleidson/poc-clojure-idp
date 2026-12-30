@@ -1,6 +1,6 @@
 # Acesso direto de conta a aplicação
 
-O operador concede, consulta e revoga o acesso de uma conta a uma aplicação do mesmo realm. Vale para a aplicação inteira, independente de cliente. Usa as mesmas variáveis e a mesma role `idp_operator` dos comandos [`app`](app01-aplicacoes.md). Ainda não há OAuth: nada consulta esse acesso para autenticar ou emitir. A conta também pode receber o acesso aceitando um [convite](convite.md).
+O operador concede, consulta e revoga o acesso de uma conta a uma aplicação do mesmo realm. Vale para a aplicação inteira, independente de cliente. Usa as mesmas variáveis e a mesma role `idp_operator` dos comandos [`app`](app01-aplicacoes.md). O fluxo de [código do OAuth](oauth-intencao.md) consulta esse acesso: sem ele a conta não consente nem decide. Revogar também faz o resgate do código, o refresh, a introspecção e o UserInfo recusarem o que foi aprovado antes, mesmo que o acesso seja concedido de novo. Um JWT conferido só pela assinatura vale até `exp`, e tokens de serviço não consultam esse acesso. A [exigência de segundo fator](politica-login-forte.md#exigência-por-aplicação-ou-cliente) do destino soma-se a ele: o acesso não a dispensa, e ela não concede acesso. A conta também pode receber o acesso aceitando um [convite](convite.md).
 
 ```sh
 clojure -M -m poc-idp.cli migrate   # variáveis de migration; aplica a V009
@@ -13,7 +13,7 @@ clojure -M -m poc-idp.cli access revoke '<realm-uuid>' '<app-uuid>' '<user-uuid>
 
 ## Vínculo e acesso efetivo
 
-`granted` é o vínculo registrado. `effective` é o vínculo com conta ativa e realm ativo, e é o que uma etapa futura deve consultar.
+`granted` é o vínculo registrado. `effective` é o vínculo com conta ativa e realm ativo, a condição de acesso que o OAuth exige.
 
 | Situação | `grant` | `revoke` | `get` |
 | --- | --- | --- | --- |
@@ -37,4 +37,4 @@ A V009 cria só `application_access_events`, que recebe apenas `INSERT`: o vínc
 
 ## Implantação e reversão
 
-Aplique a V009 antes de usar os comandos; sem ela eles respondem `database_schema_error`. Para reverter, volte o código: a tabela fica sem uso e não afeta a versão anterior. Com a V010 já aplicada há antes um passo do DBA, descrito em [convite](convite.md#implantação-e-reversão).
+Aplique a V009 antes de usar os comandos; sem ela eles respondem `database_schema_error`. O OAuth depende dessa tabela: o recuo atual segue só a [implantação do OAuth](oauth-intencao.md#implantação-e-reversão), preservando esquema e privilégios.

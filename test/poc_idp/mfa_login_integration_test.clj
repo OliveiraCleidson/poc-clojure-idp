@@ -213,26 +213,29 @@
     client))
 
 (defn- open-request!
-  "GET /authorize com prompt=login. Devolve o caminho, o id e o cookie do pedido."
-  [app {:keys [realm-id]} client]
-  (let [response (get! app (str "/realms/" realm-id "/authorize") nil
-                       (url-encoded {"response_type" "code" "client_id" client "redirect_uri" redirect
-                                     "state" "estado-sintetico" "nonce" "nonce-sintetico" "resource" audience
-                                     "scope" "openid pedidos:ler" "prompt" "login"
-                                     "code_challenge" challenge "code_challenge_method" "S256"}))
-        path (str (get-in response [:headers "location"]))
-        intent-id (second (re-matches (re-pattern (str "/realms/" realm-id "/authorize/([0-9a-f-]{36})")) path))
-        cookie (cookie-value response "idp_oauth")]
-    (holds (and (= 303 (:status response)) (some? intent-id) (some? cookie)))
-    {:path path :intent-id (UUID/fromString intent-id) :cookie (str "idp_oauth=" cookie)}))
+  "GET /authorize; por padrão mantém a preferência login dos testes existentes."
+  ([app account client] (open-request! app account client {"prompt" "login"}))
+  ([app {:keys [realm-id]} client controls]
+   (let [response (get! app (str "/realms/" realm-id "/authorize") nil
+                        (url-encoded (merge {"response_type" "code" "client_id" client "redirect_uri" redirect
+                                             "state" "estado-sintetico" "nonce" "nonce-sintetico" "resource" audience
+                                             "scope" "openid pedidos:ler" "code_challenge" challenge
+                                             "code_challenge_method" "S256"}
+                                            controls)))
+         path (str (get-in response [:headers "location"]))
+         intent-id (second (re-matches (re-pattern (str "/realms/" realm-id "/authorize/([0-9a-f-]{36})")) path))
+         cookie (cookie-value response "idp_oauth")]
+     (holds (and (= 303 (:status response)) (some? intent-id) (some? cookie)))
+     {:path path :intent-id (UUID/fromString intent-id) :cookie (str "idp_oauth=" cookie)})))
 
 (defn- request-login!
-  "GET da tela do pedido e POST do formulário dela, com a prova que ela entregou."
+  "GET da tela do pedido e POST do formulário dela, com a prova que ela entregou e TOTP opcional."
   [app {:keys [email password]} {:keys [path cookie]} code]
   (let [screen (get! app path cookie)
-        proof (hidden screen "proof")]
+        proof (hidden screen "proof")
+        fields (cond-> {"email" email "password" password "proof" proof} code (assoc "totp" code))]
     (holds (and (= 200 (:status screen)) (some? proof)))
-    (post! app (str path "/login") cookie {"email" email "password" password "proof" proof "totp" code})))
+    (post! app (str path "/login") cookie fields)))
 
 (defn- controls [{:keys [intent-id]}]
   (first (it/independent-query
@@ -605,7 +608,7 @@
                             (get it/grants-without-membership "IDP_ADMIN_DATABASE_USER")
                             (get it/grants-without-membership "IDP_ADMIN_DATABASE_PASSWORD"))]
         (is (= "42501" (delegation/sql-state #(set-policy! outsider "realm" realm-id true)))))
-      (is (= "22023" (delegation/sql-state #(set-policy! admin "client" realm-id true))))
+      (is (= "22023" (delegation/sql-state #(set-policy! admin "global" realm-id true))))
       (is (= "22023" (delegation/sql-state #(set-policy! admin "realm" realm-id nil))))
       (is (= "25000" (delegation/sql-state
                       #(jdbc/with-transaction [tx admin {:isolation :repeatable-read}]
@@ -664,3 +667,100 @@
 
 (deftest a-realm-login-policy-removes-weak-sessions-and-holds-concurrent-issuance
   (safely #(with-stack realm-policy!)))
+
+;; V035: política de segundo fator do cliente entre a reserva OIDC e a publicação.
+
+(deftest client-mfa-policy-race-rejects-password-session-and-keeps-enrollment-authority
+  (safely
+   #(with-stack
+      (fn [admin runtime verifier]
+        (let [strong (account! admin "Titular apto para MFA de cliente")
+              {:keys [realm-id]} strong
+              plain (member! admin realm-id "sem-fator")
+              {:keys [clock]} (enrolled! admin runtime verifier strong)
+              client-id (oidc-client! admin plain)
+              client-uuid (UUID/fromString client-id)
+              app (server/handler runtime origin true nil nil nil verifier clock)
+              authorization (:authorization (enrollment/authorize! admin realm-id (:user-id plain)
+                                                                   :enrollment (UUID/randomUUID)))
+              prior (set-policy! admin "client" client-uuid false)
+              policy-result (atom nil)
+              authenticated? (atom false)
+              reserved-before-policy (atom nil)
+              charged-before-policy (atom nil)
+              bindings (atom [])
+              authenticate! auth/authenticate-result!
+              bind! intent/bind-login-session!
+              request (open-request! app plain client-id {})
+              attempts-row (fn []
+                             (first (it/independent-query
+                                     (str "SELECT attempts, window_started_at FROM login_attempts "
+                                          "WHERE realm_id = ? AND email = ?")
+                                     realm-id (:email plain))))
+              reply (with-redefs [auth/authenticate-result!
+                                  (fn [& args]
+                                    (let [result (apply authenticate! args)]
+                                      (when (= :authenticated (:outcome result))
+                                        (reset! authenticated? true)
+                                        (reset! reserved-before-policy (controls request))
+                                        (reset! charged-before-policy (attempts-row))
+                                        (with-open [operator (delegation/connect "ADMIN")]
+                                          (reset! policy-result
+                                                  (set-policy! operator "client" client-uuid true))))
+                                      result))
+                                  intent/bind-login-session!
+                                  (fn [& args]
+                                    (let [bound (apply bind! args)]
+                                      (swap! bindings conj bound)
+                                      bound))]
+                      (request-login! app plain request nil))
+              after-first (attempts-row)
+              first-control (controls request)
+              local-message "A solicitação não pôde ser validada. Atualize a página e tente novamente."]
+          (is (= (answer "applied" false 0) prior))
+          (holds @authenticated?)
+          (holds (and (uuid? (:attempt_id @reserved-before-policy))
+                      (= (:attempt_id @reserved-before-policy) (:attempt_id first-control))))
+          (holds (= 1 (:attempts @charged-before-policy)))
+          (holds (some? (:window_started_at @charged-before-policy)))
+          (is (= (answer "applied" true 0) @policy-result))
+          (is (= [false] @bindings) "o bind original recusou uma vez")
+          (is (= 200 (:status reply)))
+          (holds (str/includes? (str (:body reply)) local-message))
+          (holds (and (nil? (get-in reply [:headers "location"]))
+                      (nil? (get-in reply [:headers "set-cookie"]))))
+          (is (= 0 (count (mfa/sessions plain))))
+          (holds (= @charged-before-policy after-first))
+
+          (testing "política ativa consome prova fresca com UUID novo, sem nova cobrança"
+            (let [screen (get! app (:path request) (:cookie request))
+                  second-proof (hidden screen "proof")
+                  second-reply (post! app (str (:path request) "/login") (:cookie request)
+                                      {"email" (:email plain) "password" (:password plain) "proof" second-proof})
+                  second-control (controls request)
+                  after-second (attempts-row)
+                  replay (post! app (str (:path request) "/login") (:cookie request)
+                                {"email" (:email plain) "password" (:password plain) "proof" second-proof})]
+              (holds (some? second-proof))
+              (holds (and (uuid? (:attempt_id second-control))
+                          (not= (:attempt_id first-control) (:attempt_id second-control))
+                          (nil? (:session second-control))))
+              (is (= 200 (:status second-reply)))
+              (holds (str/includes? (str (:body second-reply)) local-message))
+              (holds (and (nil? (get-in second-reply [:headers "location"]))
+                          (nil? (get-in second-reply [:headers "set-cookie"]))))
+              (is (= 0 (count (mfa/sessions plain))))
+              (holds (= after-first after-second))
+              (is (= 200 (:status replay)))
+              (holds (str/includes? (str (:body replay)) local-message))
+              (holds (and (nil? (get-in replay [:headers "location"]))
+                          (nil? (get-in replay [:headers "set-cookie"]))))
+              (holds (= second-control (controls request)))
+              (holds (= after-second (attempts-row)))
+              (is (= 0 (count (mfa/sessions plain)))))
+
+            (testing "a autorização anterior ainda permite a primeira inscrição"
+              (let [result (confirmed-factor! runtime verifier plain authorization)]
+                (holds (and (uuid? (:credential result)) (integer? (:step result))))
+                (holds (some? (:factor (mfa-state plain))))
+                (holds (= 0 (count (mfa/sessions plain))))))))))))

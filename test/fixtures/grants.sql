@@ -170,6 +170,11 @@ BEGIN
             idp_api.check_oauth_silent(uuid, uuid, uuid, uuid, text, text[], bytea, integer) TO idp_runtime;
     END IF;
 
+    -- V035: a entrada V2 da tentativa informa o MFA do alvo; a V1 segue concedida na transição.
+    IF to_regprocedure('idp_api.consume_oauth_login_attempt_v2(uuid, uuid, bytea, bytea)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION idp_api.consume_oauth_login_attempt_v2(uuid, uuid, bytea, bytea) TO idp_runtime;
+    END IF;
+
     -- V022: a web resgata com refresh e rotaciona somente pelas funções; a política fica com o dono.
     IF to_regprocedure('idp_api.rotate_oauth_refresh(uuid, uuid, bytea, bytea, bytea, text, text[], uuid)')
        IS NOT NULL THEN
@@ -360,7 +365,7 @@ BEGIN
                          'introspect_oauth_access', 'read_oauth_userinfo', 'redeem_oauth_code_v4',
                          'issue_service_access', 'manage_application', 'read_active_assertion_key',
                          'open_oauth_intent_v2', 'consume_oauth_login_attempt', 'bind_oauth_login_session',
-                         'check_oauth_silent', 'rename_realm')
+                         'check_oauth_silent', 'rename_realm', 'consume_oauth_login_attempt_v2')
        AND NOT r.rolsuper AND r.rolname <> 'idp_migrator'
        AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
             OR EXISTS (SELECT 1 FROM pg_roles g
@@ -389,7 +394,8 @@ BEGIN
         RAISE EXCEPTION 'grants: núcleo do resgate: EXECUTE além do dono: %', v_wrong USING ERRCODE = '42501';
     END IF;
 
-    -- V021: os núcleos da preparação e da decisão são só do dono, na mesma regra do núcleo do resgate.
+    -- V021: os núcleos da preparação e da decisão são só do dono, na mesma regra do núcleo do resgate. O predicado
+    -- do MFA do alvo (V035) também.
     SELECT string_agg(DISTINCT s.name, ', ') INTO v_wrong
       FROM (SELECT p.proname || ' para ' || COALESCE(r.rolname::text, 'PUBLIC') AS name
               FROM pg_proc p
@@ -397,7 +403,7 @@ BEGIN
               LEFT JOIN pg_roles r ON r.oid = a.grantee
              WHERE p.pronamespace = to_regnamespace('idp_api')
                AND p.proname IN ('prepare_oauth_consent_core', 'decide_oauth_consent_core',
-                                 'oauth_authentication_current')
+                                 'oauth_authentication_current', 'oauth_target_mfa_required')
                AND a.grantee <> p.proowner
              UNION ALL
             SELECT p.proname || ' para ' || r.rolname::text
@@ -405,7 +411,7 @@ BEGIN
               JOIN pg_roles r ON pg_has_role(r.oid, p.proowner, 'MEMBER')
              WHERE p.pronamespace = to_regnamespace('idp_api')
                AND p.proname IN ('prepare_oauth_consent_core', 'decide_oauth_consent_core',
-                                 'oauth_authentication_current')
+                                 'oauth_authentication_current', 'oauth_target_mfa_required')
                AND r.oid <> p.proowner AND NOT r.rolsuper AND r.rolname <> 'idp_migrator') AS s;
     IF v_wrong IS NOT NULL THEN
         RAISE EXCEPTION 'grants: núcleo do consentimento: EXECUTE além do dono: %', v_wrong USING ERRCODE = '42501';

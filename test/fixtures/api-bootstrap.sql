@@ -84,7 +84,7 @@ BEGIN
                                        'prepare_oauth_consent_core', 'decide_oauth_consent_core',
                                        'oauth_refresh_policy', 'oauth_authentication_current',
                                        'mfa_enrollment_authorization_required', 'mfa_enrollment_pending', 'mfa_step_valid',
-                                       'lock_realm_creation')
+                                       'lock_realm_creation', 'oauth_target_mfa_required')
                         THEN ARRAY[]::name[]
                     WHEN v_cut AND p.proname IN ('redeem_oauth_code', 'redeem_oauth_code_v2', 'redeem_oauth_code_v3')
                         THEN ARRAY[]::name[]
@@ -133,6 +133,8 @@ BEGIN
                 ('open_oauth_intent_v2',
                  'uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea, text[], integer, text[]'),
                 ('consume_oauth_login_attempt', 'uuid, uuid, bytea, bytea'),
+                ('consume_oauth_login_attempt_v2', 'uuid, uuid, bytea, bytea'),
+                ('oauth_target_mfa_required', 'uuid, uuid, uuid'),
                 ('bind_oauth_login_session', 'uuid, uuid, bytea, uuid, bytea'),
                 ('check_oauth_silent', 'uuid, uuid, uuid, uuid, text, text[], bytea, integer'),
                 ('read_oauth_userinfo', 'uuid, uuid, uuid, uuid'),
@@ -190,7 +192,7 @@ BEGIN
             ('oauth_intents', ARRAY['id', 'realm_id', 'application_id', 'client_id', 'resource_id', 'redirect_uri',
                                     'state', 'openid', 'scopes', 'cookie_hash', 'expires_at', 'step', 'proof_hash',
                                     'session_hash', 'user_id', 'decision', 'nonce', 'code_challenge',
-                                    'presented_scope_mark']),
+                                    'presented_scope_mark', 'mfa_invalidation_event_id']),
             ('oauth_consents', ARRAY['intent_id', 'realm_id', 'user_id', 'session_hash', 'access_mark', 'scope_mark',
                                      'code_hash', 'code_expires_at', 'refresh_authorized']),
             ('oauth_redemptions', ARRAY['intent_id', 'issuance_id', 'revoked_at', 'redeemed_at']),
@@ -243,6 +245,9 @@ BEGIN
         UNION ALL SELECT 'realm_rename_events.' || c || ':INSERT'
           FROM unnest(ARRAY['actor_realm_id', 'actor_user_id', 'actor_role', 'target_realm_id', 'result', 'changed',
                             'correlation']) AS c
+        -- V035: a decisão da política de login, só estas colunas.
+        UNION ALL SELECT 'login_policy_events.' || c || ':SELECT'
+          FROM unnest(ARRAY['event_id', 'scope', 'target_id', 'result', 'required', 'changed']) AS c
         UNION ALL SELECT 'application_invitations.cancelled_at:UPDATE'
         UNION ALL SELECT 'application_invitations.' || c || ':INSERT'
           FROM unnest(ARRAY['realm_id', 'application_id', 'user_id', 'access_mark', 'correlation']) AS c
@@ -319,10 +324,11 @@ BEGIN
                              'oauth_introspection_credentials', 'service_identities', 'service_credentials',
                              'service_tokens', 'service_events', 'service_assertion_uses', 'oauth_intent_controls',
                              'mfa_factors', 'mfa_enrollments', 'mfa_enrollment_authorizations', 'mfa_recovery_codes')
-        -- V034: as únicas tabelas de instalação que o dono alcança, por schema e nome exatos; homônima não entra.
+        -- V034 e V035: as únicas tabelas de instalação que o dono alcança, por schema e nome exatos; homônima não entra.
         -- Ausentes, to_regclass é nulo. Os privilégios delas são conferidos coluna a coluna, como os de public.
         UNION ALL SELECT c.oid, c.relname FROM pg_class c
-         WHERE c.oid IN (to_regclass('idp_installation.master'), to_regclass('idp_installation.realm_rename_events'))
+         WHERE c.oid IN (to_regclass('idp_installation.master'), to_regclass('idp_installation.realm_rename_events'),
+                         to_regclass('idp_installation.login_policy_events'))
     ),
     -- Serviço: os logins da API, o provisionador e quem os recebe por vínculo. Superusuários e o migrador são a
     -- manutenção confiável.
@@ -563,7 +569,7 @@ BEGIN
                              'read_oauth_userinfo', 'redeem_oauth_code_v4', 'issue_service_access',
                              'manage_application', 'read_active_assertion_key', 'open_oauth_intent_v2',
                              'consume_oauth_login_attempt', 'bind_oauth_login_session', 'check_oauth_silent',
-                             'rename_realm')
+                             'rename_realm', 'consume_oauth_login_attempt_v2')
            AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
                 OR EXISTS (SELECT 1 FROM pg_roles g
                             WHERE g.rolname IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
@@ -649,7 +655,9 @@ BEGIN
                                                 ('mfa_recovery_codes', to_regclass('public.mfa_recovery_codes')),
                                                 ('master', to_regclass('idp_installation.master')),
                                                 ('realm_rename_events',
-                                                 to_regclass('idp_installation.realm_rename_events')))
+                                                 to_regclass('idp_installation.realm_rename_events')),
+                                                ('login_policy_events',
+                                                 to_regclass('idp_installation.login_policy_events')))
                AS t(name, relation)
          WHERE pg_has_role(v_owner, held.oid, 'MEMBER') AND has_table_privilege(held.oid, t.relation, v_maintain)
         -- Cliente (V008): o runtime o lê só pela função; nem direto, nem por coluna, PUBLIC, herança ou SET ROLE.

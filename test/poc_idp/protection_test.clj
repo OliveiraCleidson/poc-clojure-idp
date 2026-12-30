@@ -705,7 +705,7 @@
                  "idp_installation.is_installation_admin(uuid, uuid)"
                  ;; V030: intenção, tentativa de login e prompt=none.
                  "idp_api.open_oauth_intent_v2(uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea, text[], integer, text[])"
-                 "idp_api.consume_oauth_login_attempt(uuid, uuid, bytea, bytea)" "idp_api.bind_oauth_login_session(uuid, uuid, bytea, uuid, bytea)"
+                 "idp_api.consume_oauth_login_attempt(uuid, uuid, bytea, bytea)" "idp_api.consume_oauth_login_attempt_v2(uuid, uuid, bytea, bytea)" "idp_api.bind_oauth_login_session(uuid, uuid, bytea, uuid, bytea)"
                  "idp_api.check_oauth_silent(uuid, uuid, uuid, uuid, text, text[], bytea, integer)"
                  ;; V034: renomeação pela web; a entrada da CLI é do idp_admin e não entra na troca.
                  "idp_api.rename_realm(uuid, uuid, text, text, uuid)"]
@@ -782,7 +782,9 @@
                                              "has_schema_privilege('idp_api', 'USAGE') AS usage_ok, "
                                              "login_consumed, login_attempt FROM idp_api.consume_oauth_login_attempt("
                                              "gen_random_uuid(), gen_random_uuid(), "
-                                             "decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'))")))))
+                                             "decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'))"))))
+                (is (= [{:login_consumed false :login_attempt nil :target_mfa_required nil}]
+                       (d/query runtime "SELECT * FROM idp_api.consume_oauth_login_attempt_v2(gen_random_uuid(), gen_random_uuid(), decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'))"))))
               (doseq [routine (concat [accept change logout] renewal)]
                 (is (true? (executes? root alternate routine)) routine)
                 (is (false? (executes? root "idp_runtime" routine)) routine))

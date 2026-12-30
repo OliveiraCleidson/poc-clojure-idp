@@ -67,7 +67,7 @@ A falta de linha não distingue recusa, falha antes do commit e pedido ainda em 
 
 ### Implantação
 
-A V034, a CLI e a matriz `test/fixtures/grants.sql` saem juntas; a rota web vem na mesma revisão. Valem os pré-requisitos acima, com os papéis e o bootstrap da API já exigidos. Mandato e fator do titular são necessários para usar a rota, não para migrar. Siga a [ordem de implantação](oauth-intencao.md#implantação-e-reversão), com todas as etapas da mesma revisão: o DBA aplica o bootstrap; o `migrate` usa a conexão de migração, não a credencial do runtime, com [`idp.runtime_login`](convite.md#banco) configurado para o login do runtime, o mesmo informado ao bootstrap; o DBA aplica a matriz adaptada a esse login; e só então sobem os binários compatíveis. A única migração nova é a V034.
+A V034, a CLI e a matriz `test/fixtures/grants.sql` saem juntas; a rota web vem na mesma revisão. Valem os pré-requisitos acima, com os papéis e o bootstrap da API já exigidos. Mandato e fator do titular são necessários para usar a rota, não para migrar. Siga a [ordem de implantação](oauth-intencao.md#implantação-e-reversão), com todas as etapas da mesma revisão: o DBA aplica o bootstrap; o `migrate` usa a conexão de migração, não a credencial do runtime, com [`idp.runtime_login`](convite.md#banco) configurado para o login do runtime, o mesmo informado ao bootstrap; o DBA aplica a matriz adaptada a esse login; e só então sobem os binários compatíveis. Na revisão da V034, ela era a única migração nova. A atual vai até a V035, na mesma ordem, e a [política por aplicação ou cliente](politica-login-forte.md#v035-e-transição) só se ativa depois da transição.
 
 A V034 concede a renomeação web ao login de runtime configurado. Na conversão, só o `idp_admin` que tinha `UPDATE` direto de tabela em `public.realms`, concedido a ele próprio, sem contar `PUBLIC`, herança ou coluna, passa a ter `UPDATE` apenas de `active` e `session_epoch` e o `EXECUTE` da função da CLI. Sem essa concessão a migração não lhe dá nada; em base nova quem provisiona é a matriz.
 
@@ -77,10 +77,11 @@ A CLI anterior escreve o nome direto na tabela. Depois do corte, espera-se que o
 
 ### Troca do login do runtime
 
-O login novo é o do runtime, informado em `idp.runtime_login`, e não a credencial de migração: o bootstrap e a matriz são do DBA, e o `migrate` usa a conexão de migração. A configuração segue o que já vale para [`idp.runtime_login` e a adaptação da matriz](convite.md#banco), que passa a nomear o login novo. Para a renomeação, com o web parado e antes dos procedimentos com o novo runtime configurado, o DBA retira manualmente também esta permissão do login anterior:
+O login novo é o do runtime, informado em `idp.runtime_login`, e não a credencial de migração: o bootstrap e a matriz são do DBA, e o `migrate` usa a conexão de migração. A configuração segue o que já vale para [`idp.runtime_login` e a adaptação da matriz](convite.md#banco), que passa a nomear o login novo. Com o web parado e antes dos procedimentos com o novo runtime configurado, o DBA retira manualmente também estas permissões do login anterior, a da renomeação e a da V2 do login OAuth (V035). Cada retirada e cada verificação abaixo valem só se a função existir: na V034, a V2 ainda não existe.
 
 ```sql
 REVOKE EXECUTE ON FUNCTION idp_api.rename_realm(uuid, uuid, text, text, uuid) FROM <login-anterior>;
+REVOKE EXECUTE ON FUNCTION idp_api.consume_oauth_login_attempt_v2(uuid, uuid, bytea, bytea) FROM <login-anterior>;
 ```
 
 Depois do `migrate` e da matriz adaptada, a consulta da ACL direta abaixo deve devolver uma única linha, com o login configurado e sem repasse:
@@ -94,15 +95,17 @@ SELECT coalesce(r.rolname, 'PUBLIC') AS login, a.is_grantable
    AND a.grantee <> p.proowner;
 ```
 
-A consulta mostra só as concessões diretas nessa função, não quem a alcança por herança ou `SET ROLE`. A retirada também trata só dessa assinatura: não remove o login anterior nem as outras permissões dele, e não pede concessão além das que os guias já descrevem.
+Repita com `'idp_api.consume_oauth_login_attempt_v2(uuid, uuid, bytea, bytea)'::regprocedure`, com o mesmo resultado esperado. A consulta mostra só as concessões diretas na função, não quem a alcança por herança ou `SET ROLE`.
+
+Os dois `REVOKE` são adicionais: o login anterior também precisa perder o alcance direto e indireto das demais funções exclusivas do runtime, inclusive a V1 da reserva de login, que entre os consumidores fica só com o login de runtime configurado. A conferência da V006 recusa o alcance que sobrar nas funções que ela confere. Esses `REVOKE` não removem o login anterior, e a troca não pede concessão além das que os guias já descrevem.
 
 ### Recuo
 
-O recuo de binário não foi demonstrado. O previsto, com a V034 aplicada, é voltar só os binários e preservar esquema, trilha e matriz. Não rode bootstrap, `migrate` nem matriz de revisão anterior. Em especial, nunca reaplique um `grants.sql` antigo nem devolva à mão o `UPDATE` de tabela em `realms`: a matriz é executada à parte do `migrate` (como em `scripts/ops-check.sh`), e a versão antiga reabriria a escrita do nome sem trilha. Com binários anteriores, considere a renomeação indisponível e não execute a CLI antiga.
+O recuo de binário não foi demonstrado. O previsto, com a V034 aplicada, é voltar só os binários e preservar esquema, trilha e matriz. Não rode bootstrap, `migrate` nem matriz de revisão anterior. Em especial, nunca reaplique um `grants.sql` antigo nem devolva à mão o `UPDATE` de tabela em `realms`: a matriz é executada à parte do `migrate` (como em `scripts/ops-check.sh`), e a versão antiga reabriria a escrita do nome sem trilha. Com binários anteriores, considere a renomeação indisponível e não execute a CLI antiga. Com a V035 aplicada, valem também as condições da [implantação do OAuth](oauth-intencao.md#implantação-e-reversão): não há recuo de esquema nem de matriz, e nenhum servidor anterior é dado como compatível.
 
 ## Verificação e composição
 
-O catálogo aplica V026 a V034 em ordem: a V027 antes da V028 e a V029 depois dela. A V029 instala o esquema do fator e a V032 passa a exigir sessão forte do titular vigente do mandato. A V033 serializa criações de realm com a inicialização da master e amplia a política de login ao escopo installation. As transições do mandato não exigem que o alvo já tenha fator: o operador autoriza a primeira inscrição do titular depois delas. A V034 acrescenta a trilha e as duas funções de renomeação. Pela web não há transição de mandato: a rota de renomear apenas o exerce.
+O catálogo aplica V026 a V035 em ordem: a V027 antes da V028 e a V029 depois dela. A V029 instala o esquema do fator e a V032 passa a exigir sessão forte do titular vigente do mandato. A V033 serializa criações de realm com a inicialização da master e amplia a política de login ao escopo installation. As transições do mandato não exigem que o alvo já tenha fator: o operador autoriza a primeira inscrição do titular depois delas. A V034 acrescenta a trilha e as duas funções de renomeação, e a V035, a política por aplicação ou cliente, sem mudar o mandato. Pela web não há transição de mandato: a rota de renomear apenas o exerce.
 
 ### Verificações do produto
 
@@ -122,7 +125,7 @@ Limites de `--installation-admin-tests`: a corrida cobre uma só ordem, a perda 
 
 `--installation-rename-tests` chama em memória o handler da rota web, com PostgreSQL real, e confere a trilha; não abre HTTP nem TLS. Cobre acesso ao console retirado em disputa com o pedido, administrador local sem mandato, disputa com a função SQL da CLI, retirada do mandato e a recusa ao titular numa sessão só de senha. Essa sessão simula uma anterior à V032 e é inserida pela fixture: o teste confere a recusa da renomeação, não a emissão dela por um login. Não cobre o comando Clojure da CLI, a troca do login, a conversão do `idp_admin`, a corrida pelo alvo ausente nem o estouro dos prazos de trava.
 
-`--v010-runtime-login-acl` cobre a troca do login. Nele, o superusuário da fixture retira as funções restritas do login anterior e concede à mão ao novo o `EXECUTE` de um conjunto delas, que inclui a assinatura web da renomeação. Depois, com o novo runtime configurado, o superusuário aplica o bootstrap e a matriz, e a conexão de migração executa o `migrate`. Só a chamada a `consume_oauth_login_attempt` usa a conexão do novo runtime. Para a renomeação, o teste verifica que o `EXECUTE` é preservado para o novo e está ausente para o anterior: não mostra revogação automática nem usa a função. Por preparar antes, também não isola a concessão feita pela V034. O mesmo teste mantém `idp_runtime` como papel preexistente do cluster e não prova que todos os grants legados permitem remover esse papel.
+`--v010-runtime-login-acl` cobre a troca do login. Nele, o superusuário da fixture retira as funções restritas do login anterior e concede à mão ao novo o `EXECUTE` de um conjunto delas, que inclui a assinatura web da renomeação. Depois, com o novo runtime configurado, o superusuário aplica o bootstrap e a matriz, e a conexão de migração executa o `migrate`. Na revisão da V034, a única chamada feita com a conexão do novo runtime era a `consume_oauth_login_attempt`. Para a renomeação, o teste verifica que o `EXECUTE` é preservado para o novo e está ausente para o anterior: não mostra revogação automática nem usa a função. Por preparar antes, também não isola a concessão feita pela V034. O mesmo teste mantém `idp_runtime` como papel preexistente do cluster e não prova que todos os grants legados permitem remover esse papel.
 
 A matriz de privilégios efetivos, que inclui `rename_realm`, e a prontidão ficam em `delegation-test`, na lista integral e em `--ses03-tests`. A prontidão responde `503` enquanto o runtime tem `UPDATE` na coluna `display_name` e volta a `200` sem a concessão. Isso não comprova que a função de renomear existe: o `ready` não a confere.
 
@@ -130,19 +133,19 @@ A jornada das demos (`demos/smoke.sh`, com `--demo-tests`) também renomeia, pel
 
 Em PostgreSQL descartável, para a V034, passaram o teste de privilégios efetivos e prontidão de `delegation-test`, o de troca do login de `--v010-runtime-login-acl` e o de `--installation-rename-tests`. Cada resultado vale só para o que o respectivo teste confere; a lista integral e `--installation-admin-tests` ficam fora dessa evidência.
 
-À parte, a prova local sobre HTTPS em loopback, também com PostgreSQL descartável, passou pelo seletor `--demo-tests`, com a renomeação pela SDK gerada: a conta titular do mandato, com sessão de segundo fator, foi autorizada; a conta comum foi recusada; e, em outro pedido do titular, o cliente descartou a resposta depois do `200`, uma perda simulada no próprio cliente. O handler deu uma resposta a cada pedido, a trilha ficou com dois eventos de alteração e a escrita cuja resposta se perdeu não foi repetida. Essa evidência não inclui a execução de `demos/smoke.sh`, navegador, implantação nem falha real de rede.
+Também na V034, à parte, a prova local sobre HTTPS em loopback, também com PostgreSQL descartável, passou pelo seletor `--demo-tests`, com a renomeação pela SDK gerada: a conta titular do mandato, com sessão de segundo fator, foi autorizada; a conta comum foi recusada; e, em outro pedido do titular, o cliente descartou a resposta depois do `200`, uma perda simulada no próprio cliente. O handler deu uma resposta a cada pedido, a trilha ficou com dois eventos de alteração e a escrita cuja resposta se perdeu não foi repetida. Essa evidência não inclui a execução de `demos/smoke.sh`, navegador, implantação nem falha real de rede.
 
 ### Prova local de conversão, fora do produto
 
 A conversão a partir da V033 foi provada em PostgreSQL descartável por um roteiro local que não faz parte do repositório: nenhum comando acima a reproduz. Cada caso usou uma base própria, criada com o bootstrap e o migrador da V033, sem mandato inicializado.
 
-- na base da conversão, depois do `migrate` e da matriz desta revisão, o `UPDATE` direto do nome foi recusado, e a CLI nova, em processo próprio, trocou um nome e gravou o evento com a correlação da operação;
+- na base da conversão, depois do `migrate` e da matriz da revisão da V034, o `UPDATE` direto do nome foi recusado, e a CLI nova, em processo próprio, trocou um nome e gravou o evento com a correlação da operação;
 - em bases à parte, onde um papel paralelo, ou uma associação por papel intermediário, mantinha a escrita do nome, a migração recusou com `42501` e desfez a transação. No segundo caso, a matriz da V034 também recusou e desfez o que aplicava;
 - na base convertida, já sem o `EXECUTE` das duas funções novas nos logins, o migrador da V033 foi recusado na fronteira da V006. A recusa preservou os objetos e privilégios conferidos, o nome e a trilha. Ela cita `rename_realm`, mas a fronteira antiga também estranha os privilégios novos, e não há causa única a atribuir.
 
 ### Sem demonstração
 
-- reaplicar o bootstrap desta revisão sobre uma base antiga, como pede a ordem de implantação: a prova de conversão manteve o bootstrap da V033;
+- reaplicar o bootstrap da revisão da V034 sobre uma base antiga, como pede a ordem de implantação: a prova de conversão manteve o bootstrap da V033;
 - converter uma base com mandato já inicializado;
 - servidor e CLI anteriores sobre a V034, logo o recuo de binário; não reaplique a matriz antiga;
 - a rota web sobre base convertida e o HTTPS de uma implantação, com o proxy dela;

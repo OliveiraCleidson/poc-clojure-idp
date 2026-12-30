@@ -2,7 +2,8 @@
 
 A `V029` guarda o fator confirmado em `mfa_factors`. Só o verificador, com login próprio e membro de
 `idp_mfa_verifier`, chama as funções do fator; nenhum serviço lê as tabelas. Sessão de conta com fator nasce só por
-`publish_mfa_session` ou, para um pedido OIDC que exige autenticação própria, por `publish_bound_mfa_session` (`V030`),
+`publish_mfa_session` ou, em todo login com código nas telas do pedido OAuth da revisão atual, por
+`publish_bound_mfa_session` (`V030`),
 que a chama e [vincula a sessão ao pedido](oauth-intencao.md#segundo-fator). O operador emite a autorização
 [pela CLI](#emissão-da-autorização-pelo-operador), e o titular inscreve, substitui e recupera o fator na rota
 `/realms/<uuid>/mfa` ([inscrição pelo titular](inscricao-mfa.md)); as duas passam por `poc-idp.mfa-enrollment`. Ao

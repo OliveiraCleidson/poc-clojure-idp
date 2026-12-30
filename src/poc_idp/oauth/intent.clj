@@ -143,19 +143,19 @@
 
 (defn reserve-login-attempt!
   "Como consume-login-proof! e, na mesma transação confirmada, reserva a tentativa deste login, que supera qualquer
-  anterior do pedido. nil quando a prova não vale. :attempt é o uuid a vincular à sessão, acompanhado de :cookie-hash, o
-  digest do cookie conferido aqui; ou nil quando o pedido não exige autenticação própria."
+  anterior do pedido. nil quando a prova não vale. :attempt é o uuid a vincular à sessão, :cookie-hash o digest do cookie
+  conferido aqui e :target-mfa-required? o booleano do banco que diz se o destino do pedido exige segundo fator. Os
+  valores do banco vão como vieram: quem chama confere antes de seguir."
   [ds realm-id {:keys [intent-id cookie proof]}]
   (let [cookie-hash (digest cookie)
         proof-hash (digest proof)]
     (when (and intent-id cookie-hash proof-hash)
-      (let [row (call! ds [(str "SELECT login_consumed, login_attempt "
-                                "FROM idp_api.consume_oauth_login_attempt(?::uuid, ?::uuid, ?::bytea, ?::bytea)")
+      (let [row (call! ds [(str "SELECT login_consumed, login_attempt, target_mfa_required "
+                                "FROM idp_api.consume_oauth_login_attempt_v2(?::uuid, ?::uuid, ?::bytea, ?::bytea)")
                            realm-id intent-id cookie-hash proof-hash])]
         (when (:login_consumed row)
-          (if-let [attempt (:login_attempt row)]
-            {:attempt attempt :cookie-hash cookie-hash}
-            {:attempt nil}))))))
+          {:attempt (:login_attempt row) :cookie-hash cookie-hash
+           :target-mfa-required? (:target_mfa_required row)})))))
 
 (defn bind-login-session!
   "Na transação tx que cria a sessão, depois do último fator: vincula session-hash, o digest dela, ao pedido se a

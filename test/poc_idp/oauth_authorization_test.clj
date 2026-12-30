@@ -898,11 +898,14 @@
         (let [shown (consent! runtime-ds fixture browser (first tokens))]
           (holds (some? (code-of fixture (decide runtime-ds fixture shown "allow")))))))))
 
+(def ^:private reservation
+  {:attempt (UUID/randomUUID) :cookie-hash (byte-array 32) :target-mfa-required? false})
+
 (deftest login-route-keeps-account-and-realm-unavailable-local
   (doseq [code [:account-unavailable :realm-unavailable]]
     (let [consumed (atom false)
           password (.toCharArray "Synthetic-route-account-unavailable-2026")
-          result (with-redefs [intent/reserve-login-attempt! (fn [& _] (reset! consumed true) {:attempt nil})
+          result (with-redefs [intent/reserve-login-attempt! (fn [& _] (reset! consumed true) reservation)
                                auth/login-session! (fn [& _] (throw (ex-info "unavailable" {:code code})))]
                    (authorization/login! nil (UUID/randomUUID) {:intent-id (UUID/randomUUID)}
                                          "synthetic@example.test" password (UUID/randomUUID)))]
@@ -911,7 +914,7 @@
       (is (true? (every? #(= \u0000 %) password)))))
   (let [password (.toCharArray "Synthetic-route-infrastructure-error-2026")
         failure (try
-                  (with-redefs [intent/reserve-login-attempt! (constantly {:attempt nil})
+                  (with-redefs [intent/reserve-login-attempt! (constantly reservation)
                                 auth/login-session! (fn [& _] (throw (ex-info "unexpected" {:code :db-error})))]
                     (authorization/login! nil (UUID/randomUUID) {} "synthetic@example.test" password (UUID/randomUUID)))
                   nil

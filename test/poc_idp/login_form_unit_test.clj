@@ -37,7 +37,9 @@
 (def ^:private session "sessao-sintetica")
 (def ^:private verifier {:datasource :verificador-sintetico :encryption-key (byte-array 32 (byte 3))})
 (def ^:private clock (Clock/fixed (Instant/ofEpochMilli 1767000000000) ZoneOffset/UTC))
-(def ^:private own-attempt {:attempt (UUID/randomUUID) :cookie-hash (byte-array 32 (byte 5))})
+(def ^:private own-attempt
+  {:attempt (UUID/randomUUID) :cookie-hash (byte-array 32 (byte 5)) :target-mfa-required? false})
+(def ^:private mfa-attempt (assoc own-attempt :target-mfa-required? true))
 
 (def ^:private common-path (str "/realms/" realm "/login"))
 (def ^:private screen-path (str "/realms/" realm "/authorize/" intent-id))
@@ -164,34 +166,49 @@
         (is (not (session-cookie? result)))
         (is (clean? result))))))
 
-(deftest with-a-verifier-the-code-publishes-once-and-binds-only-an-own-attempt
+(deftest with-a-verifier-the-code-publishes-once-and-binds-only-the-oidc-login
   (doseq [{:keys [label reservation] :as route} routes
-          attempt [own-attempt {:attempt nil}]]
+          attempt [own-attempt mfa-attempt]]
     (let [result (send! (with-tail route (str "&totp=" code)) {:world {:verifier verifier :attempt attempt}})
           binding (get-in result [:seen :binding])]
-      (testing (str label " " (boolean (:attempt attempt)))
+      (testing (str label " " (:target-mfa-required? attempt))
         (is (= 303 (:status (:response result))))
         (is (session-cookie? result))
         (is (= (conj reservation authenticate [:verify code] [:publish]) (:reached result)))
         (is (= (.millis ^Clock clock) (get-in result [:seen :now])) "o relógio é o entregue ao handler")
-        (if (and (= "OIDC" label) (:attempt attempt))
+        (if (= "OIDC" label)
           (do (is (= #{:intent-id :cookie-hash :attempt} (set (keys binding))))
               (is (= [(UUID/fromString intent-id) (:attempt attempt)] ((juxt :intent-id :attempt) binding)))
               (is (true? (identical? (:cookie-hash attempt) (:cookie-hash binding))) "o digest é o da reserva"))
           (is (nil? binding)))
         (is (clean? result))))))
 
-(deftest the-password-bind-goes-only-with-an-own-attempt
-  (doseq [{:keys [label] :as route} routes
-          attempt [own-attempt {:attempt nil}]]
-    (testing (str label " " (boolean (:attempt attempt)))
-      (is (= (boolean (and (= "OIDC" label) (:attempt attempt)))
-             (fn? (get-in (send! route {:world {:attempt attempt}}) [:seen :bind!])))))))
+(deftest the-password-bind-goes-only-with-the-oidc-login
+  (doseq [{:keys [label] :as route} routes]
+    (testing label
+      (is (= (= "OIDC" label)
+             (fn? (get-in (send! route {:world {:attempt own-attempt}}) [:seen :bind!])))))))
+
+(deftest a-required-factor-without-a-code-refuses-before-the-password
+  (let [oidc (second routes)]
+    (doseq [tail ["" "&totp=" "&%74otp="]
+            world [{} {:verifier verifier}]]
+      (let [result (send! (with-tail oidc tail) {:world (assoc world :attempt mfa-attempt)})]
+        (testing (str (pr-str tail) " " (boolean (:verifier world)))
+          (is (= [[:reserve]] (:reached result)) "nem senha, nem sessão, nem fator")
+          (is (not (session-cookie? result)))
+          (is (= (wrong-password oidc) (visible result)) "a resposta é a da senha errada")
+          (is (clean? result)))))
+    (testing "com código e sem verificador, também nada é alcançado"
+      (let [result (send! (with-tail oidc (str "&totp=" code)) {:world {:attempt mfa-attempt}})]
+        (is (= [[:reserve]] (:reached result)))
+        (is (not (session-cookie? result)))))))
 
 (deftest a-refused-or-incomplete-reservation-never-reaches-the-credential
   (let [oidc (second routes)]
-    (doseq [attempt [nil {} {:attempt (UUID/randomUUID)} {:attempt "texto" :cookie-hash (byte-array 32)}
-                     {:attempt (UUID/randomUUID) :cookie-hash (byte-array 31)}]
+    (doseq [attempt [nil {} {:attempt nil} (assoc own-attempt :attempt nil) (assoc own-attempt :attempt "texto")
+                     (dissoc own-attempt :cookie-hash) (assoc own-attempt :cookie-hash (byte-array 31))
+                     (dissoc own-attempt :target-mfa-required?) (assoc own-attempt :target-mfa-required? "false")]
             tail ["" (str "&totp=" code)]
             world [{} {:verifier verifier}]]
       (let [result (send! (with-tail oidc tail) {:world (assoc world :attempt attempt)})]

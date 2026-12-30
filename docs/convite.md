@@ -52,7 +52,9 @@ A conferência da fronteira `idp_api` (V006 e bootstrap) aceita só as funções
 2. `migrate` com o código novo aplica a V010.
 3. DBA: reaplicar a matriz de grants, que dá `EXECUTE` ao runtime. Sem isso o aceite responde `503`. A matriz continua aplicável a um banco anterior à V010.
 
-Voltar o código não basta: a conferência antiga não conhece a função nem os privilégios novos e o `migrate` anterior recusa o banco. Antes dele, o DBA executa:
+**Com a V035, não use a receita de recuo abaixo.** Não remova `accept_invite` nem revogue a leitura de `application_access_events`. Preserve o esquema e as permissões e siga a [implantação e reversão do OAuth](oauth-intencao.md#implantação-e-reversão).
+
+**Recuo histórico da V010.** O restante desta seção vale só para esse recuo. Voltar o código não basta: a conferência antiga não conhece a função nem os privilégios novos e o `migrate` anterior recusa o banco. Antes dele, o DBA executa:
 
 ```sql
 BEGIN;

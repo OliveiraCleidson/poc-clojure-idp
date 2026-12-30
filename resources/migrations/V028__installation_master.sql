@@ -59,7 +59,10 @@ BEGIN
                                      'administrator_user_id'))
                OR (a.grantee = v_api_owner AND a.privilege_type = 'INSERT' AND r.relname = 'realm_rename_events'
                    AND c.attname IN ('actor_realm_id', 'actor_user_id', 'actor_role', 'target_realm_id', 'result',
-                                     'changed', 'correlation'))))
+                                     'changed', 'correlation'))
+               -- V035: o dono da API lê a decisão da política de login, coluna a coluna.
+               OR (a.grantee = v_api_owner AND a.privilege_type = 'SELECT' AND r.relname = 'login_policy_events'
+                   AND c.attname IN ('event_id', 'scope', 'target_id', 'result', 'required', 'changed'))))
     ) THEN
         RAISE EXCEPTION 'ACL inesperada em coluna de instalação' USING ERRCODE = '42501';
     END IF;

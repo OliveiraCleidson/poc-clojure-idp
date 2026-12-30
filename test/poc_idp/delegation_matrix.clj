@@ -26,10 +26,12 @@
            (columns "realm_rename_events" "INSERT"
                     ["actor_realm_id" "actor_user_id" "actor_role" "target_realm_id" "result" "changed"
                      "correlation"])
+           ;; V035: decisão da política de login; o operador conserva as leituras dele.
+           (columns "login_policy_events" "SELECT" ["event_id" "scope" "target_id" "result" "required" "changed"])
            (columns "oauth_intents" "SELECT"
                     ["id" "realm_id" "application_id" "client_id" "resource_id" "redirect_uri" "state"
                      "openid" "scopes" "cookie_hash" "expires_at" "step" "proof_hash" "session_hash"
-                     "user_id" "decision" "nonce" "code_challenge" "presented_scope_mark"])
+                     "user_id" "decision" "nonce" "code_challenge" "presented_scope_mark" "mfa_invalidation_event_id"])
            (columns "oauth_consents" "SELECT"
                     ["intent_id" "realm_id" "user_id" "session_hash" "access_mark" "scope_mark"
                      "code_hash" "code_expires_at" "refresh_authorized"])
@@ -206,14 +208,14 @@
    "begin_mfa_enrollment" "bind_oauth_login_session" "change_password" "check_oauth_silent"
    "check_password_recovery"
    "claim_invitation_delivery" "claim_password_recovery" "confirm_mfa_enrollment"
-   "consume_oauth_login_attempt" "consume_oauth_login_proof"
+   "consume_oauth_login_attempt" "consume_oauth_login_attempt_v2" "consume_oauth_login_proof"
    "consume_password_recovery" "decide_oauth_consent_core" "decide_oauth_consent_v2"
    "decide_oauth_intent" "finish_invitation_delivery"
    "finish_password_recovery" "introspect_oauth_access" "issue_assertion_service_access"
    "issue_service_access" "list_oauth_grants" "lock_realm_creation" "logout_all" "manage_application" "mfa_challenge"
    "mfa_enrollment_authorization_required" "mfa_enrollment_challenge" "mfa_enrollment_pending" "mfa_step_valid"
    "oauth_authentication_current" "oauth_grant_eligible"
-   "oauth_refresh_policy" "oauth_scope_mark" "open_oauth_intent" "open_oauth_intent_v2"
+   "oauth_refresh_policy" "oauth_scope_mark" "oauth_target_mfa_required" "open_oauth_intent" "open_oauth_intent_v2"
    "prepare_oauth_consent_core" "prepare_oauth_consent_v2"
    "prepare_oauth_intent" "prepare_password_recovery" "publish_bound_mfa_session"
    "publish_mfa_session"
@@ -262,6 +264,8 @@
    "rename_realm" #{"idp_api_owner" "idp_runtime"}
    "open_oauth_intent_v2" #{"idp_api_owner" "idp_runtime"}
    "consume_oauth_login_attempt" #{"idp_api_owner" "idp_runtime"}
+   "consume_oauth_login_attempt_v2" #{"idp_api_owner" "idp_runtime"}
+   "oauth_target_mfa_required" #{"idp_api_owner"}
    "bind_oauth_login_session" #{"idp_api_owner" "idp_runtime"}
    "check_oauth_silent" #{"idp_api_owner" "idp_runtime"}
    "oauth_authentication_current" #{"idp_api_owner"}

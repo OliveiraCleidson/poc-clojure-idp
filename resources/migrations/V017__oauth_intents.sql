@@ -414,7 +414,9 @@ BEGIN
                    -- V018: o resgate as lê.
                    'nonce', 'code_challenge',
                    -- V021: a aprovação a compara.
-                   'presented_scope_mark'],
+                   'presented_scope_mark',
+                   -- V035: o dono da API a lê.
+                   'mfa_invalidation_event_id'],
              ARRAY['realm_id', 'application_id', 'client_id', 'resource_id', 'redirect_uri', 'state', 'openid',
                    'nonce', 'code_challenge', 'scopes', 'cookie_hash', 'created_at', 'expires_at'],
              ARRAY['step', 'proof_hash', 'session_hash', 'user_id', 'decision', 'decided_at', 'presented_scope_mark']),

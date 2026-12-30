@@ -27,8 +27,8 @@
 (def ^:private client-id (random-uuid))
 (def ^:private intent-id (random-uuid))
 (def ^:private attempt (random-uuid))
-;; O que a reserva devolve ao login quando o pedido exige autenticação própria.
-(def ^:private own-attempt {:attempt attempt :cookie-hash (byte-array 32 (byte 7))})
+;; O que a reserva devolve ao login quando o destino não exige segundo fator.
+(def ^:private own-attempt {:attempt attempt :cookie-hash (byte-array 32 (byte 7)) :target-mfa-required? false})
 (def ^:private origin "https://idp.example.test")
 (def ^:private redirect-uri "https://app.example.test/cb")
 (def ^:private audience "https://api.example.test/pedidos")
@@ -122,8 +122,8 @@
 
 (defn- login
   "login! com a reserva e a senha trocadas e a sessão de verdade sobre o banco falso. :bound responde o vínculo;
-  :missing é o trecho do SQL que não acha linha."
-  [{:keys [reserved bound missing] :or {bound true}}]
+  :missing é o trecho do SQL que não acha linha; :code é o segundo fator enviado, sem verificador."
+  [{:keys [reserved bound missing code] :or {bound true}}]
   (let [calls (atom [])
         password (.toCharArray "senha sintética")
         outcome (with-redefs [intent/reserve-login-attempt! (fn [& _] reserved)
@@ -133,7 +133,8 @@
                                 (str/includes? sql "bind_oauth_login_session") {:bound bound}
                                 (and missing (str/includes? sql missing)) nil
                                 :else (answer sql)))
-                            #(authorization/login! % realm browser "pessoa@example.test" password)))]
+                            #(authorization/login! % realm browser "pessoa@example.test" password (random-uuid)
+                                                   {:code code})))]
     (check "senha zerada" (every? #(= (char 0) %) password))
     (assoc outcome :calls @calls)))
 
@@ -150,16 +151,22 @@
     (let [outcome (login {:reserved own-attempt :bound false})]
       (is (= {:outcome :local :reason :login-attempt-superseded} (:result outcome)))
       (is (= [:rollback] (ends outcome)))))
-  (testing "pedido sem exigência: nada é vinculado"
-    (let [outcome (login {:reserved {:attempt nil}})]
-      (is (= :session (get-in outcome [:result :outcome])))
-      (is (empty? (statements outcome "bind_oauth_login_session")))))
   (testing "reserva incompleta: nunca o caminho comum"
-    (doseq [reserved [{} {:attempt attempt} {:attempt "texto" :cookie-hash (byte-array 32)}
-                      {:attempt attempt :cookie-hash (byte-array 31)} {:attempt attempt :cookie-hash opaque}]]
-      (let [outcome (login {:reserved reserved})]
+    (doseq [reserved [{} {:attempt nil} (assoc own-attempt :attempt nil) (assoc own-attempt :attempt "texto")
+                      (dissoc own-attempt :cookie-hash) (assoc own-attempt :cookie-hash (byte-array 31))
+                      (assoc own-attempt :cookie-hash opaque) (dissoc own-attempt :target-mfa-required?)
+                      (assoc own-attempt :target-mfa-required? nil) (assoc own-attempt :target-mfa-required? "false")]
+            code [nil "12345678"]]
+      (let [outcome (login {:reserved reserved :code code})]
         (is (= {:outcome :local} (:result outcome)))
-        (is (= [] (:calls outcome))))))
+        (is (= [] (:calls outcome)))
+        (is (= [] (:events outcome))))))
+  (testing "segundo fator exigido e código ausente ou vazio: nem senha, nem banco"
+    (doseq [code [nil ""]]
+      (let [outcome (login {:reserved (assoc own-attempt :target-mfa-required? true) :code code})]
+        (is (= {:outcome :local} (:result outcome)))
+        (is (= [] (:calls outcome)))
+        (is (= [] (:events outcome))))))
   (testing "prova recusada: a senha nem é conferida"
     (let [outcome (login {:reserved nil})]
       (is (= {:outcome :local} (:result outcome)))
@@ -174,13 +181,31 @@
 
 (deftest the-reservation-sends-only-digests
   (let [reserve (fn [row] (database (fn [_] row) #(intent/reserve-login-attempt! % realm browser)))
-        outcome (reserve {:login_consumed true :login_attempt attempt})
-        [[_ _ params]] (statements outcome "consume_oauth_login_attempt")]
-    (check "tentativa própria leva o digest do cookie já conferido"
-           (= {:attempt attempt :cookie-hash (sha256 opaque)} (update (:result outcome) :cookie-hash vec)))
-    (check "cookie e prova em digest" (= [(sha256 opaque) (sha256 opaque)] (mapv (comp vec params) [2 3])))
-    (is (nil? (:result (reserve {:login_consumed false :login_attempt nil}))))
-    (is (= {:attempt nil} (:result (reserve {:login_consumed true :login_attempt nil}))))))
+        readable (fn [outcome] (update (:result outcome) :cookie-hash vec))]
+    (doseq [required [false true]]
+      (let [outcome (reserve {:login_consumed true :login_attempt attempt :target_mfa_required required})
+            [[_ _ params]] (statements outcome "consume_oauth_login_attempt_v2")]
+        (check "tentativa própria leva o digest do cookie já conferido e a exigência"
+               (= {:attempt attempt :cookie-hash (sha256 opaque) :target-mfa-required? required} (readable outcome)))
+        (check "cookie e prova em digest" (= [(sha256 opaque) (sha256 opaque)] (mapv (comp vec params) [2 3])))))
+    (is (nil? (:result (reserve {:login_consumed false :login_attempt nil :target_mfa_required nil}))))
+    (testing "consumida sem os dois valores: o mapa sai como veio e o login recusa"
+      (is (= {:attempt nil :cookie-hash (sha256 opaque) :target-mfa-required? nil}
+             (readable (reserve {:login_consumed true})))))))
+
+(deftest the-login-refuses-before-the-password-what-the-database-row-does-not-settle
+  (doseq [row [{:login_consumed true :login_attempt nil :target_mfa_required false}
+               {:login_consumed true :login_attempt attempt}
+               {:login_consumed true :login_attempt attempt :target_mfa_required true}]]
+    (let [calls (atom 0)
+          password (.toCharArray "senha sintética")
+          outcome (with-redefs [auth/login-session! (fn [& _] (swap! calls inc) nil)]
+                    (database (fn [_] row)
+                              #(authorization/login! % realm browser "pessoa@example.test" password)))]
+      (is (= {:outcome :local} (:result outcome)))
+      (is (zero? @calls))
+      (is (= 1 (count (statements outcome "consume_oauth_login_attempt_v2"))) "a prova já foi gasta")
+      (check "senha zerada" (every? #(= (char 0) %) password)))))
 
 (def ^:private registered
   {:client {:id client-id :realm_id realm :application_id (random-uuid) :redirect_uri redirect-uri}
