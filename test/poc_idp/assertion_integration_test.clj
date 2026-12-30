@@ -1,7 +1,8 @@
 (ns poc-idp.assertion-integration-test
   "Jornada do marco 2.1 pela rota Ring, com o login SQL de cada lado: chave pública cadastrada pela CLI, descoberta,
-  troca da asserção e revogação por credencial. A chave é sintética e gerada aqui. Corpos, tokens e asserções ficam fora
-  das mensagens de falha."
+  troca da asserção e revogação por credencial. Dois handlers da mesma JVM, sobre o mesmo primário e cada um com os
+  próprios pools, mostram que o consumo do jti vale entre eles. A chave é sintética e gerada aqui. Corpos, tokens e
+  asserções ficam fora das mensagens de falha."
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -32,10 +33,10 @@
   (spit file (json/write-str {"kty" "RSA" "use" "sig" "alg" "RS256" "kid" kid
                               "n" (str (.getModulus key)) "e" (str (.getPublicExponent key))})))
 
-;; iat um pouco no passado: o banco compara com o próprio relógio, sem tolerância.
-(defn- sign [^RSAKey key client issuer jti]
-  (let [now (.getEpochSecond (Instant/now))
-        header (.build (-> (JWSHeader$Builder. JWSAlgorithm/RS256)
+;; iat um pouco no passado: o banco compara com o próprio relógio, sem tolerância. now vem de fora, em segundos, para
+;; que duas asserções possam diferir só no jti.
+(defn- sign [^RSAKey key client issuer jti now]
+  (let [header (.build (-> (JWSHeader$Builder. JWSAlgorithm/RS256)
                            (.type (JOSEObjectType. "client-authentication+jwt"))
                            (.keyID kid)))
         claims {"iss" client "sub" client "aud" issuer "jti" jti "iat" (- now 5) "exp" (+ now 50)}
@@ -71,8 +72,12 @@
 (defn- exercise! [directory]
   (with-open [admin (db/datasource :admin)
               runtime (db/datasource :runtime)
-              emitter (db/datasource :assertion)]
+              emitter (db/datasource :assertion)
+              other-runtime (db/datasource :runtime)
+              other-emitter (db/datasource :assertion)]
     (pool/verify! runtime emitter)
+    (pool/verify! other-runtime other-emitter)
+    (is (= 4 (count (distinct [runtime emitter other-runtime other-emitter]))) "cada instância tem os próprios pools")
     (let [{:keys [realm-id user-id]} (it/account-fixture! admin runtime "Jornada por chave")
           realm (str realm-id)
           app (str (:id (apps/create! admin realm "Chave" (str user-id))))
@@ -85,6 +90,7 @@
           credential (:credential_id (run "add-key" public-file))
           [signing-keys _] (discovery-test/loaded-keys realm-id)
           enabled (server/handler runtime origin true signing-keys nil emitter)
+          other-enabled (server/handler other-runtime origin true signing-keys nil other-emitter)
           disabled (server/handler runtime origin true signing-keys)
           issuer (str origin "/realms/" realm)
           resource (services/audience origin realm-id)
@@ -98,8 +104,8 @@
                                        "client_assertion" assertion
                                        "resource" target
                                        "scope" "app:read"}))
-          by-secret (fn [secret]
-                      (token! enabled
+          by-secret (fn [handler secret]
+                      (token! handler
                               {"authorization" (str "Basic " (.encodeToString
                                                               (Base64/getEncoder)
                                                               (.getBytes (str service ":" secret)
@@ -113,7 +119,8 @@
                      (run "rotate" path)
                      (slurp path)))
           jti (str (UUID/randomUUID))
-          assertion (sign key service issuer jti)]
+          now (.getEpochSecond (Instant/now))
+          assertion (sign key service issuer jti now)]
       (testing "o kid não se repete no serviço"
         (is (= :assertion-key-exists (refusal-code #(run "add-key" public-file)))))
       (testing "a descoberta acompanha o emissor"
@@ -132,9 +139,9 @@
         (is (= [400 "invalid_target" nil] (refusal (by-key enabled assertion (str issuer "/outro")))))
         (is (= [0 0 0] (effects service-id))))
       (let [issued (by-key enabled assertion resource)]
-        (testing "a mesma asserção, com o resource certo, emite uma vez e a repetição não deixa efeito"
+        (testing "a asserção, com o resource certo, emite uma vez, e a repetição na outra instância não deixa efeito"
           (is (= 200 (:status issued)))
-          (is (= [400 "invalid_client" nil] (refusal (by-key enabled assertion resource))))
+          (is (= [400 "invalid_client" nil] (refusal (by-key other-enabled assertion resource))))
           (is (= [1 1 1] (effects service-id))))
         (testing "consumo, token e evento ligados à credencial cadastrada e à resposta"
           (is (= [{:same true}]
@@ -154,8 +161,12 @@
                   "SELECT actor, actor_role, connection_role, target::text AS target, correlation::text AS correlation
                      FROM public.service_events WHERE service_id=? AND action='issue'"
                   service-id))))
+        ;; Controle positivo da repetição: o mesmo iat e exp ainda valem na outra instância, só o jti muda.
+        (testing "na outra instância, outro jti emite: a recusa foi do jti já consumido"
+          (is (= 200 (:status (by-key other-enabled (sign key service issuer (str (UUID/randomUUID)) now) resource))))
+          (is (= [2 2 2] (effects service-id))))
         (let [secret (rotate "primeiro")
-              issued-by-secret (by-secret secret)]
+              issued-by-secret (by-secret other-enabled secret)]
           (testing "antes da revogação os dois tokens são aceitos na gestão"
             (is (= 200 (:status issued-by-secret)))
             (is (= 200 (:status (manage issued))))
@@ -165,13 +176,15 @@
             (is (= [401 "unauthenticated" "Bearer"] (refusal (manage issued))))
             (let [before (effects service-id)]
               (is (= [400 "invalid_client" nil]
-                     (refusal (by-key enabled (sign key service issuer (str (UUID/randomUUID))) resource))))
+                     (refusal (by-key enabled
+                                      (sign key service issuer (str (UUID/randomUUID)) (.getEpochSecond (Instant/now)))
+                                      resource))))
               (is (= before (effects service-id))))
             (is (= :assertion-key-exists (refusal-code #(run "add-key" public-file)))))
           (testing "Basic e a rotação dele continuam"
             (is (= 200 (:status (manage issued-by-secret))))
-            (is (= 200 (:status (by-secret secret))))
-            (is (= 200 (:status (by-secret (rotate "segundo")))))))))))
+            (is (= 200 (:status (by-secret enabled secret))))
+            (is (= 200 (:status (by-secret enabled (rotate "segundo")))))))))))
 
 (deftest a-service-key-issues-once-and-revocation-cuts-its-token
   (logging/with-limits 0 #(files/with-private-directory exercise!)))

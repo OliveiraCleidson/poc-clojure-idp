@@ -289,8 +289,9 @@
                 (check "linha do pedido capturada" (str/includes? (:log result) "http_request"))
                 (check "comando no log do banco" (str/includes? (:server result) "redeem_oauth_code_v4"))
                 (absent result))))
-          (is (= #{:status :sub :client-id :audience :scopes :openid? :nonce :jti :issued-at :intent-id :realm-id
-                   :auth-time :second-factor?}
+          (is (= 1 (count @signed)) "uma emissão chega ao assinador")
+          (is (false? (:openid? (first @signed))) "o pedido sem openid permanece sem essa indicação")
+          (is (= #{:status :sub :client-id :audience :scopes :openid? :nonce :jti :issued-at :intent-id :realm-id}
                  (set (mapcat keys @signed))))
           (check "o assinador não recebe a credencial"
                  (not-any? #(str/includes? (pr-str @signed) %) (traces (:client fx) (:secret fx)))))

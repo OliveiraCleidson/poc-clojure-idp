@@ -1,8 +1,10 @@
 (ns poc-idp.mfa-login-integration-test
   "Login com segundo fator pelas rotas Ring, sobre a V029 e a V030 reais e o pool de verificação real. Uma tentativa
   OIDC superada entre o desafio e a publicação cobra as duas cotas e não consome o passo; o passo que o pedido consumiu
-  não vale no login comum. As interceptações só observam e ordenam: sempre devolvem o que o original devolveu. Senha,
-  segredo, códigos, cookies, provas e digests só entram em asserção como booleano."
+  não vale no login comum, nem em outra instância. Nesse cenário há duas instâncias, cada uma com pool do runtime e de
+  verificação próprios, sobre o mesmo primário e na mesma JVM: não são processos nem hosts distintos. As interceptações
+  só observam e ordenam: sempre devolvem o que o original devolveu. Senha, segredo, códigos, cookies, provas e digests
+  só entram em asserção como booleano."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [next.jdbc :as jdbc]
@@ -81,6 +83,26 @@
          (let [verifier (pool/open! runtime nil (mfa-env))]
            (try (run admin runtime verifier)
                 (finally (pool/close! verifier))))))
+    (is (= before (logging/stored)))))
+
+(defn- with-replicas
+  "Como with-stack, com duas instâncias sobre o mesmo primário: cada uma com o seu pool do runtime e o seu pool de
+  verificação, abertos com a mesma configuração e a mesma chave, gerada uma vez para a dupla. Cada pool fecha por conta
+  própria, também em erro. Chama run com o pool :admin e as duas instâncias, {:runtime :verifier}."
+  [run]
+  (let [before (logging/stored)]
+    (logging/with-limits
+      0
+      #(let [env (mfa-env)]
+         (with-open [admin (db/datasource :admin)
+                     runtime-1 (db/datasource :runtime)
+                     runtime-2 (db/datasource :runtime)]
+           (let [verifier-1 (pool/open! runtime-1 nil env)]
+             (try
+               (let [verifier-2 (pool/open! runtime-2 nil env)]
+                 (try (run admin {:runtime runtime-1 :verifier verifier-1} {:runtime runtime-2 :verifier verifier-2})
+                      (finally (pool/close! verifier-2))))
+               (finally (pool/close! verifier-1)))))))
     (is (= before (logging/stored)))))
 
 (defn- account!
@@ -243,7 +265,24 @@
                "WHERE intent_id = ?")
           intent-id)))
 
-(defn- superseded-journey! [admin runtime verifier]
+(defn- login-on-the-other-instance!
+  "Sem interceptação: a instância que não inscreveu o fator entrega a sessão forte a outra conta, com o passo livre."
+  [admin {:keys [runtime verifier]} other-instance]
+  (let [account (account! admin "Login MFA na outra instância")
+        {:keys [credential step code clock]} (enrolled! admin runtime verifier account)
+        app (server/handler (:runtime other-instance) origin true nil nil nil (:verifier other-instance) clock)
+        response (common-login! app account code)
+        token (session-cookie response account)
+        factor (mfa/factor account)]
+    (is (= 303 (:status response)))
+    (holds (some? token))
+    (holds (only-session? account credential token))
+    (is (= [2 1] [(password-charges account) (:attempts factor)]))
+    (holds (= step (:last_step factor)))))
+
+(defn- superseded-journey! [admin {:keys [runtime verifier] :as instance-1} instance-2]
+  (holds (distinct? runtime (:runtime instance-2) (:datasource verifier) (:datasource (:verifier instance-2))))
+  (holds (java.util.Arrays/equals ^bytes (:encryption-key verifier) ^bytes (:encryption-key (:verifier instance-2))))
   (let [account (account! admin "Login MFA por pedido")
         client (oidc-client! admin account)
         _ (is (= 0 (password-charges account)))
@@ -251,9 +290,16 @@
         {:keys [credential step code previous clock]} (enrolled! admin runtime verifier account)
         wrong (first (remove (hash-set code previous) ["00000000" "00000001" "00000002"]))
         app (server/handler runtime origin true nil nil nil verifier clock)
+        app-2 (server/handler (:runtime instance-2) origin true nil nil nil (:verifier instance-2) clock)
+        ;; A instância do pool que publica, pelo primeiro argumento: só o número sai da interceptação.
+        instance (fn [datasource]
+                   (condp identical? datasource
+                     (:datasource verifier) 1
+                     (:datasource (:verifier instance-2)) 2
+                     :other))
         publish! login-verification/publish-session!
         reserve! intent/reserve-login-attempt!
-        ;; Por publicação: [ator, fator inscrito?, passo S?, vinculada?, retorno]. Nenhum valor do pedido.
+        ;; Por publicação: [ator, instância, fator inscrito?, passo S?, vinculada?, retorno]. Nenhum valor do pedido.
         publications (atom [])
         b-reservation (promise)
         release-b (promise)
@@ -282,12 +328,12 @@
 
     (let [request (open-request! app account client)]
       (with-redefs [login-verification/publish-session!
-                    (fn [& [_ _ used-credential used-step _ bound :as arguments]]
+                    (fn [& [datasource _ used-credential used-step _ bound :as arguments]]
                       (when (= :a *actor*)
                         (intercalate! request bound))
                       (let [published (apply publish! arguments)]
-                        (swap! publications conj [*actor* (= credential used-credential) (= step used-step)
-                                                  (some? bound) published])
+                        (swap! publications conj [*actor* (instance datasource) (= credential used-credential)
+                                                  (= step used-step) (some? bound) published])
                         published))
                     intent/reserve-login-attempt!
                     (fn [& arguments]
@@ -306,7 +352,7 @@
             (holds (= b-attempt (:attempt_id seen)))
             (is (= [3 2 0] [password (:attempts factor) sessions]))
             (holds (= (dec step) (:last_step factor)))
-            (is (= [[:a true true true false]] @publications))
+            (is (= [[:a 1 true true true false]] @publications))
             (is (= 200 status))
             (holds (str/includes? (str body) "A solicitação não pôde ser validada. Atualize a página e tente novamente."))
             (holds (and (nil? (get headers "location")) (nil? (get headers "set-cookie"))))
@@ -328,29 +374,33 @@
                       (controls request)))
             (is (= [4 3] [(password-charges account) (:attempts factor)]))
             (holds (= step (:last_step factor)))
-            (is (= [[:a true true true false] [:b true true true true]] @publications))
+            (is (= [[:a 1 true true true false] [:b 1 true true true true]] @publications))
             (let [decision (get! app (:path request) (str (:cookie request) "; idp_session_" (:realm-id account) "="
                                                           token))]
               (holds (and (= 200 (:status decision)) (str/includes? (str (:body decision)) "name=\"decision\""))))
 
-            ;; Cobrança 5, a última da janela: o passo que o pedido consumiu não vale no login comum.
-            (let [repeated (common-login! app account code)
+            ;; Cobrança 5, a última da janela: o passo que o pedido consumiu na instância 1 não vale no login da 2.
+            (let [repeated (common-login! app-2 account code)
                   after (mfa/factor account)]
               (holds (generic-refusal? repeated))
-              (is (= [[:a true true true false] [:b true true true true] [nil true true false false]] @publications)
-                  "a recusa veio da publicação comum")
+              (is (= [[:a 1 true true true false] [:b 1 true true true true] [nil 2 true true false false]]
+                     @publications)
+                  "a recusa veio da publicação comum, na instância 2")
               (is (= [5 4] [(password-charges account) (:attempts after)]) "cobrada e dentro das duas cotas")
               (holds (<= step (database-step) (inc step)))
               (holds (only-session? account credential token))
+              (holds (= {:attempt_id nil :session (.formatHex (HexFormat/of) (it/token-hash token))}
+                        (controls request)))
               (holds (= step (:last_step after)))))
           (finally
             (deliver release-b true)
             (when-let [running @b-login]
               (try (deref running 20000 nil)
-                   (catch Exception _ nil)))))))))
+                   (catch Exception _ nil))))))))
+  (login-on-the-other-instance! admin instance-1 instance-2))
 
 (deftest a-superseded-request-login-charges-both-quotas-and-keeps-the-step
-  (safely #(with-stack superseded-journey!)))
+  (safely #(with-replicas superseded-journey!)))
 
 (defn- factor-is-required! [admin runtime verifier]
   (let [account (account! admin "Login MFA comum")

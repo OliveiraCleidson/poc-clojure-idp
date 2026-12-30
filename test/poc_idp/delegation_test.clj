@@ -239,8 +239,7 @@
 
 (deftest mandates-are-operator-only-explicit-and-revoke-only-the-holder
   (with-open [admin-ds (db/datasource :admin)
-              runtime-ds (db/datasource :runtime)
-              migration-ds (db/datasource :migration)]
+              runtime-ds (db/datasource :runtime)]
     (let [{:keys [realm-a realm-b chief ana bruno ana-b]} (world! admin-ds "Mandato")
           app (server/handler runtime-ds origin false)
           a (str realm-a)
@@ -270,11 +269,11 @@
           (is (= "operator_required" (call runtime-ds "grant_admin" chief-token ana)) "delegado não nomeia")
           (is (= "operator_required" (call runtime-ds "revoke_admin" chief-token chief)) "delegado não remove")
           (is (= "session_invalid" (call runtime-ds "suspend" "" ana)))
-          (jdbc/execute! migration-ds ["GRANT SELECT ON realm_sessions TO idp_admin_like"])
           (with-open [root (superuser)]
-            (jdbc/execute! root ["GRANT USAGE ON SCHEMA idp_api TO idp_admin_like"])
-            (jdbc/execute! root ["GRANT EXECUTE ON FUNCTION idp_api.account_write(uuid, uuid, text, text, uuid) TO idp_admin_like"])
             (try
+              (jdbc/execute! root ["GRANT SELECT ON realm_sessions TO idp_admin_like"])
+              (jdbc/execute! root ["GRANT USAGE ON SCHEMA idp_api TO idp_admin_like"])
+              (jdbc/execute! root ["GRANT EXECUTE ON FUNCTION idp_api.account_write(uuid, uuid, text, text, uuid) TO idp_admin_like"])
               (with-open [lookalike (DriverManager/getConnection (System/getProperty "IDP_ADMIN_DATABASE_URL")
                                                                  "idp_admin_like" "synthetic-admin-like-only")]
                 (is (= "operator_required" (call lookalike "grant_admin" nil ana)) "EXECUTE sem membership não basta")
@@ -282,7 +281,8 @@
               (finally
                 (jdbc/execute! root ["REVOKE EXECUTE ON FUNCTION idp_api.account_write(uuid, uuid, text, text, uuid) FROM idp_admin_like"])
                 (jdbc/execute! root ["REVOKE USAGE ON SCHEMA idp_api FROM idp_admin_like"])
-                (jdbc/execute! root ["REVOKE SELECT ON realm_sessions FROM idp_admin_like"]))))
+                (jdbc/execute! root ["REVOKE SELECT ON realm_sessions FROM idp_admin_like"])
+                (jdbc/execute! root ["GRANT SELECT (realm_id, user_id) ON realm_sessions TO idp_admin_like"]))))
           (is (= untouched (state ana))))
         (testing "nomear exige alvo do próprio realm"
           (it/denied-without-data (cli "grant-admin" a (str (:id ana-b))) "not_found" a)

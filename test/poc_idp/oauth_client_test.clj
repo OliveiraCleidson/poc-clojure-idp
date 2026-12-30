@@ -343,6 +343,7 @@
         third-party "idp_oauth_terceiro_sintetico"
         reader "idp_oauth_leitor_sintetico"
         signature "idp_api.read_oauth_client(uuid, uuid, text)"
+        client-gap "acesso direto do runtime a application_clients"
         url #(str/replace (System/getProperty (str "IDP_" % "_DATABASE_URL")) "/poc_idp_local_test" (str "/" database))
         fixture #(-> (slurp (io/file "test/fixtures" %))
                      (str/replace "poc_idp_local_test" database)
@@ -370,13 +371,27 @@
                        ["migrate" #(migrate-v016! migrator)]
                        ["matriz" #(with-open [connection (d/superuser (url "ADMIN"))]
                                     (jdbc/execute! connection [(fixture "grants.sql")]))]]
-                refused! (fn [finding applied]
-                           (let [before (catalog)]
+                refused! (fn [scenario finding applied]
+                           (let [before (catalog)
+                                 issuer-prefix "ERROR: grants: emissor por asserção: "
+                                 issuer-item "idp_assertion_issuer alcança a tabela application_clients"]
                              (doseq [[path run] applied]
-                               (let [[state message] (refusal run)]
-                                 (is (= "42501" state) (str path ": " finding))
-                                 (is (str/includes? (str message) finding) (str path ": " message))
-                                 (is (= before (catalog)) (str path ": catálogo preservado"))))))]
+                               (let [[state message] (refusal run)
+                                     line (first (str/split-lines (str message)))
+                                     issuer-items (when (str/starts-with? line issuer-prefix)
+                                                    (str/split (subs line (count issuer-prefix)) #"; "))
+                                     state-ok? (= "42501" state)
+                                     reason-ok? (cond
+                                                  (= :public-client finding)
+                                                  (if (= "matriz" path)
+                                                    (boolean (some #{issuer-item} issuer-items))
+                                                    (str/includes? (str message) client-gap))
+                                                  :else (str/includes? (str message) finding))
+                                     catalog-ok? (= before (catalog))]
+                                 (testing (str scenario " / " path)
+                                   (is (true? state-ok?) "SQLSTATE esperado")
+                                   (is (true? reason-ok?) "motivo esperado")
+                                   (is (true? catalog-ok?) "catálogo preservado"))))))]
             (with-redefs [migrations/migrations (vec (take 15 migrations/migrations))]
               (migrations/migrate! migrator))
             (sql! (fixture "grants.sql"))
@@ -398,22 +413,25 @@
                   baseline (catalog)
                   absent? #(= [{:function nil}]
                               (d/query root "SELECT to_regprocedure(?)::text AS function" signature))]
-              (testing "leitura do dono em auditoria, antes da V016: migrate recusa e nada dela fica"
-                (doseq [[grant revoke finding]
-                        [["GRANT SELECT (actor_role) ON client_scope_sets TO idp_api_owner"
-                          "REVOKE SELECT (actor_role) ON client_scope_sets FROM idp_api_owner"
-                          "privilégio excessivo: client_scope_sets.actor_role:SELECT"]
-                         ["GRANT SELECT (correlation) ON api_resource_scopes TO idp_api_owner"
-                          "REVOKE SELECT (correlation) ON api_resource_scopes FROM idp_api_owner"
-                          "concessão inesperada ao dono"]
-                         ["GRANT SELECT (correlation) ON application_client_registrations TO idp_api_owner"
-                          "REVOKE SELECT (correlation) ON application_client_registrations FROM idp_api_owner"
-                          "concessão inesperada ao dono"]]]
-                  (jdbc/execute! migrator [grant])
-                  (try
-                    (refused! finding (take 2 paths))
-                    (is (absent?) finding)
-                    (finally (jdbc/execute! migrator [revoke])))))
+              (doseq [[scenario grant revoke finding]
+                      [["dono lê actor_role"
+                        "GRANT SELECT (actor_role) ON client_scope_sets TO idp_api_owner"
+                        "REVOKE SELECT (actor_role) ON client_scope_sets FROM idp_api_owner"
+                        "privilégio excessivo: client_scope_sets.actor_role:SELECT"]
+                       ["dono lê correlation em api_resource_scopes"
+                        "GRANT SELECT (correlation) ON api_resource_scopes TO idp_api_owner"
+                        "REVOKE SELECT (correlation) ON api_resource_scopes FROM idp_api_owner"
+                        "concessão inesperada ao dono"]
+                       ["dono lê correlation em application_client_registrations"
+                        "GRANT SELECT (correlation) ON application_client_registrations TO idp_api_owner"
+                        "REVOKE SELECT (correlation) ON application_client_registrations FROM idp_api_owner"
+                        "concessão inesperada ao dono"]]]
+                (jdbc/execute! migrator [grant])
+                (try
+                  (refused! (str "dono em auditoria antes da V016: " scenario) finding (take 2 paths))
+                  (testing "V016 ausente / migrate"
+                    (is (absent?) "função da V016 ausente"))
+                  (finally (jdbc/execute! migrator [revoke]))))
               (is (= baseline (catalog)) "desfeitos os desvios, o catálogo é o da V015")
               (is (:applied (migrate-v016! migrator)))
               (sql! (fixture "grants.sql"))
@@ -428,114 +446,114 @@
                     (run))
                   (is (= installed (catalog)))
                   (is (= populated (data))))
-                (testing "coluna fora do previsto ou com repasse para o dono"
-                  (doseq [[grant revoke finding]
-                          [["GRANT SELECT (occurred_at) ON client_scope_sets TO idp_api_owner"
-                            "REVOKE SELECT (occurred_at) ON client_scope_sets FROM idp_api_owner"
-                            "privilégio excessivo: client_scope_sets.occurred_at:SELECT"]
-                           ["GRANT SELECT (created_at) ON application_clients TO idp_api_owner"
-                            "REVOKE SELECT (created_at) ON application_clients FROM idp_api_owner"
-                            "privilégio excessivo: application_clients.created_at:SELECT"]
-                           ["GRANT SELECT (audience_uri) ON api_resources TO idp_api_owner WITH GRANT OPTION"
-                            "REVOKE GRANT OPTION FOR SELECT (audience_uri) ON api_resources FROM idp_api_owner"
-                            "privilégio excessivo: api_resources.audience_uri:SELECT"]]]
-                    (jdbc/execute! migrator [grant])
-                    (try
-                      (refused! finding (take 2 paths))
-                      (finally (jdbc/execute! migrator [revoke])))))
-                (testing "PUBLIC, terceiro com log silencioso e operador com EXECUTE"
-                  (sql! (str "ALTER ROLE " third-party " IN DATABASE " database " SET log_parameter_max_length = 0")
-                        (str "ALTER ROLE " third-party " IN DATABASE " database " SET log_parameter_max_length_on_error = 0")
-                        (str "GRANT USAGE ON SCHEMA idp_api TO " third-party))
-                  (doseq [[grantee finding]
-                          [["PUBLIC" "ACL inesperada em read_oauth_client: PUBLIC"]
-                           [third-party (str "ACL inesperada em read_oauth_client: " third-party)]
-                           ["idp_operator" "ACL inesperada em read_oauth_client: idp_operator"]]]
-                    (sql! (str "GRANT EXECUTE ON FUNCTION " signature " TO " grantee))
-                    (try
-                      (refused! finding (take 2 paths))
-                      (finally (sql! (str "REVOKE EXECUTE ON FUNCTION " signature " FROM " grantee)))))
-                  (sql! (str "REVOKE USAGE ON SCHEMA idp_api FROM " third-party)))
-                (testing "alcance só por SET ROLE, sem herança, sem mudar a ACL da função para o serviço"
-                  (sql! "GRANT idp_runtime TO idp_cli_operator WITH INHERIT FALSE, SET TRUE")
+                (doseq [[scenario grant revoke finding]
+                        [["dono lê occurred_at"
+                          "GRANT SELECT (occurred_at) ON client_scope_sets TO idp_api_owner"
+                          "REVOKE SELECT (occurred_at) ON client_scope_sets FROM idp_api_owner"
+                          "privilégio excessivo: client_scope_sets.occurred_at:SELECT"]
+                         ["dono lê created_at"
+                          "GRANT SELECT (created_at) ON application_clients TO idp_api_owner"
+                          "REVOKE SELECT (created_at) ON application_clients FROM idp_api_owner"
+                          "privilégio excessivo: application_clients.created_at:SELECT"]
+                         ["dono recebe grant option em audience_uri"
+                          "GRANT SELECT (audience_uri) ON api_resources TO idp_api_owner WITH GRANT OPTION"
+                          "REVOKE GRANT OPTION FOR SELECT (audience_uri) ON api_resources FROM idp_api_owner"
+                          "privilégio excessivo: api_resources.audience_uri:SELECT"]]]
+                  (jdbc/execute! migrator [grant])
                   (try
-                    (refused! "leitura OAuth ao alcance de idp_cli_operator" (take 2 paths))
-                    (finally (sql! "REVOKE idp_runtime FROM idp_cli_operator")))
-                  (sql! (str "GRANT EXECUTE ON FUNCTION " signature " TO " reader)
-                        (str "GRANT " reader " TO idp_cli_operator WITH INHERIT FALSE, SET TRUE"))
+                    (refused! scenario finding (take 2 paths))
+                    (finally (jdbc/execute! migrator [revoke]))))
+                (sql! (str "ALTER ROLE " third-party " IN DATABASE " database " SET log_parameter_max_length = 0")
+                      (str "ALTER ROLE " third-party " IN DATABASE " database " SET log_parameter_max_length_on_error = 0")
+                      (str "GRANT USAGE ON SCHEMA idp_api TO " third-party))
+                (doseq [[grantee finding]
+                        [["PUBLIC" "ACL inesperada em read_oauth_client: PUBLIC"]
+                         [third-party (str "ACL inesperada em read_oauth_client: " third-party)]
+                         ["idp_operator" "ACL inesperada em read_oauth_client: idp_operator"]]]
+                  (sql! (str "GRANT EXECUTE ON FUNCTION " signature " TO " grantee))
                   (try
-                    (refused! "leitura OAuth ao alcance de idp_cli_operator" paths)
-                    (finally (sql! (str "REVOKE " reader " FROM idp_cli_operator")
-                                   (str "REVOKE EXECUTE ON FUNCTION " signature " FROM " reader)))))
-                (testing "cada desvio isolado é recusado nos três caminhos, e sem ele os três voltam a passar"
-                  (let [client-gap "acesso direto do runtime a application_clients"
-                        reach #(str "leitura OAuth ao alcance de " %)
-                        set-only " WITH INHERIT FALSE, SET TRUE"]
-                    (doseq [[label grants revokes finding]
-                            (concat
-                             [["runtime lê a tabela do cliente"
-                               ["GRANT SELECT ON application_clients TO idp_runtime"]
-                               ["REVOKE SELECT ON application_clients FROM idp_runtime"]
-                               client-gap]
-                              ["runtime lê uma coluna do cliente"
-                               ["GRANT SELECT (redirect_uri) ON application_clients TO idp_runtime"]
-                               ["REVOKE SELECT (redirect_uri) ON application_clients FROM idp_runtime"]
-                               client-gap]
-                              ["PUBLIC lê uma coluna do cliente"
-                               ["GRANT SELECT (id) ON application_clients TO PUBLIC"]
-                               ["REVOKE SELECT (id) ON application_clients FROM PUBLIC"]
-                               client-gap]
-                              ["runtime assume, sem herança, quem lê o cliente"
-                               [(str "GRANT SELECT (redirect_uri) ON application_clients TO " reader)
-                                (str "GRANT " reader " TO idp_runtime" set-only)]
-                               [(str "REVOKE " reader " FROM idp_runtime")
-                                (str "REVOKE SELECT (redirect_uri) ON application_clients FROM " reader)]
-                               client-gap]
-                              ["outro login assume o runtime, sem herança"
-                               [(str "GRANT idp_runtime TO idp_admin_like" set-only)]
-                               ["REVOKE idp_runtime FROM idp_admin_like"]
-                               (reach "idp_admin_like")]
-                              ["terceiro herda o runtime, sem poder assumi-lo"
-                               [(str "GRANT idp_runtime TO " third-party " WITH INHERIT TRUE, SET FALSE")]
-                               [(str "REVOKE idp_runtime FROM " third-party)]
-                               (reach third-party)]
-                              ["terceiro assume quem tem EXECUTE"
-                               [(str "GRANT EXECUTE ON FUNCTION " signature " TO " reader)
-                                (str "GRANT " reader " TO " third-party set-only)]
-                               [(str "REVOKE " reader " FROM " third-party)
-                                (str "REVOKE EXECUTE ON FUNCTION " signature " FROM " reader)]
-                               (reach third-party)]
-                              ["terceiro com EXECUTE direto"
-                               [(str "GRANT EXECUTE ON FUNCTION " signature " TO " third-party)]
-                               [(str "REVOKE EXECUTE ON FUNCTION " signature " FROM " third-party)]
-                               (reach third-party)]]
+                    (refused! (str "EXECUTE read_oauth_client para " grantee) finding (take 2 paths))
+                    (finally (sql! (str "REVOKE EXECUTE ON FUNCTION " signature " FROM " grantee)))))
+                (sql! (str "REVOKE USAGE ON SCHEMA idp_api FROM " third-party))
+                (sql! "GRANT idp_runtime TO idp_cli_operator WITH INHERIT FALSE, SET TRUE")
+                (try
+                  (refused! "membership de operador" "leitura OAuth ao alcance de idp_cli_operator" (take 2 paths))
+                  (finally (sql! "REVOKE idp_runtime FROM idp_cli_operator")))
+                (sql! (str "GRANT EXECUTE ON FUNCTION " signature " TO " reader)
+                      (str "GRANT " reader " TO idp_cli_operator WITH INHERIT FALSE, SET TRUE"))
+                (try
+                  (refused! "membership transitivo" "leitura OAuth ao alcance de idp_cli_operator" paths)
+                  (finally (sql! (str "REVOKE " reader " FROM idp_cli_operator")
+                                 (str "REVOKE EXECUTE ON FUNCTION " signature " FROM " reader))))
+                (let [reach #(str "leitura OAuth ao alcance de " %)
+                      set-only " WITH INHERIT FALSE, SET TRUE"]
+                  (doseq [[label grants revokes finding]
+                          (concat
+                           [["runtime lê a tabela do cliente"
+                             ["GRANT SELECT ON application_clients TO idp_runtime"]
+                             ["REVOKE SELECT ON application_clients FROM idp_runtime"]
+                             client-gap]
+                            ["runtime lê uma coluna do cliente"
+                             ["GRANT SELECT (redirect_uri) ON application_clients TO idp_runtime"]
+                             ["REVOKE SELECT (redirect_uri) ON application_clients FROM idp_runtime"]
+                             client-gap]
+                            ["PUBLIC lê uma coluna do cliente"
+                             ["GRANT SELECT (id) ON application_clients TO PUBLIC"]
+                             ["REVOKE SELECT (id) ON application_clients FROM PUBLIC"]
+                             :public-client]
+                            ["runtime assume, sem herança, quem lê o cliente"
+                             [(str "GRANT SELECT (redirect_uri) ON application_clients TO " reader)
+                              (str "GRANT " reader " TO idp_runtime" set-only)]
+                             [(str "REVOKE " reader " FROM idp_runtime")
+                              (str "REVOKE SELECT (redirect_uri) ON application_clients FROM " reader)]
+                             client-gap]
+                            ["outro login assume o runtime, sem herança"
+                             [(str "GRANT idp_runtime TO idp_admin_like" set-only)]
+                             ["REVOKE idp_runtime FROM idp_admin_like"]
+                             (reach "idp_admin_like")]
+                            ["terceiro herda o runtime, sem poder assumi-lo"
+                             [(str "GRANT idp_runtime TO " third-party " WITH INHERIT TRUE, SET FALSE")]
+                             [(str "REVOKE idp_runtime FROM " third-party)]
+                             (reach third-party)]
+                            ["terceiro assume quem tem EXECUTE"
+                             [(str "GRANT EXECUTE ON FUNCTION " signature " TO " reader)
+                              (str "GRANT " reader " TO " third-party set-only)]
+                             [(str "REVOKE " reader " FROM " third-party)
+                              (str "REVOKE EXECUTE ON FUNCTION " signature " FROM " reader)]
+                             (reach third-party)]
+                            ["terceiro com EXECUTE direto"
+                             [(str "GRANT EXECUTE ON FUNCTION " signature " TO " third-party)]
+                             [(str "REVOKE EXECUTE ON FUNCTION " signature " FROM " third-party)]
+                             (reach third-party)]]
                              ;; MAINTAIN existe desde o PostgreSQL 17.
-                             (when (<= 170000 (:version (first (d/query root "SELECT current_setting('server_version_num')::int AS version"))))
-                               [["runtime com MAINTAIN no cliente"
-                                 ["GRANT MAINTAIN ON application_clients TO idp_runtime"]
-                                 ["REVOKE MAINTAIN ON application_clients FROM idp_runtime"]
-                                 client-gap]
-                                ["PUBLIC com MAINTAIN no cliente"
-                                 ["GRANT MAINTAIN ON application_clients TO PUBLIC"]
-                                 ["REVOKE MAINTAIN ON application_clients FROM PUBLIC"]
-                                 client-gap]
-                                ["runtime assume pg_maintain, sem herança"
-                                 [(str "GRANT pg_maintain TO idp_runtime" set-only)]
-                                 ["REVOKE pg_maintain FROM idp_runtime"]
-                                 client-gap]
-                                ["dono da API com MAINTAIN no cliente"
-                                 ["GRANT MAINTAIN ON application_clients TO idp_api_owner"]
-                                 ["REVOKE MAINTAIN ON application_clients FROM idp_api_owner"]
-                                 "application_clients:MAINTAIN"]]))]
-                      (testing label
-                        (apply sql! grants)
-                        (try
-                          (refused! finding paths)
-                          (finally (apply sql! revokes)))
-                        (doseq [[path run] paths]
-                          (is (nil? (refusal run)) (str label ", sem o desvio: " path)))))
-                    (testing "o operador continua lendo o cadastro do cliente"
-                      (is (= 1 (count (d/query operator "SELECT id, redirect_uri FROM application_clients")))))))
+                           (when (<= 170000 (:version (first (d/query root "SELECT current_setting('server_version_num')::int AS version"))))
+                             [["runtime com MAINTAIN no cliente"
+                               ["GRANT MAINTAIN ON application_clients TO idp_runtime"]
+                               ["REVOKE MAINTAIN ON application_clients FROM idp_runtime"]
+                               client-gap]
+                              ["PUBLIC com MAINTAIN no cliente"
+                               ["GRANT MAINTAIN ON application_clients TO PUBLIC"]
+                               ["REVOKE MAINTAIN ON application_clients FROM PUBLIC"]
+                               :public-client]
+                              ["runtime assume pg_maintain, sem herança"
+                               [(str "GRANT pg_maintain TO idp_runtime" set-only)]
+                               ["REVOKE pg_maintain FROM idp_runtime"]
+                               client-gap]
+                              ["dono da API com MAINTAIN no cliente"
+                               ["GRANT MAINTAIN ON application_clients TO idp_api_owner"]
+                               ["REVOKE MAINTAIN ON application_clients FROM idp_api_owner"]
+                               "application_clients:MAINTAIN"]]))]
+                    (apply sql! grants)
+                    (try
+                      (refused! label finding paths)
+                      (finally (apply sql! revokes)))
+                    (doseq [[path run] paths]
+                      (let [refusal-result (refusal run)
+                            accepted? (nil? refusal-result)]
+                        (testing (str label " / sem desvio " path)
+                          (is (true? accepted?) "sem recusa após retirar o desvio")))))
+                  (testing "o operador continua lendo o cadastro do cliente"
+                    (is (= 1 (count (d/query operator "SELECT id, redirect_uri FROM application_clients"))))))
                 (is (= installed (catalog)) "desfeitos os desvios, o catálogo volta")
                 (testing "a reversão devolve o catálogo da V015 e a V016 volta a aplicar"
                   (jdbc/with-transaction [tx migrator]

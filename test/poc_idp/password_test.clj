@@ -303,7 +303,7 @@
                                        :changed
                                        (catch clojure.lang.ExceptionInfo exception (:code (ex-data exception))))]
                       [outcome (zeroed? current-array new-array)]))]
-      (is (= [:invalid-password true] (attempt (:token ana) (:password ana) "")))
+      (is (= [:password-policy true] (attempt (:token ana) (:password ana) "curta")))
       (is (= [:session-invalid true] (attempt (str/join (repeat 43 "A")) (:password ana) (new-secret))))
       (is (= [:current-password-refused true] (attempt (:token ana) (new-secret) (new-secret))))
       (is (= [:current-password-refused true]

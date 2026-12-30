@@ -908,13 +908,21 @@
   (with-open [admin-ds (db/datasource :admin)
               runtime-ds (db/datasource :runtime)
               issuer (d/connect "RECOVERY")]
+    (clean!)
     (let [realm (:id (realms/create! admin-ds (str "Recuperação rehash " (UUID/randomUUID))))
           weak {:version 19 :iterations 1 :memory-kib 1024 :parallelism 1}
           account (with-redefs-fn {#'poc-idp.password-hash-provider/parameters weak}
                     #(d/account! admin-ds realm "rehash-recovery"))
           prior-token (d/login runtime-ds account)
           prior-session (auth/session-user runtime-ds realm prior-token)
-          {:keys [code]} (issue! runtime-ds issuer account)
+          issued (issue! runtime-ds issuer account)
+          _ (do
+              (holds (= realm (:claim_realm issued)) "a reserva pertence ao realm da conta sintética")
+              (holds (boolean (some #(and (= (:claim_recovery issued) (:recovery_id %))
+                                          (= (:id account) (:user_id %)))
+                                    (rows-of account)))
+                     "a reserva corresponde à recuperação da conta sintética"))
+          code (:code issued)
           entered (CountDownLatch. 1)
           release (CountDownLatch. 1)
           candidate? (atom false)
