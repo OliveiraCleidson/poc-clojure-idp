@@ -1,7 +1,8 @@
 (ns poc-idp.oauth-authentication-evidence-test
-  "OAuth-06, OAuth-07, SES-05 e RES-11 parciais: auth_time, acr e amr do ID token vêm da sessão de senha que aprovou o
-  código, e só a V4 do resgate devolve essa evidência. Exige a V029 e a V030. Usa o mesmo contêiner da integração e só
-  dados sintéticos; o segundo fator não é exercitado aqui porque nada o publica."
+  "OAuth-05, OAuth-06, OAuth-07, AUTH-10, SES-05 e RES-11 parciais: auth_time, acr e amr do ID token vêm da sessão que
+  aprovou o código, de senha ou de senha e TOTP, ainda que o acr_values gravado no pedido aponte para o outro caso. Só a
+  V4 do resgate devolve essa evidência. Exige a V029 e a V030. Usa o mesmo contêiner da integração e só dados
+  sintéticos."
   (:require [clojure.data.json :as json]
             [clojure.test :refer [deftest is testing]]
             [next.jdbc :as jdbc]
@@ -10,13 +11,16 @@
             [poc-idp.db :as db]
             [poc-idp.delegation-test :as d]
             [poc-idp.integration-test :as it]
+            [poc-idp.mfa-enrollment :as enrollment]
+            [poc-idp.mfa-login-integration-test :as mfa-login-test]
             [poc-idp.oauth-confidential-test :as confidential-test]
             [poc-idp.oauth-exchange-signing-test :as signing-test]
             [poc-idp.oauth-redemption-test :as redemption-test]
             [poc-idp.oauth-refresh-policy-test :as policy-test]
             [poc-idp.oauth.exchange :as exchange]
             [poc-idp.oauth.signing :as signing])
-  (:import [java.sql Timestamp]))
+  (:import [java.sql Timestamp]
+           [java.util HexFormat UUID]))
 
 (def ^:private fixture! @#'redemption-test/fixture!)
 (def ^:private approve-code! @#'redemption-test/issue!)
@@ -26,6 +30,9 @@
 (def ^:private enable-refresh! @#'policy-test/enable!)
 (def ^:private ephemeral-keys @#'signing-test/ephemeral-keys)
 (def ^:private opened @#'signing-test/opened)
+(def ^:private with-stack @#'mfa-login-test/with-stack)
+(def ^:private safely @#'mfa-login-test/safely)
+(def ^:private confirmed-factor! @#'mfa-login-test/confirmed-factor!)
 
 (def ^:private origin "https://idp.example.test")
 
@@ -39,7 +46,7 @@
   [label f]
   (try (f)
        (catch Exception cause
-         (throw (ex-info (str "falha na prova: " label) {:class (.getName (class cause))})))))
+         (throw (ex-info (str "falha na prova: " label) {:signal label :class (.getName (class cause))})))))
 
 (defn- session-of
   "A sessão que aprovou a intenção, lida sem enviar token nem digest."
@@ -48,6 +55,30 @@
           (str "SELECT s.created_at, s.last_seen_at FROM realm_sessions s "
                "JOIN oauth_consents k ON k.session_hash = s.token_hash WHERE k.intent_id = ?")
           intent-id)))
+
+(defn- approval-of
+  "A preferência gravada no pedido e a sessão que o consentimento vinculou."
+  [intent-id]
+  (guarded "consentimento"
+           #(first (it/independent-query
+                    (str "SELECT array_to_string(c.acr_values, ' ') AS preference, s.created_at, s.mfa_credential_id, "
+                         "encode(k.session_hash, 'hex') AS session FROM oauth_consents k "
+                         "JOIN oauth_intent_controls c ON c.intent_id = k.intent_id "
+                         "JOIN realm_sessions s ON s.realm_id = k.realm_id AND s.user_id = k.user_id "
+                         "AND s.token_hash = k.session_hash WHERE k.intent_id = ?")
+                    intent-id))))
+
+(defn- bound-to?
+  "O consentimento guarda essa preferência e o digest dessa sessão, com essa versão de fator, nil sem fator. A
+  comparação é local: token e digest não vão à consulta."
+  [approval session preference credential]
+  (= [preference (.formatHex (HexFormat/of) (it/token-hash session)) credential]
+     ((juxt :preference :session :mfa_credential_id) approval)))
+
+(defn- without-evidence?
+  "Claims ausentes só contam num mapa: opened devolve nil para assinatura que não confere."
+  [access]
+  (and (map? access) (not-any? #(contains? access %) ["auth_time" "acr" "amr"])))
 
 (defn- shift-creation!
   "Como manutenção confiável, move o instante de criação da sessão que aprovou a intenção."
@@ -93,17 +124,21 @@
               runtime-ds (db/datasource :runtime)]
     (let [{:keys [realm-id session] :as fx} (fixture! admin-ds runtime-ds "Evidência")
           [signing-keys] (ephemeral-keys realm-id)
-          first-code (approve-code! runtime-ds fx {:openid? true :nonce "nonce sintetico A"})
+          first-code (approve-code! runtime-ds fx {:openid? true :nonce "nonce sintetico A"
+                                                   :acr-values ["urn:poc-idp:acr:pwd-totp"]})
           second-code (approve-code! runtime-ds fx {:openid? true :nonce "nonce sintetico B"})
           before (session-of (:intent-id first-code))
           authenticated (.getEpochSecond (.toInstant ^Timestamp (:created_at before)))]
+      (check "preferência pelo fator gravada e sessão de senha no consentimento"
+             (bound-to? (approval-of (:intent-id first-code)) session "urn:poc-idp:acr:pwd-totp" nil))
       ;; auth_time e iat são segundos inteiros: a troca acontece num segundo posterior ao do login.
       (Thread/sleep 1100)
       (let [{:keys [access id]} (claims runtime-ds signing-keys realm-id (:grant first-code))]
+        (check "dois tokens com assinatura conferida" (and (map? access) (map? id)))
         (check "auth_time é o do login" (= authenticated (get id "auth_time")))
         (check "auth_time anterior ao iat" (< (get id "auth_time") (get id "iat")))
         (check "sessão de senha" (= ["urn:poc-idp:acr:pwd" ["pwd"]] [(get id "acr") (get id "amr")]))
-        (check "token de acesso sem as claims" (not-any? #(contains? access %) ["auth_time" "acr" "amr"]))
+        (check "token de acesso sem as claims" (without-evidence? access))
         (testing "o toque da sessão não muda o instante"
           (check "sessão tocada" (some? (guarded "toque" #(auth/session-user runtime-ds realm-id session))))
           (let [after (session-of (:intent-id first-code))]
@@ -113,6 +148,36 @@
           (let [later (:id (claims runtime-ds signing-keys realm-id (:grant second-code)))]
             (check "mesmo auth_time depois do toque" (= authenticated (get later "auth_time")))
             (check "sempre anterior ao iat" (< authenticated (get later "iat")))))))))
+
+(deftest the-id-token-of-a-reused-strong-session-states-the-factor-despite-a-password-preference
+  (safely
+   (fn []
+     (with-stack
+       (fn [admin-ds runtime-ds verifier]
+         (let [{:keys [realm-id user-id email ^String password] :as fx} (fixture! admin-ds runtime-ds "Evidência forte")
+               authorization (:authorization
+                              (enrollment/authorize! admin-ds realm-id user-id :enrollment (UUID/randomUUID)))
+               {:keys [credential step code]} (confirmed-factor! runtime-ds verifier fx authorization)
+                ;; Login comum, fora de qualquer pedido: a intenção abaixo só reutiliza a sessão.
+               session (:session (guarded "login forte"
+                                          #(auth/login-session! runtime-ds realm-id email (.toCharArray password)
+                                                                (UUID/randomUUID)
+                                                                {:code code :verifier verifier
+                                                                 :clock (constantly (* 30000 step))})))
+               _ (check "sessão forte criada" (string? session))
+               [signing-keys] (ephemeral-keys realm-id)
+               {:keys [intent-id grant]} (approve-code! runtime-ds (assoc fx :session session)
+                                                        {:openid? true :nonce "nonce sintetico forte"
+                                                         :acr-values ["urn:poc-idp:acr:pwd"]})
+               approval (approval-of intent-id)
+               {:keys [access id]} (claims runtime-ds signing-keys realm-id grant)]
+           (check "preferência por senha gravada e sessão forte no consentimento"
+                  (and (uuid? credential) (bound-to? approval session "urn:poc-idp:acr:pwd" credential)))
+           (check "dois tokens com assinatura conferida" (and (map? access) (map? id)))
+           (check "auth_time é o da sessão forte"
+                  (= (.getEpochSecond (.toInstant ^Timestamp (:created_at approval))) (get id "auth_time")))
+           (check "senha e TOTP" (= ["urn:poc-idp:acr:pwd-totp" ["pwd" "otp"]] [(get id "acr") (get id "amr")]))
+           (check "token de acesso sem as claims" (without-evidence? access))))))))
 
 (deftest inconsistent-evidence-undoes-the-redemption-and-the-first-generation
   (with-open [admin-ds (db/datasource :admin)
