@@ -182,7 +182,7 @@ Consulte os guias de [validação operacional](docs/validacao-operacional.md) e 
 
 | Unidade | Escala horizontal | Estado e concorrência | Sobreposição |
 | --- | --- | --- | --- |
-| Web/IdP | não validada; operar com uma réplica | sessões no PostgreSQL, Argon2 e limite de tentativas; uma JVM validada contra corrida local | sem sobreposição até validar chaves, limites e concorrência entre réplicas/revisões |
+| Web/IdP | não para este perfil. Operar com uma réplica | sessões no PostgreSQL, Argon2 e limite de tentativas; uma JVM validada contra corrida local | parar completamente a instância anterior antes de iniciar a substituta, com indisponibilidade prevista. Sobreposição exige validar chaves, limites e concorrência entre réplicas/revisões |
 | Migration | não; serial | catálogo V001–V036; há chamadas paralelas e reaplicações no script E2E, sem prova isolada do mecanismo de lock nem garantia geral de recuperação | uma execução por instalação; siga o [roteiro operacional](docs/validacao-operacional.md) |
 | Administração/provisionamento | não; serial recomendado | acesso direto ao banco; provisionamento idempotente por realm/e-mail | uma execução por operador |
 
