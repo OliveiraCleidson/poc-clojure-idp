@@ -2,6 +2,7 @@
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [next.jdbc :as jdbc]
             [poc-idp.auth :as auth]
             [poc-idp.cli :as cli]
             [poc-idp.clients :as clients]
@@ -15,6 +16,87 @@
             [poc-idp.test-support :as test-support]
             [poc-idp.user-contract :as user-contract])
   (:import [java.util.logging Handler Level LogRecord Logger]))
+
+(deftest realm-rename-calls-narrow-function-and-carries-correlation-outside-data
+  (let [realm-id (java.util.UUID/randomUUID)
+        correlation (java.util.UUID/randomUUID)
+        calls (atom [])
+        row {:id realm-id :display_name "Realm" :active true}]
+    (with-redefs [jdbc/execute-one! (fn [_ params options]
+                                      (swap! calls conj [params options])
+                                      row)]
+      (let [result (realms/rename! :admin (str realm-id) "Realm" correlation)]
+        (is (= 1 (count @calls)))
+        (is (= ["SELECT id, display_name, active, created_at FROM idp_installation.rename_realm(?, ?, ?)"
+                realm-id "Realm" correlation]
+               (ffirst @calls)))
+        (is (= correlation (:operation-correlation (meta result))))
+        (is (= row result)))))
+  (let [realm-id (java.util.UUID/randomUUID)
+        correlation (java.util.UUID/randomUUID)]
+    (with-redefs [jdbc/execute-one! (fn [& _] nil)]
+      (let [data (try (realms/rename! :admin (str realm-id) "Realm" correlation)
+                      (catch clojure.lang.ExceptionInfo exception (ex-data exception)))]
+        (is (= :not-found (:code data)))
+        (is (= correlation (:operation-correlation data))))))
+  (let [calls (atom 0)]
+    (with-redefs [jdbc/execute-one! (fn [& _] (swap! calls inc))]
+      (is (= {:code :invalid-uuid}
+             (try (realms/rename! :admin "not-a-uuid" "Realm" (java.util.UUID/randomUUID))
+                  (catch clojure.lang.ExceptionInfo exception (ex-data exception))))
+          "sem operação tentada não há correlação"))
+    (is (zero? @calls))))
+
+(deftest cli-rename-envelope-reuses-operation-correlation
+  (let [correlation (java.util.UUID/randomUUID)
+        output (atom nil)]
+    (with-redefs [cli/execute (fn [_] (with-meta {:id "synthetic"} {:operation-correlation correlation}))
+                  db/log-json! (fn [line] (reset! output (json/read-str line)))]
+      (cli/-main "realm" "rename" "synthetic" "Name")
+      (is (= (str correlation) (get @output "correlation")))
+      (is (not (contains? (get @output "data") "correlation")))))
+  (let [realm-id #uuid "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+        opened (atom 0)
+        sent (atom [])
+        warnings (java.io.StringWriter.)
+        row {:id realm-id :display_name "Realm" :active true}
+        run (fn [operation answer & values]
+              (binding [*err* warnings]
+                (with-redefs [db/datasource (fn [& _] (swap! opened inc) :admin)
+                              db/close! (fn [_] (throw (IllegalStateException. "fechamento sintético")))
+                              jdbc/execute-one! (fn [_ params _] (swap! sent conj params) (answer))]
+                  (try (cli/execute (into ["realm" operation] values))
+                       (catch Exception exception exception)))))]
+    (testing "UUID abreviado é recusado antes de abrir o pool"
+      (let [refused (run "rename" (constantly row) "1-1-1-1-1" "Realm")]
+        (is (= {:code :invalid-uuid} (ex-data refused)))
+        (is (= [0 []] [@opened @sent]))))
+    (testing "UUID completo em maiúsculas é aceito e o fechamento não troca o resultado"
+      (let [result (run "rename" (constantly row) (str/upper-case (str realm-id)) "Realm")
+            [_ target _ correlation] (first @sent)]
+        (is (= row result))
+        (is (= [1 1 realm-id] [@opened (count @sent) target]))
+        (is (= correlation (:operation-correlation (meta result))))))
+    (testing "fechamento falho não troca a falha nem cria data sem estado"
+      (doseq [[answer code exit]
+              [[#(throw (java.sql.SQLException. "detalhe sintético" "08006")) "database_unavailable" 5]
+               [(constantly nil) "not_found" 4]]]
+        (let [before (count @sent)
+              failure (run "rename" answer (str realm-id) "Realm")
+              correlation (last (peek @sent))
+              report (#'cli/failure-report failure)]
+          (is (= (inc before) (count @sent)) "uma chamada, sem repetição")
+          (is (= correlation (:operation-correlation (ex-data failure))))
+          (is (= [exit code (str correlation)]
+                 [(:exit report) (get-in report [:values "error" "code"]) (get-in report [:values "correlation"])]))
+          (is (= #{"ok" "error" "correlation"} (set (keys (:values report)))))
+          (is (not (str/includes? (pr-str report) "detalhe sintético"))))))
+    (testing "o aviso é uma linha à parte, sem ok e com correlação própria"
+      (let [lines (mapv json/read-str (str/split-lines (str warnings)))]
+        (is (= (repeat 3 ["pool_close_failed" false]) (map (juxt #(get % "event") #(contains? % "ok")) lines)))
+        (is (not-any? (set (map (comp str last) @sent)) (map #(get % "correlation") lines)))))
+    (testing "os demais comandos de realm seguem como antes"
+      (is (instance? IllegalStateException (run "get" (constantly row) "1-1-1-1-1"))))))
 
 (deftest email-normalization-and-validation
   (testing "trims and lowercases valid addresses"

@@ -31,3 +31,11 @@ OAuth/OIDC padrão pode ser atendido por biblioteca estabelecida. Não há clien
 ## Python
 
 A avaliação de Python é condicional e genérica. Não há consumidor Python concreto no recorte, e nenhum gerador Python foi executado, instalado ou prometido. Uma decisão futura muda se surgir cliente genérico com necessidade desta operação própria, requisito de protocolo, dependências compatíveis com a sessão externa e uma prova dos campos e das recusas sem expor credenciais.
+
+## Contrato RenameRealm
+
+`RenameRealm` define `POST /realms/{masterRealmId}/installation/realms/{targetRealmId}/rename` em `RealmAdminService`. `masterRealmId` é o realm master que autentica a sessão. O contrato dos UUIDs dos labels, do corpo JSON e do nome está descrito na operação Smithy; o nome não pode ser vazio nem composto somente por espaços. A resposta contém `changed` e, quando disponível, a correlação vem no cabeçalho `x-correlation-id`.
+
+A sessão forte exige confirmação da credencial atual do titular na própria sessão, mandato e fatores vigentes no realm master e acesso atual e exato do titular à tupla registrada do console. Acesso isolado, delegado ou de serviço não autoriza. O cookie da sessão é externo ao comando gerado: somente o transporte confiável desta operação o insere, junto do cookie CSRF master, `X-CSRF-Token` e `Origin`, depois de validar destino, TLS e método. A guarda valida sessão e correspondência CSRF/origem. A chamada usa `maxAttempts=1`, recusa redirects e não é repetida automaticamente após resposta perdida.
+
+Os erros JSON são 400 `invalid_request` para IDs, corpo ou nome inválidos; 401 `unauthenticated` para sessão inválida ou vencida; 403 `request_rejected` para recusa estrutural da guarda ou `forbidden` sem autoridade, independentemente da existência do alvo; 404 `not_found` para alvo ausente somente após autorização; e 503 `unavailable`. Texto livre, corpo não JSON e falha de transporte não são convertidos em erro de domínio conhecido. Depois de resposta perdida, o chamador verifica o estado e o operador pode conferir a trilha por ator, alvo, intervalo e correlação, se disponível; o resultado pode permanecer inconclusivo e o nome não prova autoria. Nome idêntico retorna `changed=false` sem reescrita, com tentativa auditada e correlação.

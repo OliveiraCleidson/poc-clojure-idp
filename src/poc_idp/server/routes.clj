@@ -160,6 +160,12 @@
       (when (and action (= rid (str realm)) (= aid (str app)) (or (nil? tid) (= tid (str target))))
         [realm app action target]))))
 
+(defn installation-rename-route
+  "[master alvo], como vieram no caminho, da troca de nome pela instalação, com qualquer método, ou nil."
+  [{:keys [uri]}]
+  (when-let [[_ master target] (re-matches #"/realms/([^/]+)/installation/realms/([^/]+)/rename" (str uri))]
+    [master target]))
+
 ;; --- políticas --------------------------------------------------------------
 
 (defn reads-own-body?
@@ -169,7 +175,8 @@
                (management-route request)
                (introspection-realm request)
                (userinfo-realm request)
-               (logout-route request))))
+               (logout-route request)
+               (installation-rename-route request))))
 
 (defn reads-own-form?
   "A rota lê query e corpo por conta própria, sem wrap-params."
@@ -181,7 +188,8 @@
                (management-route request)
                (introspection-realm request)
                (userinfo-realm request)
-               (logout-route request))))
+               (logout-route request)
+               (installation-rename-route request))))
 
 (defn csrf-match-omitted?
   "O log do pedido registra csrf_match nulo."
@@ -193,7 +201,8 @@
                (management-route request)
                (introspection-realm request)
                (userinfo-realm request)
-               (logout-route request))))
+               (logout-route request)
+               (installation-rename-route request))))
 
 (defn oversize-csrf-match-omitted?
   "O log da recusa por tamanho registra csrf_match nulo. Só as telas do pedido de autorização: a concessão grava false."

@@ -7,8 +7,10 @@ use smithy.api#http
 use smithy.api#httpError
 use smithy.api#httpHeader
 use smithy.api#httpLabel
+use smithy.api#length
 use smithy.api#httpQuery
 use smithy.api#required
+use smithy.api#sensitive
 use smithy.api#readonly
 
 @documentation("Administração humana do realm e gestão delegada por aplicação.")
@@ -24,7 +26,8 @@ service RealmAdminService {
         GrantAccess,
         RevokeAccess,
         CancelInvitation,
-        ResendInvitation]
+        ResendInvitation,
+        RenameRealm]
 }
 
 @readonly
@@ -96,7 +99,7 @@ structure ApiErrorBody {
     code: String
 }
 
-@documentation("HTTP 400 with JSON error.code = invalid_request for invalid list pagination or query parameters.")
+@documentation("HTTP 400 with JSON error.code = invalid_request for invalid list pagination or query parameters. RenameRealm also uses this code for invalid labels, malformed or repeated JSON fields, and invalid names.")
 @error("client")
 @httpError(400)
 structure InvalidRequest {
@@ -107,7 +110,7 @@ structure InvalidRequest {
     correlationId: String
 }
 
-@documentation("HTTP 401 com JSON error.code = unauthenticated. Em ListRealmUsers, falta uma sessão humana válida no realm. Na gestão delegada, o Bearer de serviço está ausente, inválido, expirado ou revogado, ou o serviço ou o realm não está mais ativo.")
+@documentation("HTTP 401 com JSON error.code = unauthenticated. Em ListRealmUsers, falta uma sessão humana válida no realm. Na gestão delegada, o Bearer de serviço está ausente, inválido, expirado ou revogado, ou o serviço ou o realm não está mais ativo. Em RenameRealm, a sessão master é inválida ou expirou.")
 @error("client")
 @httpError(401)
 structure Unauthenticated {
@@ -118,7 +121,7 @@ structure Unauthenticated {
     correlationId: String
 }
 
-@documentation("HTTP 403 com JSON error.code = forbidden. Em ListRealmUsers, a sessão humana é válida, mas a conta não tem mandato de administração no realm. Na gestão delegada, o token de serviço é válido, mas pertence a outra aplicação ou não tem o escopo da operação.")
+@documentation("HTTP 403 com JSON error.code = forbidden. Em ListRealmUsers, a sessão humana é válida, mas a conta não tem mandato de administração no realm. Na gestão delegada, o token de serviço é válido, mas pertence a outra aplicação ou não tem o escopo da operação. Em RenameRealm, ausência de autoridade usa forbidden sem revelar existência do alvo; falhas da guarda de sessão/Origin/CSRF usam request_rejected.")
 @error("client")
 @httpError(403)
 structure Forbidden {
@@ -129,7 +132,7 @@ structure Forbidden {
     correlationId: String
 }
 
-@documentation("HTTP 404 with JSON error.code = not_found when the realm does not exist or the method/path is not handled.")
+@documentation("HTTP 404 with JSON error.code = not_found when the realm does not exist or the method/path is not handled. RenameRealm may reveal an absent target only after authorization.")
 @error("client")
 @httpError(404)
 structure NotFound {
@@ -279,6 +282,56 @@ operation ResendInvitation {
     }
     output: MutationResult
     errors: [InvalidRequest, Unauthenticated, Forbidden, NotFound, Conflict, Unavailable]
+}
+
+@documentation("Contrato HTTP RenameRealm. Exige sessão humana forte do titular, com sua credencial atual confirmada dentro da própria sessão, mandato vigente no realm master e acesso exato do titular à tupla registrada do console. O servidor valida sessão, Origin, cookies únicos de sessão e CSRF master, e exatamente um cabeçalho X-CSRF-Token; recusa estrutural da guarda retorna 403 request_rejected. Sessão inválida ou vencida retorna 401 unauthenticated. Acesso isolado, delegado ou de serviço não autoriza. O corpo JSON UTF-8 completo, incluindo espaços e escapes, não pode exceder 2048 bytes; acima do limite retorna 400 invalid_request. O transporte confiável valida destino, TLS e método, configura maxAttempts=1, recusa redirects e não repete automaticamente após resposta perdida. Depois de falha ambígua, o estado deve ser verificado e o operador pode conferir a trilha por ator, alvo, intervalo e correlação somente quando disponível; o resultado pode permanecer inconclusivo e o novo nome não prova autoria. Nome idêntico retorna changed=false sem reescrita, com tentativa auditada e correlação. Erros JSON: 400 invalid_request para IDs, corpo ou nome inválidos; 403 forbidden sem autoridade, independentemente da existência do alvo; 404 not_found para alvo ausente somente após autorização; 503 unavailable. Não inferir erro conhecido de texto livre.")
+@http(method: "POST", uri: "/realms/{masterRealmId}/installation/realms/{targetRealmId}/rename", code: 200)
+operation RenameRealm {
+    input: RenameRealmInput
+    output: RenameRealmOutput
+    errors: [InvalidRequest, Unauthenticated, Forbidden, NotFound, Unavailable]
+}
+
+@sensitive
+string CsrfToken
+
+@length(min: 36, max: 36)
+@pattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+string RenameMasterRealmId
+
+@length(min: 36, max: 36)
+@pattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+string RenameTargetRealmId
+
+structure RenameRealmInput {
+    @required
+    @httpLabel
+    @documentation("UUID canônico completo de realm, em minúsculas, validado também pelo servidor. É o realm master que autentica a sessão; não é o identificador de uma instalação.")
+    masterRealmId: RenameMasterRealmId
+
+    @required
+    @httpLabel
+    @documentation("UUID canônico completo do realm de destino, em minúsculas e distinto de masterRealmId no servidor.")
+    targetRealmId: RenameTargetRealmId
+
+    @required
+    @httpHeader("X-CSRF-Token")
+    @documentation("Cabeçalho confidencial obrigatório. O valor é validado junto com o cookie da sessão do realm master e Origin pelo transporte confiável de mesma origem; não registrar nem incluir em URL.")
+    csrfToken: CsrfToken
+
+    @required
+    @length(min: 1, max: 120)
+    @documentation("Corpo JSON UTF-8 completo limitado a 2048 bytes, inclusive espaços e escapes; acima disso retorna 400 invalid_request. Após decodificar, deve haver exatamente um par com chave name (grafia escapada aceita), sem duplicatas inclusive mistas nem pares extras. O valor tem de 1 a 120 escalares Unicode, não bytes, rejeitando branco e controles. O servidor não normaliza silenciosamente o nome; igualdade exata com o nome atual produz changed=false sem reescrita.")
+    name: String
+}
+
+structure RenameRealmOutput {
+    @required
+    changed: Boolean
+
+    @httpHeader("x-correlation-id")
+    @documentation("Identificador de correlação opcional no cabeçalho HTTP, fora do corpo JSON.")
+    correlationId: String
 }
 
 list Scopes { member: String }

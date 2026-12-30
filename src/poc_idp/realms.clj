@@ -36,13 +36,21 @@
   (jdbc/execute! ds ["SELECT id, display_name, active, created_at FROM realms ORDER BY created_at, id"]
                  {:builder-fn rs/as-unqualified-lower-maps}))
 
-(defn rename! [ds id name]
+(defn rename! [ds id name correlation]
   (validate-name name)
-  (or (jdbc/execute-one! ds
-                         ["UPDATE realms SET display_name = ? WHERE id = ? RETURNING id, display_name, active, created_at"
-                          name (parse-id id)]
-                         {:builder-fn rs/as-unqualified-lower-maps})
-      (throw (ex-info "Realm não encontrado" {:code :not-found}))))
+  (let [target (parse-id id)
+        row (try
+              (jdbc/execute-one! ds
+                                 ["SELECT id, display_name, active, created_at FROM idp_installation.rename_realm(?, ?, ?)"
+                                  target name correlation]
+                                 {:builder-fn rs/as-unqualified-lower-maps})
+              (catch Exception exception
+                (throw (ex-info "Falha ao renomear realm"
+                                (assoc (or (ex-data exception) {}) :operation-correlation correlation)
+                                exception))))]
+    (if row
+      (with-meta row {:operation-correlation correlation})
+      (throw (ex-info "Realm não encontrado" {:code :not-found :operation-correlation correlation})))))
 
 (defn set-active! [ds id active]
   (let [id (parse-id id)]

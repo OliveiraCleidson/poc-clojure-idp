@@ -17,6 +17,7 @@
             [poc-idp.oauth-authentication-unit-test]
             [poc-idp.discovery-route-test]
             [poc-idp.grants-route-test]
+            [poc-idp.installation-rename-route-unit-test]
             [poc-idp.oauth-discovery-test]
             [poc-idp.oauth-introspection-route-unit-test]
             [poc-idp.oauth-introspection-token-unit-test]
@@ -45,6 +46,7 @@
                                              'poc-idp.token-route-test
                                              'poc-idp.discovery-route-test
                                              'poc-idp.grants-route-test
+                                             'poc-idp.installation-rename-route-unit-test
                                              'poc-idp.client-credential-unit-test
                                              'poc-idp.client-assertion-unit-test
                                              'poc-idp.client-assertion-http-unit-test

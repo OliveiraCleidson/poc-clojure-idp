@@ -8,6 +8,8 @@ DECLARE
     v_runtime_name name := COALESCE(NULLIF(current_setting('idp.runtime_login', true), ''), 'idp_runtime');
     v_runtime oid;
     v_api_owner oid := to_regrole('idp_api_owner');
+    -- Opcional: nulo quando o papel não existe.
+    v_admin oid := to_regrole('idp_admin');
 BEGIN
     v_runtime := to_regrole(v_runtime_name);
     IF v_schema IS NULL OR v_migrator IS NULL OR v_operator IS NULL OR v_runtime IS NULL OR v_api_owner IS NULL THEN
@@ -36,7 +38,7 @@ BEGIN
         CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) a
         WHERE c.relnamespace = v_schema AND a.grantee <> v_migrator
           AND (a.grantee = 0 OR a.is_grantable OR a.grantee <> v_operator
-               OR c.relname <> 'events' OR a.privilege_type <> 'SELECT')
+               OR c.relname NOT IN ('events', 'realm_rename_events') OR a.privilege_type <> 'SELECT')
     ) THEN
         RAISE EXCEPTION 'ACL inesperada em tabela de instalação' USING ERRCODE = '42501';
     END IF;
@@ -45,12 +47,19 @@ BEGIN
         JOIN pg_class r ON r.oid = c.attrelid
         CROSS JOIN LATERAL aclexplode(c.attacl) a
         WHERE r.relnamespace = v_schema AND c.attnum > 0 AND NOT c.attisdropped
-          AND (a.grantee = 0 OR a.is_grantable OR a.grantee <> v_operator
-               OR NOT ((r.relname = 'master' AND c.attname IN ('id', 'realm_id', 'administrator_user_id'))
-                       OR (r.relname = 'login_policy_events'
-                           AND c.attname IN ('event_id', 'scope', 'target_id', 'actor_role', 'connection_role', 'result',
-                                             'required', 'changed', 'sessions_removed', 'correlation', 'occurred_at')))
-               OR a.privilege_type <> 'SELECT')
+          AND (a.grantee = 0 OR a.is_grantable OR NOT (
+               (a.grantee = v_operator AND a.privilege_type = 'SELECT'
+                AND ((r.relname = 'master' AND c.attname IN ('id', 'realm_id', 'administrator_user_id'))
+                     OR (r.relname = 'login_policy_events'
+                         AND c.attname IN ('event_id', 'scope', 'target_id', 'actor_role', 'connection_role', 'result',
+                                           'required', 'changed', 'sessions_removed', 'correlation', 'occurred_at'))))
+               -- V034: o dono da API lê o mandato e registra a trilha de nomes, coluna a coluna.
+               OR (a.grantee = v_api_owner AND a.privilege_type = 'SELECT' AND r.relname = 'master'
+                   AND c.attname IN ('realm_id', 'console_application_id', 'console_client_id', 'console_redirect_uri',
+                                     'administrator_user_id'))
+               OR (a.grantee = v_api_owner AND a.privilege_type = 'INSERT' AND r.relname = 'realm_rename_events'
+                   AND c.attname IN ('actor_realm_id', 'actor_user_id', 'actor_role', 'target_realm_id', 'result',
+                                     'changed', 'correlation'))))
     ) THEN
         RAISE EXCEPTION 'ACL inesperada em coluna de instalação' USING ERRCODE = '42501';
     END IF;
@@ -62,6 +71,9 @@ BEGIN
                (p.proname = 'change_mandate' AND a.grantee = v_operator AND a.privilege_type = 'EXECUTE')
                OR (p.oid IS NOT DISTINCT FROM to_regprocedure('idp_installation.set_mfa_login_policy(text, uuid, boolean, uuid)')
                    AND a.grantee = v_operator AND a.privilege_type = 'EXECUTE')
+               -- IS NOT DISTINCT FROM: com rotina ou papel ausente a comparação dá falso, nunca nulo.
+               OR (p.oid IS NOT DISTINCT FROM to_regprocedure('idp_installation.rename_realm(uuid, text, uuid)')
+                   AND a.grantee IS NOT DISTINCT FROM v_admin AND a.privilege_type = 'EXECUTE')
                OR (p.proname = 'is_installation_admin' AND a.grantee IN (v_runtime, v_api_owner)
                    AND a.privilege_type = 'EXECUTE')))
     ) THEN

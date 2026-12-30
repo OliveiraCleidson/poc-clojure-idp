@@ -16,6 +16,7 @@
             [poc-idp.integration-test]
             [poc-idp.installation-admin-test]
             [poc-idp.installation-policy-test]
+            [poc-idp.installation-rename-test]
             [poc-idp.invitation-test]
             [poc-idp.mfa-enrollment-integration-test]
             [poc-idp.mfa-enrollment-test]
@@ -304,6 +305,7 @@
       ["--mfa-login-tests"] (fn [] (test/run-tests 'poc-idp.mfa-login-integration-test))
       ["--installation-admin-tests"] (fn [] (test/run-tests 'poc-idp.installation-admin-test))
       ["--installation-policy-tests"] (fn [] (test/run-tests 'poc-idp.installation-policy-test))
+      ["--installation-rename-tests"] (fn [] (test/run-tests 'poc-idp.installation-rename-test))
       [] (fn [] (test/run-tests 'poc-idp.integration-test 'poc-idp.operator-account-test
                                 'poc-idp.delegation-test 'poc-idp.protection-test
                                 'poc-idp.application-test 'poc-idp.client-test
@@ -358,7 +360,8 @@
                                 'poc-idp.oauth-logout-jetty-test
                                 'poc-idp.oauth-logout-route-test
                                 'poc-idp.installation-admin-test
-                                'poc-idp.installation-policy-test))
+                                'poc-idp.installation-policy-test
+                                'poc-idp.installation-rename-test))
       nil)))
 
 (defn -main [& args]

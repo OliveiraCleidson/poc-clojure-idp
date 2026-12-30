@@ -3,12 +3,25 @@ import { RealmAdminServiceClient, RealmAdminServiceServiceException } from "@poc
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 import { origin, uuid } from "./common.ts";
 
-type Authority = { session: string } | { app: string; token: () => Promise<string> };
+type Authority = { session: string } | { app: string; token: () => Promise<string> } |
+  { rename: { session: string; csrf: string; targetRealm: string } };
 
 // A validação precede a obtenção da credencial. O transporte Node não segue redirects.
 export function client(endpoint: string, realm: string, authority: Authority) {
   const url = new URL(origin(endpoint));
-  const prefix = "/realms/" + uuid(realm);
+  realm = uuid(realm);
+  const prefix = "/realms/" + realm;
+  let scopedAuthority: Authority = authority;
+  if ("rename" in authority) {
+    const rename = {
+      session: authority.rename.session,
+      csrf: authority.rename.csrf,
+      targetRealm: uuid(authority.rename.targetRealm),
+    };
+    if (!/^[A-Za-z0-9_-]{43}$/.test(rename.session) || !/^[A-Za-z0-9_-]{43}$/.test(rename.csrf) ||
+        rename.targetRealm === realm) throw new Error("Autoridade de rename recusada");
+    scopedAuthority = Object.freeze({ rename: Object.freeze(rename) });
+  }
   const http = new NodeHttpHandler({ connectionTimeout: 3000, requestTimeout: 8000, throwOnRequestTimeout: true });
   return new RealmAdminServiceClient({
     endpoint, maxAttempts: 1,
@@ -18,15 +31,35 @@ export function client(endpoint: string, realm: string, authority: Authority) {
           (request.port || 443) !== Number(url.port || 443) || request.username || request.password ||
           request.path.includes("%") || new URL(request.path, endpoint).pathname !== request.path)
           throw new Error("Destino recusado");
-        if ("session" in authority) {
+        if ("session" in scopedAuthority) {
           if (request.method !== "GET" || request.path !== prefix + "/admin/users")
             throw new Error("Sessão fora do escopo");
-          request.headers.cookie = "idp_session_" + realm + "=" + authority.session;
-        } else {
-          const base = prefix + "/management/" + uuid(authority.app);
+          request.headers.cookie = "idp_session_" + realm + "=" + scopedAuthority.session;
+        } else if ("app" in scopedAuthority) {
+          const base = prefix + "/management/" + uuid(scopedAuthority.app);
           if (request.path !== base && !request.path.startsWith(base + "/"))
             throw new Error("Aplicação fora do escopo");
-          request.headers.authorization = "Bearer " + await authority.token();
+          request.headers.authorization = "Bearer " + await scopedAuthority.token();
+        } else {
+          const target = scopedAuthority.rename.targetRealm;
+          if (request.query && Object.keys(request.query).length > 0)
+            throw new Error("Query fora do escopo de rename");
+          const expectedPath = prefix + "/installation/realms/" + target + "/rename";
+          const csrf = Object.entries(request.headers).filter(([key]) => key.toLowerCase() === "x-csrf-token");
+          const forbidden = Object.keys(request.headers).some(key =>
+            ["authorization", "cookie", "origin"].includes(key.toLowerCase()));
+          if (request.method !== "POST" || target === realm || request.path !== expectedPath ||
+              csrf.length !== 1 || csrf[0][1] !== scopedAuthority.rename.csrf || forbidden)
+            throw new Error("Rename fora do escopo confiável");
+          request.headers.cookie = "idp_session_" + realm + "=" + scopedAuthority.rename.session +
+            "; idp_csrf_" + realm + "=" + scopedAuthority.rename.csrf;
+          request.headers.origin = url.origin;
+          const result = await http.handle(request, options);
+          if (result.response.statusCode >= 300 && result.response.statusCode < 400) {
+            result.response.body.resume();
+            throw new Error("Redirect recusado");
+          }
+          return result;
         }
         return http.handle(request, options);
       },

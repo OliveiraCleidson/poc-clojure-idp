@@ -388,6 +388,31 @@
       (touch-session tx realm-id token)
       result)))
 
+;; --- instalação ---------------------------------------------------------------
+
+(def ^:private rename-refusals
+  {"session_invalid" :session-invalid "forbidden" :forbidden "not_found" :not-found "invalid_request" :invalid-request})
+
+(defn rename-realm!
+  "Troca o nome de target em nome do titular da instalação, com a sessão dele no realm master. A função revalida sessão,
+  mandato, acesso e alvo e grava a auditoria: a recusa volta como estado e é confirmada, e a sessão não é tocada.
+  Devolve {:status :ok :changed boolean} ou {:status :session-invalid, :forbidden, :not-found ou :invalid-request}.
+  Resposta ausente ou desconhecida lança e desfaz."
+  [ds master-realm-id target-realm-id new-name token correlation]
+  ;; A função recebe o token bruto, obrigatório: sem a forma de sessão não há chamada.
+  (require-session! token)
+  (jdbc/with-transaction [tx ds {:isolation :read-committed}]
+    (require-silent-parameters! tx)
+    (let [{status :rename_status changed :name_changed}
+          (jdbc/execute-one! tx [(str "SELECT rename_status, name_changed FROM idp_api.rename_realm("
+                                      "?::uuid, ?::uuid, ?::text, ?::text, ?::uuid)")
+                                 master-realm-id target-realm-id new-name token correlation]
+                             {:builder-fn rs/as-unqualified-lower-maps})]
+      (cond
+        (and (= "ok" status) (boolean? changed)) {:status :ok :changed changed}
+        (contains? rename-refusals status) {:status (rename-refusals status)}
+        :else (throw (ex-info "Resposta inesperada da troca de nome" {:code :unexpected-rename-result}))))))
+
 ;; --- convite ------------------------------------------------------------------
 
 (defn accept-invite!

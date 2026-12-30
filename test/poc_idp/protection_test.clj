@@ -706,7 +706,9 @@
                  ;; V030: intenção, tentativa de login e prompt=none.
                  "idp_api.open_oauth_intent_v2(uuid, uuid, uuid, uuid, text, text, boolean, text, text, text[], bytea, text[], integer, text[])"
                  "idp_api.consume_oauth_login_attempt(uuid, uuid, bytea, bytea)" "idp_api.bind_oauth_login_session(uuid, uuid, bytea, uuid, bytea)"
-                 "idp_api.check_oauth_silent(uuid, uuid, uuid, uuid, text, text[], bytea, integer)"]
+                 "idp_api.check_oauth_silent(uuid, uuid, uuid, uuid, text, text[], bytea, integer)"
+                 ;; V034: renomeação pela web; a entrada da CLI é do idp_admin e não entra na troca.
+                 "idp_api.rename_realm(uuid, uuid, text, text, uuid)"]
         acl-state "SELECT proacl::text AS acl FROM pg_proc WHERE oid = 'idp_api.accept_invite(uuid, uuid, text, uuid)'::regprocedure"
         configured-url (fn [login]
                          (url-of database (str "options=-c%20idp.runtime_login%3D" login)))]

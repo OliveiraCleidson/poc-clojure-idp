@@ -155,6 +155,7 @@ BEGIN
                 ('redeem_mfa_recovery_code', 'uuid, uuid, bigint, bigint, bytea, bytea, uuid'),
                 ('publish_bound_mfa_session',
                  'uuid, uuid, uuid, bigint, bigint, bigint, bytea, uuid, bytea, uuid'),
+                ('rename_realm', 'uuid, uuid, text, text, uuid'),
                 ('lock_realm_creation', ''))
     ),
     allowed(item) AS (
@@ -234,6 +235,14 @@ BEGIN
             'service_tokens:DELETE','service_events:SELECT','service_events:INSERT',
             'service_assertion_uses:SELECT','service_assertion_uses:INSERT','service_assertion_uses:DELETE'])
         UNION ALL SELECT 'applications.name:UPDATE'
+        -- V034: só o nome do realm, a conferência do mandato e a trilha da renomeação.
+        UNION ALL SELECT 'realms.display_name:UPDATE'
+        UNION ALL SELECT 'master.' || c || ':SELECT'
+          FROM unnest(ARRAY['realm_id', 'console_application_id', 'console_client_id', 'console_redirect_uri',
+                            'administrator_user_id']) AS c
+        UNION ALL SELECT 'realm_rename_events.' || c || ':INSERT'
+          FROM unnest(ARRAY['actor_realm_id', 'actor_user_id', 'actor_role', 'target_realm_id', 'result', 'changed',
+                            'correlation']) AS c
         UNION ALL SELECT 'application_invitations.cancelled_at:UPDATE'
         UNION ALL SELECT 'application_invitations.' || c || ':INSERT'
           FROM unnest(ARRAY['realm_id', 'application_id', 'user_id', 'access_mark', 'correlation']) AS c
@@ -310,6 +319,10 @@ BEGIN
                              'oauth_introspection_credentials', 'service_identities', 'service_credentials',
                              'service_tokens', 'service_events', 'service_assertion_uses', 'oauth_intent_controls',
                              'mfa_factors', 'mfa_enrollments', 'mfa_enrollment_authorizations', 'mfa_recovery_codes')
+        -- V034: as únicas tabelas de instalação que o dono alcança, por schema e nome exatos; homônima não entra.
+        -- Ausentes, to_regclass é nulo. Os privilégios delas são conferidos coluna a coluna, como os de public.
+        UNION ALL SELECT c.oid, c.relname FROM pg_class c
+         WHERE c.oid IN (to_regclass('idp_installation.master'), to_regclass('idp_installation.realm_rename_events'))
     ),
     -- Serviço: os logins da API, o provisionador e quem os recebe por vínculo. Superusuários e o migrador são a
     -- manutenção confiável.
@@ -521,7 +534,7 @@ BEGIN
         -- A leitura do cliente (V016) é só do runtime configurado: nenhum outro login a alcança, por herança ou SET ROLE,
         -- e ela não se soma à autoridade de outro serviço. Superusuários e o migrador são a manutenção confiável.
         -- A intenção (V017, V021), o resgate (V018, V020, V022), as concessões (V019), a rotação (V022), a
-        -- introspecção (V024) e o UserInfo (V025) seguem a mesma regra.
+        -- introspecção (V024), o UserInfo (V025) e a renomeação de realm (V034) seguem a mesma regra.
         UNION ALL SELECT DISTINCT CASE p.proname WHEN 'read_oauth_client' THEN 'leitura OAuth'
                                                  WHEN 'redeem_oauth_code' THEN 'resgate OAuth'
                                                  WHEN 'redeem_oauth_code_v2' THEN 'resgate OAuth'
@@ -536,6 +549,7 @@ BEGIN
                                                  WHEN 'read_active_assertion_key' THEN 'chave de asserção'
                                                  WHEN 'read_oauth_userinfo' THEN 'UserInfo OAuth'
                                                  WHEN 'redeem_oauth_code_v4' THEN 'resgate OAuth'
+                                                 WHEN 'rename_realm' THEN 'renomeação de realm'
                                                  ELSE 'intenção OAuth' END
                || ' ao alcance de ' || r.rolname FROM pg_roles r
           JOIN pg_roles held ON pg_has_role(r.oid, held.oid, 'MEMBER')
@@ -548,7 +562,8 @@ BEGIN
                              'rotate_oauth_refresh', 'authenticate_oauth_resource', 'introspect_oauth_access',
                              'read_oauth_userinfo', 'redeem_oauth_code_v4', 'issue_service_access',
                              'manage_application', 'read_active_assertion_key', 'open_oauth_intent_v2',
-                             'consume_oauth_login_attempt', 'bind_oauth_login_session', 'check_oauth_silent')
+                             'consume_oauth_login_attempt', 'bind_oauth_login_session', 'check_oauth_silent',
+                             'rename_realm')
            AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
                 OR EXISTS (SELECT 1 FROM pg_roles g
                             WHERE g.rolname IN ('idp_operator', 'idp_admin', 'idp_mailer', 'idp_recovery_issuer')
@@ -631,7 +646,10 @@ BEGIN
                                                 ('mfa_enrollments', to_regclass('public.mfa_enrollments')),
                                                 ('mfa_enrollment_authorizations',
                                                  to_regclass('public.mfa_enrollment_authorizations')),
-                                                ('mfa_recovery_codes', to_regclass('public.mfa_recovery_codes')))
+                                                ('mfa_recovery_codes', to_regclass('public.mfa_recovery_codes')),
+                                                ('master', to_regclass('idp_installation.master')),
+                                                ('realm_rename_events',
+                                                 to_regclass('idp_installation.realm_rename_events')))
                AS t(name, relation)
          WHERE pg_has_role(v_owner, held.oid, 'MEMBER') AND has_table_privilege(held.oid, t.relation, v_maintain)
         -- Cliente (V008): o runtime o lê só pela função; nem direto, nem por coluna, PUBLIC, herança ou SET ROLE.

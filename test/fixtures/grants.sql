@@ -16,6 +16,9 @@ DECLARE
            AND NOT a.attisdropped
            AND has_column_privilege(to_regrole('idp_api_owner'), a.attrelid, a.attnum, 'SELECT'));
     v_cut boolean;
+    -- V034: com a trilha ou a entrada da CLI, a matriz não volta ao UPDATE de tabela em realms.
+    v_rename boolean := to_regclass('idp_installation.realm_rename_events') IS NOT NULL
+        OR to_regprocedure('idp_installation.rename_realm(uuid,text,uuid)') IS NOT NULL;
 BEGIN
     -- Instalação pela metade não é origem histórica: nada é concedido até o migrate completar a V030.
     v_cut := v_v4 OR v_evidence OR EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = to_regnamespace('idp_api')
@@ -31,7 +34,16 @@ BEGIN
     -- O GRANT da V005 não tem efeito quando o migrador não é dono de public; quem concede é o dono.
     GRANT USAGE ON SCHEMA public TO idp_operator;
     REVOKE DELETE ON realms FROM idp_admin;
-    GRANT SELECT, INSERT, UPDATE ON realms TO idp_admin;
+    GRANT SELECT, INSERT ON realms TO idp_admin;
+    -- V034: o nome só muda pela função auditada. O REVOKE de tabela retira o UPDATE amplo de uma passagem anterior,
+    -- inclusive o de coluna. Antes dela vale o contrato publicado. Trilha sem a função falha no GRANT e nada se aplica.
+    IF v_rename THEN
+        REVOKE UPDATE ON realms FROM idp_admin;
+        GRANT UPDATE (active, session_epoch) ON realms TO idp_admin;
+        GRANT EXECUTE ON FUNCTION idp_installation.rename_realm(uuid, text, uuid) TO idp_admin;
+    ELSE
+        GRANT UPDATE ON realms TO idp_admin;
+    END IF;
     -- Provisionamento: só as colunas que o INSERT usa. O REVOKE de tabela retira o grant amplo anterior,
     -- inclusive o de coluna, e torna a reaplicação equivalente ao caminho limpo.
     REVOKE INSERT ON realm_users FROM idp_admin;
@@ -261,6 +273,23 @@ BEGIN
             USING ERRCODE = '42501';
     END IF;
 
+    -- V034: o mesmo alcance efetivo conferido pela migração, do papel e de cada login não superusuário que o recebe,
+    -- inclusive por papel paralelo assumível por SET ROLE. Um login só entra neste ramo se for membro de idp_admin e
+    -- puder assumir, ele mesmo incluído, papel com USAGE de idp_admin. A matriz recusa concessão feita a terceiros.
+    SELECT string_agg(DISTINCT s.rolname::text || ' por ' || r.rolname::text, ', ') INTO v_wrong
+      FROM pg_roles s
+      JOIN pg_roles r ON pg_has_role(s.oid, r.oid, 'SET')
+     WHERE v_rename
+       AND (s.rolname = 'idp_admin'
+            OR (s.rolcanlogin AND NOT s.rolsuper AND s.rolname <> 'idp_migrator'
+                AND pg_has_role(s.oid, 'idp_admin', 'MEMBER')
+                AND EXISTS (SELECT 1 FROM pg_roles p
+                             WHERE pg_has_role(s.oid, p.oid, 'SET') AND pg_has_role(p.oid, 'idp_admin', 'USAGE'))))
+       AND has_column_privilege(r.oid, 'public.realms'::regclass, 'display_name', 'UPDATE');
+    IF v_wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'grants: escrita direta do nome do realm: %', v_wrong USING ERRCODE = '42501';
+    END IF;
+
     -- O hash de senha muda só pela função. Nem PUBLIC nem serviço escrevem a coluna, por tabela, coluna, herança
     -- ou papel assumível. A matriz não revoga concessão feita a terceiros: recusa.
     SELECT string_agg(s.name, ', ' ORDER BY s.name) INTO v_wrong
@@ -301,7 +330,8 @@ BEGIN
 
     -- V016 a V022, V024 e V025: a leitura do cliente, a intenção, o resgate, as concessões, a rotação, a introspecção
     -- e o UserInfo são só do runtime: nenhum outro login os alcança, por herança ou SET ROLE, e eles não se somam à
-    -- autoridade de outro serviço.
+    -- autoridade de outro serviço. Vale também para a renomeação web da V034, idp_api.rename_realm; a entrada da CLI,
+    -- em idp_installation, é administrativa e fica fora desta conferência.
     SELECT string_agg(DISTINCT CASE p.proname WHEN 'read_oauth_client' THEN 'leitura OAuth'
                                               WHEN 'redeem_oauth_code' THEN 'resgate OAuth'
                                               WHEN 'redeem_oauth_code_v2' THEN 'resgate OAuth'
@@ -316,6 +346,7 @@ BEGIN
                                                  WHEN 'read_active_assertion_key' THEN 'chave de asserção'
                                                  WHEN 'read_oauth_userinfo' THEN 'UserInfo OAuth'
                                                  WHEN 'redeem_oauth_code_v4' THEN 'resgate OAuth'
+                                                 WHEN 'rename_realm' THEN 'renomeação de realm'
                                               ELSE 'intenção OAuth' END
                                || ' ao alcance de ' || r.rolname, '; ') INTO v_wrong
       FROM pg_proc p
@@ -329,7 +360,7 @@ BEGIN
                          'introspect_oauth_access', 'read_oauth_userinfo', 'redeem_oauth_code_v4',
                          'issue_service_access', 'manage_application', 'read_active_assertion_key',
                          'open_oauth_intent_v2', 'consume_oauth_login_attempt', 'bind_oauth_login_session',
-                         'check_oauth_silent')
+                         'check_oauth_silent', 'rename_realm')
        AND NOT r.rolsuper AND r.rolname <> 'idp_migrator'
        AND ((r.rolcanlogin AND r.rolname::text <> v_runtime)
             OR EXISTS (SELECT 1 FROM pg_roles g

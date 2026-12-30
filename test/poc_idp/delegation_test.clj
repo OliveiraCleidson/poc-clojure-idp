@@ -689,7 +689,13 @@
             (jdbc/execute! root [(str "GRANT " role " TO idp_runtime WITH INHERIT FALSE")])
             (try (is (= 503 (ready)) (str "membership em " role))
                  (finally (jdbc/execute! root [(str "REVOKE " role " FROM idp_runtime")]))))
-          (is (= 200 (ready))))))))
+          (is (= 200 (ready)) "prontidão restaurada antes do grant só de coluna")
+          (jdbc/execute! migration-ds ["GRANT UPDATE (display_name) ON public.realms TO idp_runtime"])
+          (try
+            (is (= 503 (ready)) "UPDATE só em display_name também retira prontidão")
+            (finally
+              (jdbc/execute! migration-ds ["REVOKE UPDATE (display_name) ON public.realms FROM idp_runtime"])))
+          (is (= 200 (ready)) "prontidão volta depois de revogar somente o grant de coluna"))))))
 
 (deftest revoking-runtime-execute-disables-only-delegated-writes
   (with-open [admin-ds (db/datasource :admin)

@@ -15,9 +15,17 @@
                  "service_assertion_uses:SELECT" "service_assertion_uses:INSERT"
                  "service_assertion_uses:DELETE"
                  "applications.name:UPDATE" "service_credentials.last_used_at:UPDATE"
+                 "realms.display_name:UPDATE"
                  "application_invitations.cancelled_at:SELECT" "application_invitations.cancelled_at:UPDATE"}
           [(columns "application_invitations" "INSERT"
                     ["realm_id" "application_id" "user_id" "access_mark" "correlation"])
+           ;; V034: conferência do mandato e trilha da renomeação.
+           (columns "master" "SELECT"
+                    ["realm_id" "console_application_id" "console_client_id" "console_redirect_uri"
+                     "administrator_user_id"])
+           (columns "realm_rename_events" "INSERT"
+                    ["actor_realm_id" "actor_user_id" "actor_role" "target_realm_id" "result" "changed"
+                     "correlation"])
            (columns "oauth_intents" "SELECT"
                     ["id" "realm_id" "application_id" "client_id" "resource_id" "redirect_uri" "state"
                      "openid" "scopes" "cookie_hash" "expires_at" "step" "proof_hash" "session_hash"
@@ -148,7 +156,9 @@
                  "service_identities:SELECT" "service_identities.suspended_at:UPDATE"
                  "service_credentials.revoked_at:UPDATE"
                  ;; V028: leitura do mandato de instalação; a consulta de ACL não filtra schema.
-                 "events:SELECT"}
+                 "events:SELECT"
+                 ;; V034: trilha da renomeação de realm.
+                 "realm_rename_events:SELECT"}
           [(columns "master" "SELECT" ["id" "realm_id" "administrator_user_id"])
            (columns "login_policy_events" "SELECT"
                     ["event_id" "scope" "target_id" "actor_role" "connection_role" "result"
@@ -210,7 +220,7 @@
    "read_active_assertion_key" "read_oauth_client" "read_oauth_userinfo"
    "redeem_mfa_recovery_code" "redeem_oauth_code" "redeem_oauth_code_core" "redeem_oauth_code_v2" "redeem_oauth_code_v3"
    "redeem_oauth_code_v4" "rehash_password_for_login"
-   "request_password_recovery"
+   "rename_realm" "request_password_recovery"
    "retire_oauth_client_credential"
    "retire_oauth_introspection_credential" "retry_invitation_delivery" "revoke_oauth_grant"
    "rotate_oauth_refresh" "set_client_refresh"])
@@ -249,6 +259,7 @@
    "redeem_oauth_code_core" #{"idp_api_owner"}
    "redeem_oauth_code_v4" #{"idp_api_owner" "idp_runtime"}
    "rehash_password_for_login" #{"idp_api_owner" "idp_runtime"}
+   "rename_realm" #{"idp_api_owner" "idp_runtime"}
    "open_oauth_intent_v2" #{"idp_api_owner" "idp_runtime"}
    "consume_oauth_login_attempt" #{"idp_api_owner" "idp_runtime"}
    "bind_oauth_login_session" #{"idp_api_owner" "idp_runtime"}

@@ -155,7 +155,11 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
                           (throw (ex-info "Uso inválido" {:code :usage})))
                 "list" (when (seq values) (throw (ex-info "Uso inválido" {:code :usage})))
                 "rename" (if (= 2 (count values))
-                           (do (realms/parse-id (first values)) (realms/validate-name (second values)))
+                           (let [[target display-name] values]
+                             ;; UUID/fromString completa grupos curtos: a troca de nome só aceita o UUID por inteiro.
+                             (when-not (= (str/lower-case target) (str (realms/parse-id target)))
+                               (throw (ex-info "UUID inválido" {:code :invalid-uuid})))
+                             (realms/validate-name display-name))
                            (throw (ex-info "Uso inválido" {:code :usage})))
                 ("deactivate" "activate") (if (= 1 (count values)) (realms/parse-id (first values))
                                               (throw (ex-info "Uso inválido" {:code :usage})))
@@ -288,7 +292,7 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
 
 (declare emit!)
 
-;; No comando mfa o resultado e o erro levam a correlação gravada: falha no fechamento não toma o lugar deles.
+;; No mfa e no realm rename o resultado e a falha levam a correlação da operação: o fechamento não toma o lugar deles.
 (defn- close-keeping-outcome! [ds]
   (try
     (db/close! ds)
@@ -323,7 +327,9 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
                     "create" (if (= 1 (count values)) (realms/create! ds (first values)) (throw (ex-info "Uso inválido" {:code :usage})))
                     "get" (if (= 1 (count values)) (realms/get-by-id ds (first values)) (throw (ex-info "Uso inválido" {:code :usage})))
                     "list" (if (empty? values) (realms/list-all ds) (throw (ex-info "Uso inválido" {:code :usage})))
-                    "rename" (if (= 2 (count values)) (realms/rename! ds (first values) (second values)) (throw (ex-info "Uso inválido" {:code :usage})))
+                    "rename" (if (= 2 (count values))
+                               (realms/rename! ds (first values) (second values) (UUID/randomUUID))
+                               (throw (ex-info "Uso inválido" {:code :usage})))
                     "deactivate" (if (= 1 (count values)) (realms/set-active! ds (first values) false) (throw (ex-info "Uso inválido" {:code :usage})))
                     "activate" (if (= 1 (count values)) (realms/set-active! ds (first values) true) (throw (ex-info "Uso inválido" {:code :usage})))
                     (throw (ex-info "Uso inválido" {:code :usage}))))
@@ -381,7 +387,7 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
         "mailer" (run-mailer! ds mailer)
         (throw (ex-info "Uso inválido" {:code :usage})))
       (finally
-        (if (= "mfa" (first args))
+        (if (or (= "mfa" (first args)) (= ["realm" "rename"] (take 2 args)))
           (close-keeping-outcome! ds)
           (db/close! ds))))))
 
@@ -467,15 +473,15 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
                          "correlation" (str (UUID/randomUUID))}
                         values))))
 
-;; Só a operação mfa põe correlação e estado na falha; os demais comandos seguem com o envelope de antes.
+;; mfa e realm rename põem na falha a correlação da operação tentada; data só existe quando há estado.
 (defn- failure-report [exception]
   (let [{:keys [code message exit]} (error-info exception)
         {:keys [operation-correlation state expires-at]} (ex-data exception)]
     {:exit exit
      :values (cond-> {"ok" false "error" {"code" code "message" message}}
-               operation-correlation
-               (assoc "correlation" (str operation-correlation)
-                      "data" (json-value (cond-> {:state state} expires-at (assoc :expires_at expires-at)))))}))
+               operation-correlation (assoc "correlation" (str operation-correlation))
+               (and operation-correlation state)
+               (assoc "data" (json-value (cond-> {:state state} expires-at (assoc :expires_at expires-at)))))}))
 
 ;; A abertura segue a ordem de dependência; falhas tentam fechar em ordem inversa sem ocultar a falha original.
 (defn- close-serving-pool! [[kind value]]
@@ -516,9 +522,13 @@ O cliente confidencial usa outra credencial, em POST /realms/<realm-uuid>/token.
         (emit! "info" "server_started" {})
         (.addShutdownHook (Runtime/getRuntime) (Thread. #(stop-serving! serving)))
         (server/join! instance))
-      (let [data (json-value (execute args))]
+      (let [result (execute args)
+            operation-correlation (:operation-correlation (meta result))
+            data (json-value result)]
         (emit! "info" "command_complete"
                (cond-> {"ok" true "data" data}
+                 operation-correlation
+                 (assoc "correlation" (str operation-correlation))
                  ;; Só a escrita publica no envelope a correlação gravada; consulta tem a própria.
                  (or (and (= "user" (first args)) (account-writes (second args)))
                      (and (= "service" (first args)) (get data "correlation"))

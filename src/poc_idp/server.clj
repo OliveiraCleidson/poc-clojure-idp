@@ -18,6 +18,7 @@
             [poc-idp.server.cookies :as cookies]
             [poc-idp.server.grants-endpoint :as grants-endpoint]
             [poc-idp.server.input :as input]
+            [poc-idp.server.installation-endpoint :as installation-endpoint]
             [poc-idp.server.introspection-endpoint :as introspection-endpoint]
             [poc-idp.server.invitation-endpoint :as invitation-endpoint]
             [poc-idp.server.jetty :as server-jetty]
@@ -179,6 +180,10 @@
                            (cond
                              (routes/management-route request)
                              (management-endpoint/handle web (routes/management-route request) request correlation)
+
+                             (routes/installation-rename-route request)
+                             (installation-endpoint/handle web (routes/installation-rename-route request) request
+                                                           correlation)
 
                              (routes/authorization-start-realm request)
                              (authorization-endpoint/start web (routes/authorization-start-realm request) request)
