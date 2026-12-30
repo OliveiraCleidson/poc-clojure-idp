@@ -200,7 +200,7 @@
    "consume_password_recovery" "decide_oauth_consent_core" "decide_oauth_consent_v2"
    "decide_oauth_intent" "finish_invitation_delivery"
    "finish_password_recovery" "introspect_oauth_access" "issue_assertion_service_access"
-   "issue_service_access" "list_oauth_grants" "logout_all" "manage_application" "mfa_challenge"
+   "issue_service_access" "list_oauth_grants" "lock_realm_creation" "logout_all" "manage_application" "mfa_challenge"
    "mfa_enrollment_authorization_required" "mfa_enrollment_challenge" "mfa_enrollment_pending" "mfa_step_valid"
    "oauth_authentication_current" "oauth_grant_eligible"
    "oauth_refresh_policy" "oauth_scope_mark" "open_oauth_intent" "open_oauth_intent_v2"
@@ -237,6 +237,7 @@
    "manage_application" #{"idp_api_owner" "idp_runtime"}
    "read_oauth_userinfo" #{"idp_api_owner" "idp_runtime"}
    "oauth_scope_mark" #{"idp_api_owner"}
+   "lock_realm_creation" #{"idp_api_owner"}
    "open_oauth_intent" #{"idp_api_owner" "idp_runtime"}
    "prepare_oauth_intent" #{"idp_api_owner" "idp_runtime"}
    "consume_oauth_login_proof" #{"idp_api_owner" "idp_runtime"}

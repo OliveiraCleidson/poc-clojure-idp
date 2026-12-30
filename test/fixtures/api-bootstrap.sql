@@ -83,7 +83,8 @@ BEGIN
                     WHEN p.proname IN ('oauth_scope_mark', 'oauth_grant_eligible', 'redeem_oauth_code_core',
                                        'prepare_oauth_consent_core', 'decide_oauth_consent_core',
                                        'oauth_refresh_policy', 'oauth_authentication_current',
-                                       'mfa_enrollment_authorization_required', 'mfa_enrollment_pending', 'mfa_step_valid')
+                                       'mfa_enrollment_authorization_required', 'mfa_enrollment_pending', 'mfa_step_valid',
+                                       'lock_realm_creation')
                         THEN ARRAY[]::name[]
                     WHEN v_cut AND p.proname IN ('redeem_oauth_code', 'redeem_oauth_code_v2', 'redeem_oauth_code_v3')
                         THEN ARRAY[]::name[]
@@ -153,7 +154,8 @@ BEGIN
                 ('mfa_enrollment_pending', 'uuid, uuid, uuid, bytea'),
                 ('redeem_mfa_recovery_code', 'uuid, uuid, bigint, bigint, bytea, bytea, uuid'),
                 ('publish_bound_mfa_session',
-                 'uuid, uuid, uuid, bigint, bigint, bigint, bytea, uuid, bytea, uuid'))
+                 'uuid, uuid, uuid, bigint, bigint, bigint, bytea, uuid, bytea, uuid'),
+                ('lock_realm_creation', ''))
     ),
     allowed(item) AS (
         SELECT format('%s.%s:%s', t, c, 'SELECT') FROM (VALUES
@@ -662,6 +664,27 @@ BEGIN
                             WHERE t.tgfoid = v_enqueue AND t.tgrelid = to_regclass('public.application_invitations')
                               AND t.tgname = 'application_invitations_delivery'
                               AND t.tgtype = 5 AND t.tgenabled IN ('O', 'A') AND t.tgqual IS NULL)
+        UNION ALL SELECT 'gatilho de criação de realm com forma ou estado inesperado'
+          FROM pg_trigger t
+         WHERE t.tgfoid IN (SELECT fn FROM legit WHERE name = 'lock_realm_creation')
+           AND NOT (t.tgrelid = to_regclass('public.realms') AND t.tgname = 'realms_installation_creation_lock'
+                    AND t.tgtype = 6 AND t.tgnargs = 0 AND t.tgenabled = 'A'
+                    AND t.tgqual IS NULL AND NOT t.tgisinternal)
+        UNION ALL SELECT 'nome do gatilho de criação de realm usado por outro objeto'
+          FROM pg_trigger t
+         WHERE t.tgname = 'realms_installation_creation_lock'
+           AND NOT (t.tgfoid IN (SELECT fn FROM legit WHERE name = 'lock_realm_creation')
+                    AND t.tgrelid = to_regclass('public.realms') AND t.tgtype = 6 AND t.tgnargs = 0
+                    AND t.tgenabled = 'A' AND t.tgqual IS NULL AND NOT t.tgisinternal)
+        UNION ALL SELECT 'gatilho de criação de realm ausente ou não ativo por statement'
+         WHERE v_stage = 'final'
+           AND current_setting('poc_idp.installation_creation_lock_required', true) = 'true'
+           AND NOT EXISTS (SELECT 1 FROM pg_trigger t
+                            WHERE t.tgfoid IN (SELECT fn FROM legit WHERE name = 'lock_realm_creation')
+                              AND t.tgrelid = to_regclass('public.realms')
+                              AND t.tgname = 'realms_installation_creation_lock'
+                              AND t.tgtype = 6 AND t.tgnargs = 0 AND t.tgenabled = 'A'
+                              AND t.tgqual IS NULL AND NOT t.tgisinternal)
         -- posse: somente o schema e as funções, neste banco ou em objetos compartilhados
         UNION ALL SELECT 'posse inesperada: ' || pg_describe_object(d.classid, d.objid, d.objsubid) FROM pg_shdepend d
          WHERE d.refclassid = 'pg_authid'::regclass AND d.refobjid = v_owner AND d.deptype = 'o'
@@ -753,6 +776,10 @@ BEGIN
         UNION ALL SELECT 'objeto inesperado em idp_api: ' || c.relname FROM pg_class c WHERE c.relnamespace = v_schema
         UNION ALL SELECT format('função %s com outro dono', l.name) FROM legit l JOIN pg_proc p ON p.oid = l.fn
          WHERE p.proowner IS DISTINCT FROM v_owner
+        UNION ALL SELECT 'função de trava de criação com definição inesperada' FROM legit l JOIN pg_proc p ON p.oid = l.fn
+         WHERE l.name = 'lock_realm_creation'
+           AND (p.prorettype IS DISTINCT FROM 'trigger'::regtype OR p.prosecdef
+                OR p.provolatile <> 'v' OR p.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, pg_temp'])
         -- CREATE OR REPLACE preserva a ACL anterior
         UNION ALL SELECT format('ACL inesperada em %s: %s', l.name, COALESCE(r.rolname, 'PUBLIC'))
           FROM legit l JOIN pg_proc p ON p.oid = l.fn

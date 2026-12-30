@@ -638,7 +638,8 @@
                                 "WHERE m.admin_option AND NOT r.rolsuper "
                                 "AND m.roleid IN ('idp_assertion_issuer'::regrole, 'idp_mfa_verifier'::regrole)")))))
       (testing "só as funções privilegiadas, sem PUBLIC e com search_path fixo"
-        (is (= (mapv (fn [name] {:proname name :owner "idp_api_owner" :prosecdef true
+        (is (= (mapv (fn [name] {:proname name :owner "idp_api_owner"
+                                 :prosecdef (not= "lock_realm_creation" name)
                                  :provolatile (if (#{"authenticate_oauth_resource" "read_active_assertion_key"} name)
                                                 "s" "v")
                                  :config "search_path=pg_catalog, pg_temp"})

@@ -242,7 +242,9 @@
   (doseq [[scope requirement required changed removed] [["realm" "require" true true 2]
                                                         ["master" "require" true true 1]
                                                         ["realm" "relax" false true 0]
-                                                        ["master" "relax" false false 0]]]
+                                                        ["master" "relax" false false 0]
+                                                        ["installation" "require" true true 3]
+                                                        ["installation" "relax" false true 0]]]
     (testing (str scope " " requirement)
       (let [journal (atom [])
             output (with-out-str
@@ -265,17 +267,18 @@
         (is (= {"correlation" (str correlation) "state" "applied" "scope" scope "target" (str realm)
                 "policy_required" required "policy_changed" changed "sessions_removed" removed}
                (get published "data"))))))
-  (testing "UUID completo em caixa alta vai como o mesmo alvo"
-    (let [journal (atom [])]
-      (run-policy journal (row "applied" true 0)
-                  #(cli/execute ["mfa" "policy" "realm" (str/upper-case (str realm)) "require"]))
-      (is (= [realm] (map (fn [[_ statement]] (nth statement 2)) (statements journal)))))))
+  (testing "UUID completo em caixa alta vai como o mesmo alvo, em cada escopo"
+    (doseq [scope ["realm" "master" "installation"]]
+      (let [journal (atom [])]
+        (run-policy journal (row "applied" true 0)
+                    #(cli/execute ["mfa" "policy" scope (str/upper-case (str realm)) "require"]))
+        (is (= [[scope realm true]] (map (fn [[_ statement]] (subvec statement 1 4)) (statements journal))) scope)))))
 
 (deftest a-malformed-policy-command-never-opens-the-database
   (doseq [[arguments code] [[["mfa" "policy"] :usage]
                             [["mfa" "policy" "realm" (str realm)] :usage]
                             [(conj (policy "realm" "require") "extra") :usage]
-                            [(policy "installation" "require") :usage]
+                            [(policy "global" "require") :usage]
                             [(policy "REALM" "require") :usage]
                             [(policy "realm" "off") :usage]
                             [(policy "realm" "true") :usage]
@@ -286,6 +289,8 @@
                             [["mfa" "policy" "realm" "1-1-1-1-1" "relax"] :invalid-uuid]
                             [["mfa" "policy" "master" "1-1-1-1-1" "require"] :invalid-uuid]
                             [["mfa" "policy" "master" "1-1-1-1-1" "relax"] :invalid-uuid]
+                            [["mfa" "policy" "installation" "1-1-1-1-1" "require"] :invalid-uuid]
+                            [["mfa" "policy" "installation" "1-1-1-1-1" "relax"] :invalid-uuid]
                             [["mfa" "policy" "realm" (subs (str realm) 0 35) "require"] :invalid-uuid]]]
     (let [journal (atom [])]
       (is (= code (:code (ex-data (run-policy journal (row "applied" true 0) #(failure arguments)))))

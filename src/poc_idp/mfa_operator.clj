@@ -1,7 +1,7 @@
 (ns poc-idp.mfa-operator
   "Operações do operador sobre o segundo fator. A autorização de inscrição ou troca do TOTP sai só para um arquivo novo
-  dele, e a política de login liga ou desliga uma regra de um realm ou do master. Resultado e falha levam apenas a
-  correlação enviada à auditoria, o estado e, na autorização, a validade quando conhecida."
+  dele, e a política de login liga ou desliga uma regra de um realm, do master ou da instalação. Resultado e falha levam
+  apenas a correlação enviada à auditoria, o estado e, na autorização, a validade quando conhecida."
   (:require [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs]
             [poc-idp.client-secret :as client-secret]
@@ -10,7 +10,7 @@
            [java.util UUID]))
 
 (def purposes {"enrollment" :enrollment "replacement" :replacement})
-(def policy-scopes #{"realm" "master"})
+(def policy-scopes #{"realm" "master" "installation"})
 (def policy-requirements {"require" true "relax" false})
 
 ;; Respostas da função do banco que não gravam nada.

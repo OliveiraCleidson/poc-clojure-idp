@@ -34,7 +34,8 @@
                  "migrations/V029__mfa.sql"
                  "migrations/V030__oauth_authentication_controls.sql"
                  "migrations/V031__assertion_service_access.sql"
-                 "migrations/V032__mfa_login_policy.sql"])
+                 "migrations/V032__mfa_login_policy.sql"
+                 "migrations/V033__installation_mfa_policy.sql"])
 
 ;; A fronteira da V006, sem cópia: repetida depois de todas as migrações, confere os objetos recém-criados
 ;; antes do commit.
@@ -47,6 +48,9 @@
     (jdbc/execute-one! tx ["SELECT pg_advisory_xact_lock(hashtextextended(?, 0))" "poc-idp:migrations"])
     (doseq [migration migrations]
       (jdbc/execute! tx [(slurp (io/resource migration))]))
+    (jdbc/execute-one! tx ["SELECT set_config('poc_idp.installation_creation_lock_required', ?, true)"
+                           (if (some #{"migrations/V033__installation_mfa_policy.sql"} migrations)
+                             "true" "false")])
     (jdbc/execute-one! tx ["SELECT set_config('poc_idp.boundary_stage', 'final', true)"])
     (jdbc/execute! tx [(boundary-check)]))
   {:migrations (mapv #(last (str/split % #"/")) migrations) :applied true})
